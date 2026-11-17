@@ -88,6 +88,7 @@ target_sources(rpcs3_emu PRIVATE
     ../../Utilities/Config.cpp
     ../../Utilities/date_time.cpp
     ../../Utilities/subpage_map.cpp
+    ../../Utilities/jit_page_index.cpp
     ../../Utilities/ppu_region_scan.cpp
     ../../Utilities/File.cpp
     ../../Utilities/JITASM.cpp
