@@ -90,6 +90,7 @@ target_sources(rpcs3_emu PRIVATE
     ../../Utilities/subpage_map.cpp
     ../../Utilities/jit_page_index.cpp
     ../../Utilities/ppu_region_scan.cpp
+    ../../Utilities/jit_code_space.cpp
     ../../Utilities/File.cpp
     ../../Utilities/JITASM.cpp
     ../../Utilities/JITLLVM.cpp
