@@ -5,7 +5,7 @@
 
 #include "util/types.hpp"
 
-// Loop-first region formation (§8.2.1).
+// Loop-first region formation.
 //
 // The unit of translation is a region: one entry and every block reachable from
 // it without crossing a block that could be reached from somewhere else. The

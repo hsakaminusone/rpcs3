@@ -3,7 +3,7 @@
 #include "util/types.hpp"
 #include "util/atomic.hpp"
 
-// Sub-page notification map (§8.1.3).
+// Sub-page notification map.
 //
 // The host page is 16 KB and the guest page is 4 KB, so four guest pages share
 // one host page. A notification region must fault when the guest touches an
@@ -56,4 +56,11 @@ namespace vm::subpage
 
 	// Forget everything. Used by the VM reset path and by tests.
 	void reset();
+}
+
+namespace vm
+{
+	// The slow path of the check above: a guest page inside a mapped host page is
+	// not mapped. Called once from generated code, never in a loop.
+	void handle_guest_subpage_fault(u32 addr, u32 size, bool is_write);
 }

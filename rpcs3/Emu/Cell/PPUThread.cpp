@@ -20,6 +20,7 @@
 #include "Emu/System.h"
 #include "PPUThread.h"
 #include "Utilities/jit_page_index.h"
+#include "Utilities/subpage_map.h"
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
 #include "PPUModule.h"
@@ -1210,7 +1211,7 @@ void ppu_remove_hle_instructions(u32 addr, u32 size)
 	}
 
 	// Guest code changed: bump the invalidation epoch so nothing cached over this
-	// range may be trusted (§8.1.4), and keep the index's coverage so a recompile
+	// range may be trusted, and keep the index's coverage so a recompile
 	// can find which compiled module it is replacing.
 	jit_page::note_invalidated(addr, size);
 
@@ -5218,6 +5219,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{ "__escape", reinterpret_cast<u64>(+ppu_escape) },
 			{ "__read_maybe_mmio32", reinterpret_cast<u64>(+ppu_read_mmio_aware_u32) },
 			{ "__write_maybe_mmio32", reinterpret_cast<u64>(+ppu_write_mmio_aware_u32) },
+			{ "__subpage_fault", reinterpret_cast<u64>(+vm::handle_guest_subpage_fault) },
 			{ "__vrefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrefp>) },
 			{ "__vrsqrtefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrsqrtefp>) },
 			{ "__vexptefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vexptefp>) },
@@ -5273,7 +5275,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	jit_module& jit_mod = g_fxo->get<jit_module_manager>().get(module_name);
 
 	// Record the pages this module covers, so a later code change can find it by
-	// page instead of dropping every module (§8.1.4).
+	// page instead of dropping every module.
 	jit_page::note_compiled(::at32(info.segs, 0).addr, ::at32(info.segs, 0).size, module_key(module_name));
 
 	// Compiler instance (deferred initialization)
@@ -5820,6 +5822,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 					// exists.
 					fp_stage_watch,
 					// EXCISE-END fp-stage-store-watch-enum
+					// The sub-page guard changes emitted IR, so it belongs in
+					// the cache key like every other emitted-code choice.
+					subpage_guard,
 
 					__bitset_enum_max
 			};
@@ -5860,6 +5865,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			if (vm::fp_stage_watch_enabled())
 				settings += ppu_settings::fp_stage_watch;
 			// EXCISE-END fp-stage-store-watch-settings
+
+			if (g_cfg.core.ppu_subpage_guard)
+				settings += ppu_settings::subpage_guard;
 
 			// Write version, hash, CPU, settings.  The hash covers the guest
 			// module bytes, not the translator, so this literal must be bumped

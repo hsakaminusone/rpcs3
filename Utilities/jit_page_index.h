@@ -5,7 +5,7 @@
 
 #include <vector>
 
-// Per-page invalidation index (§8.1.4) and invalidation epoch (§8.5.1).
+// Per-page invalidation index and invalidation epoch.
 //
 // Guest code is compiled in modules, but a guest code change is per page. Today
 // any change drops a whole module (jit_module_manager); this index answers the

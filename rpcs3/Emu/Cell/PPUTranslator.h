@@ -75,6 +75,12 @@ class PPUTranslator final : public cpu_translator
 	llvm::Value* nan_vec4;
 	bool m_may_be_mmio = false;
 
+	// Sub-page guard for direct accesses. Off by default until it has run a
+	// title; see g_cfg.core.ppu_subpage_guard.
+	bool m_subpage_guard = false;
+
+	// Emit the check that catches a guest page unmapped inside a mapped host page.
+	void EmitSubpageGuard(llvm::Value* addr, u32 size, bool is_write);
 #define DEF_VALUE(loc, glb, pos)\
 	llvm::Value*& loc = m_locals[pos];\
 	llvm::Value*& glb = m_globals[pos];
