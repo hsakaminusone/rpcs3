@@ -750,16 +750,12 @@ namespace mtl
 		// and world-draw counts per target.  A world that keys to a different
 		// target or format than the lit geometry is a per-target defect, and this
 		// tally is the frame-level form of the per-draw `world draw` line.
-		struct diagnostic_target_tally
-		{
-			u32 address;
-			u32 format;
-			u32 draws;
-			u32 world;
-		};
+		// Owned by MTLCapture.cpp: the flip reads the frame's targets and the draw
+		// path fills them.
+		using diagnostic_target_tally = mtl::capture::target_tally;
 
-		diagnostic_target_tally diagnostic_frame_targets[12] = {};
-		u32 diagnostic_frame_target_count = 0;
+		mtl::capture::frame_target_table& diagnostic_frame_targets = mtl::capture::frame_targets();
+		u32& diagnostic_frame_target_count = mtl::capture::frame_target_count();
 		bool diagnostic_run_dump_budget_reported = false;
 
 		bool diagnostic_capture_image_seen(const void* image)
@@ -2991,23 +2987,6 @@ namespace mtl
 	// source is what alternates.  The automatic present/upscaled dumps are skipped
 	// while the arm is on, because they would show the live source and contradict
 	// the screen the run is judging.
-	bool freeze_present_armed()
-	{
-		static const bool armed = probe::variant("freeze-present") || !probe::variant_arg("freeze-present").empty();
-		return armed;
-	}
-
-	u32 freeze_present_hold_frames()
-	{
-		static const u32 value = [] {
-			const std::string arg = probe::variant_arg("freeze-present");
-			const u32 parsed = arg.empty() ? 0u : static_cast<u32>(std::strtoul(arg.c_str(), nullptr, 10));
-			return parsed ? parsed : 120u;
-		}();
-
-		return value;
-	}
-
 	present_source freeze_present_source(resource_manager& resources, command_recorder& recorder,
 		const present_source& source, bool capture_opened)
 	{

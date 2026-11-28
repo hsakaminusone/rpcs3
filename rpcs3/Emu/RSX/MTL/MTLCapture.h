@@ -27,6 +27,29 @@ namespace mtl::capture
 		bool copy = false;
 	};
 
+	// The colour targets a frame writes, with its draw and world-draw counts.  A
+	// world that keys to a different target or format than the lit geometry is a
+	// per-target defect, so the frame keeps this tally rather than one total.
+	struct target_tally
+	{
+		u32 address = 0;
+		u32 format = 0;
+		u32 draws = 0;
+		u32 world = 0;
+	};
+
+	constexpr u32 frame_target_capacity = 12;
+	using frame_target_table = target_tally[frame_target_capacity];
+
+	frame_target_table& frame_targets();
+	u32& frame_target_count();
+
+	// MTL_PROBE_VARIANT=freeze-present[=<frames>]: latch the present source for a
+	// fixed number of presents.  A screen that still alternates while the latched
+	// source is constant has the defect after the sample, not in the world.
+	bool freeze_present_armed();
+	u32 freeze_present_hold_frames();
+
 	constexpr u32 feedback_binding_capacity = 8;
 	using feedback_binding_table = feedback_binding[feedback_binding_capacity];
 

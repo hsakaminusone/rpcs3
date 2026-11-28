@@ -30,6 +30,38 @@ namespace mtl::capture
 		feedback_binding_table g_feedback_bindings{};
 
 		bool g_tape_frozen = false;
+
+		frame_target_table g_frame_targets{};
+		u32 g_frame_target_count = 0;
+	}
+
+	frame_target_table& frame_targets()
+	{
+		return g_frame_targets;
+	}
+
+	u32& frame_target_count()
+	{
+		return g_frame_target_count;
+	}
+
+	bool freeze_present_armed()
+	{
+		static const bool armed = probe::variant("freeze-present") ||
+			!probe::variant_arg("freeze-present").empty();
+
+		return armed;
+	}
+
+	u32 freeze_present_hold_frames()
+	{
+		static const u32 value = [] {
+			const std::string arg = probe::variant_arg("freeze-present");
+			const u32 parsed = arg.empty() ? 0u : static_cast<u32>(std::strtoul(arg.c_str(), nullptr, 10));
+			return parsed ? parsed : 120u;
+		}();
+
+		return value;
 	}
 
 	bool& tape_frozen()
