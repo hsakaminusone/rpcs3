@@ -182,6 +182,17 @@ struct cfg_root : cfg::node
 		cfg::_bool host_label_synchronization{ this, "Allow Host GPU Labels", false };
 		cfg::_bool disable_msl_fast_math{ this, "Disable MSL Fast Math", false };
 		cfg::_bool metal_invariance{this, "Metal Invariance", true};
+		// Review §10.2.  The legacy Disable MSL Fast Math checkbox still forces
+		// Safe, so an existing configuration keeps its meaning (C1).
+		cfg::_enum<metal_math_mode> metal_math_mode{ this, "Metal Shader Math Mode", metal_math_mode::relaxed };
+		cfg::_enum<metal_interpreter_mode> metal_interpreter_mode{ this, "Metal Interpreter Mode", metal_interpreter_mode::hybrid };
+		cfg::_bool metal_pipeline_archive{ this, "Metal Pipeline Archive", true };
+		cfg::_bool metal_conservative_barriers{ this, "Conservative Metal Barriers", false };
+		cfg::_bool metal_diagnostics{ this, "Metal Diagnostics Overlay", false, true };
+		cfg::uint<0, 1000000> metal_capture_frame{ this, "Metal GPU Capture Frame", 0, true };
+		cfg::uint<0, 65536> metal_memory_budget_mb{ this, "Metal GPU memory budget (MB)", 0, true };
+		cfg::_float<0, 16> metal_depth_bias_scale{ this, "Metal Depth Bias Scale", 1.0 };
+		cfg::_int<2, 3> metal_frames_in_flight{ this, "Metal Frames In Flight", 3, true };
 		cfg::_bool disable_async_host_memory_manager{ this, "Disable Asynchronous Memory Manager", false, true };
 		cfg::_enum<output_scaling_mode> output_scaling{ this, "Output Scaling Mode", output_scaling_mode::bilinear, true };
 		cfg::_bool record_with_overlays{ this, "Record With Overlays", true, true };

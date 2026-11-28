@@ -5,6 +5,7 @@
 #ifdef RSX_ENABLE_METAL4
 
 #include "MTLPipeline.h"
+#include "MTLStats.h"
 
 #include "../Program/ProgramStateCache.h"
 #include "../Program/RSXFragmentProgram.h"
@@ -238,6 +239,8 @@ namespace mtl
 		void note_refusal(interpreter_refusal reason)
 		{
 			m_refusals[static_cast<usz>(reason)].fetch_add(1, std::memory_order_relaxed);
+			// R7: the aggregate the diagnostics overlay prints.
+			stats::get().interpreter_refusals.fetch_add(1, std::memory_order_relaxed);
 		}
 
 		// The non-blocking cache probes (C17).  A variant that is absent is

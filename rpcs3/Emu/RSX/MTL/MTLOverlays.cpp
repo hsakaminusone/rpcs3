@@ -155,6 +155,7 @@ namespace mtl
 	{
 		m_device = &dev;
 		m_resources = &resources;
+		m_options = dev.pipeline_task_options();
 		m_vs_src = std::move(vs);
 		m_fs_src = std::move(fs);
 
@@ -317,7 +318,7 @@ namespace mtl
 		}
 
 		NS::Error* error = nullptr;
-		MTL::RenderPipelineState* state = m_device->compiler()->newRenderPipelineState(descriptor, nullptr, &error);
+		MTL::RenderPipelineState* state = m_device->compiler()->newRenderPipelineState(descriptor, m_options, &error);
 
 		vertex_function->release();
 		fragment_function->release();

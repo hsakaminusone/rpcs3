@@ -30,6 +30,58 @@
 
 namespace mtl
 {
+	// L4: the layer's size and visibility are owned by the main thread and
+	// published to the RSX thread through atomics.  AppKit may only be read on the
+	// main thread, so the RSX thread never calls hiddenOrHasHiddenAncestor, reads
+	// occlusionState or writes drawableSize.  The state is one frame stale at
+	// worst; an occluded window simply drops one more frame.
+	static struct
+	{
+		std::atomic<u32> width{0};
+		std::atomic<u32> height{0};
+		std::atomic<u32> format{0};
+		std::atomic<bool> visible{true};
+		std::atomic<bool> refresh_pending{false};
+	} g_published_layer_state;
+
+	static bool read_layer_visible(NSView* ns_view)
+	{
+		if (!ns_view)
+		{
+			return false;
+		}
+
+		if (ns_view.hiddenOrHasHiddenAncestor)
+		{
+			return false;
+		}
+
+		NSWindow* window = ns_view.window;
+
+		if (!window || !window.visible || window.miniaturized)
+		{
+			return false;
+		}
+
+		return (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+	}
+
+	// Runs on the main thread.  Reads the window state once and publishes it.
+	static void publish_layer_state(NSView* ns_view, CAMetalLayer* layer)
+	{
+		const bool visible = read_layer_visible(ns_view);
+		g_published_layer_state.visible.store(visible, std::memory_order_relaxed);
+
+		if (layer)
+		{
+			g_published_layer_state.width.store(static_cast<u32>(std::max<CGFloat>(layer.drawableSize.width, 0.0)), std::memory_order_relaxed);
+			g_published_layer_state.height.store(static_cast<u32>(std::max<CGFloat>(layer.drawableSize.height, 0.0)), std::memory_order_relaxed);
+			g_published_layer_state.format.store(static_cast<u32>(layer.pixelFormat), std::memory_order_relaxed);
+		}
+
+		g_published_layer_state.refresh_pending.store(false, std::memory_order_release);
+	}
+
 	// The CAMetalLayer a view presents with.  Qt keeps the layer it gave the window
 	// as the view's content layer, and it wraps that layer in a container layer
 	// (Qt, qnsview_drawing.mm, setLayer), so the layer is not always the view's own.
@@ -120,6 +172,10 @@ namespace mtl
 			owned = true;
 		}
 
+		// The adopted layer may belong to Qt, but this backend keeps it across the
+		// session, so it takes its own reference (L4).  detach_metal_layer releases it.
+		[layer retain];
+
 		layer.device = static_cast<id<MTLDevice>>(device);
 		// The drawable is the output pass's render target and is never sampled, so
 		// the framebuffer-only fast path stays available (HLD-04 §4.1).
@@ -161,9 +217,56 @@ namespace mtl
 			return;
 		}
 
-		CAMetalLayer* metal_layer = static_cast<CAMetalLayer*>(layer);
-		metal_layer.pixelFormat = static_cast<MTLPixelFormat>(format);
-		metal_layer.drawableSize = CGSizeMake(width, height);
+		// A CAMetalLayer is main-thread state, so the RSX thread never writes it.
+		// The write is queued and the presenter's published size covers the gap
+		// until the main thread has applied it (L4).
+		g_published_layer_state.width.store(width, std::memory_order_relaxed);
+		g_published_layer_state.height.store(height, std::memory_order_relaxed);
+		g_published_layer_state.format.store(format, std::memory_order_relaxed);
+
+		if ([NSThread isMainThread])
+		{
+			CAMetalLayer* metal_layer = static_cast<CAMetalLayer*>(layer);
+			metal_layer.pixelFormat = static_cast<MTLPixelFormat>(format);
+			metal_layer.drawableSize = CGSizeMake(width, height);
+			return;
+		}
+
+		// The block can outlive a shutdown, so it holds its own reference to the
+		// layer rather than reading a pointer detach may already have released.
+		CAMetalLayer* retained = [static_cast<CAMetalLayer*>(layer) retain];
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			retained.pixelFormat = static_cast<MTLPixelFormat>(format);
+			retained.drawableSize = CGSizeMake(width, height);
+			[retained release];
+		});
+	}
+
+	void metal_layer_request_state_refresh(void* view, void* layer)
+	{
+		if (!view)
+		{
+			return;
+		}
+
+		// One refresh in flight at a time.  The RSX thread calls this once per
+		// frame; the main thread reads AppKit and publishes the result (L4).
+		if (g_published_layer_state.refresh_pending.exchange(true, std::memory_order_acq_rel))
+		{
+			return;
+		}
+
+		// The block holds its own references: a queued refresh can run after the
+		// presenter has detached, and reading a released view or layer would fault.
+		NSView* retained_view = [static_cast<NSView*>(view) retain];
+		CAMetalLayer* retained_layer = layer ? [static_cast<CAMetalLayer*>(layer) retain] : nil;
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			publish_layer_state(retained_view, retained_layer);
+			[retained_view release];
+			[retained_layer release];
+		});
 	}
 
 	void set_metal_layer_sync(void* layer, bool enabled)
@@ -205,17 +308,21 @@ namespace mtl
 		}
 
 		// The layer Qt gave the window belongs to Qt, which tears it down with the
-		// window, so only a layer from attach_metal_layer leaves here.
-		if (!owned)
+		// window, so only a layer from attach_metal_layer leaves the view here.  The
+		// reference attach took is released in both cases (L4).
+		if (owned)
 		{
-			return;
+			if (view)
+			{
+				static_cast<NSView*>(view).layer = nil;
+			}
+
+			// The creation reference.
+			[static_cast<CAMetalLayer*>(layer) release];
 		}
 
-		if (view)
-		{
-			static_cast<NSView*>(view).layer = nil;
-		}
-
+		// The reference attach_metal_layer took, for an adopted Qt layer as well.
+		// It is released outside the `owned` branch so the two cases balance.
 		[static_cast<CAMetalLayer*>(layer) release];
 	}
 
@@ -236,35 +343,15 @@ namespace mtl
 		return nullptr;
 	}
 
-	bool metal_layer_visible(void* view)
+	bool metal_layer_visible(void*)
 	{
-		// The window owns the visibility, so a detached view, a hidden view and a
-		// window the window server is not compositing all answer false.
-		if (!view)
-		{
-			return false;
-		}
-
-		NSView* ns_view = static_cast<NSView*>(view);
-
-		if (ns_view.hiddenOrHasHiddenAncestor)
-		{
-			return false;
-		}
-
-		NSWindow* window = ns_view.window;
-
-		// A miniaturised window still has a layer, but the display takes no drawable
-		// from it, which is the case that would wait out the acquire timeout.
-		if (!window || !window.visible || window.miniaturized)
-		{
-			return false;
-		}
-
-		// A window the window server reports as not visible is fully covered or off
-		// screen, and a drawable it would give is one the display never takes.
-		return (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+		// L4: the AppKit read happens on the main thread in publish_layer_state().
+		// The RSX thread only observes the published value.  The initial value is
+		// visible so the first frame is not dropped before the first refresh lands.
+		return g_published_layer_state.visible.load(std::memory_order_acquire);
 	}
+
+
 
 #if MTL_DEBUG_LOGS
 	// TODO(excise): level 4; the layer-state walk of one stall.

@@ -1,6 +1,7 @@
 #include "MTLTextureCache.h"
 #include "MTLBarrier.h"
 #include "MTLInstrumentation.h"
+#include "MTLStats.h"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -214,6 +215,9 @@ namespace mtl
 			span.offset = total_size;
 			total_size = utils::align<u64>(total_size + span.size, 16);
 		}
+
+		// R7: the guest bytes this upload reads.
+		stats::get().upload_bytes.fetch_add(total_size, std::memory_order_relaxed);
 
 		if (!total_size)
 		{

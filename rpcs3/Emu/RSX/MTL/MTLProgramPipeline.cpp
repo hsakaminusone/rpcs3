@@ -7,6 +7,7 @@
 #include "MTLVertexProgram.h"
 
 #include "MTLInstrumentation.h"
+#include "MTLStats.h"
 
 #include "Emu/System.h"
 
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -216,6 +218,24 @@ namespace mtl
 			destination[255] = '\0';
 		}
 
+		// A soft failure is one the compiler may not repeat: a driver hiccup, a
+		// transient archive miss or a resource limit.  A deterministic MSL syntax or
+		// validation error costs nothing to stop retrying, so it latches at once
+		// (C27).  The classifier is deliberately conservative: an error string that
+		// names a syntax/validation problem is hard, everything else is soft.
+		bool is_hard_compile_error(std::string_view error)
+		{
+			if (error.empty())
+			{
+				return false;
+			}
+
+			return error.find("unsupported") != std::string_view::npos ||
+				error.find("error: ") != std::string_view::npos ||
+				error.find("validation") != std::string_view::npos ||
+				error.find("syntax") != std::string_view::npos;
+		}
+
 		// The link worker serializes the descriptor on its own thread.  Keep every
 		// descriptor alive until the synchronous compiler call has returned.
 		struct link_compile_owner
@@ -391,6 +411,31 @@ namespace mtl
 		m_library_cv.notify_all();
 	}
 
+	void shader_program::reset_library_latch() const
+	{
+		// A soft link failure must not latch the library forever: the next attempt
+		// has to resubmit the compile instead of reading `failed` and returning
+		// immediately (C27).  A library that is ready or in flight is untouched.
+		std::lock_guard lock(m_library_mutex);
+		if (m_library_state.load(std::memory_order_acquire) != library_state::failed)
+		{
+			return;
+		}
+
+		m_library_state.store(library_state::absent, std::memory_order_release);
+		m_library_error_text[0] = '\0';
+
+		// The failed compile's task is finished.  It must be released here: the
+		// retry submits a new task, and attach_library_task refuses a second one
+		// while the stale pointer is held, which would leave the library stuck in
+		// `compiling` with no completion handler coming.
+		if (m_library_task)
+		{
+			m_library_task->release();
+			m_library_task = nullptr;
+		}
+	}
+
 	void shader_program::attach_library_task(MTL4::CompilerTask* task) const
 	{
 		if (!task)
@@ -499,8 +544,31 @@ namespace mtl
 	}
 
 	pipeline_jobs::pipeline_jobs()
-		: m_link_worker([this] { link_worker_main(); })
 	{
+		// One worker until the device reports its concurrency (C30).  The on_init
+		// path calls set_worker_count() with the device's recommendation.
+		m_link_workers.emplace_back([this] { link_worker_main(); });
+	}
+
+	void pipeline_jobs::set_worker_count(u32 count)
+	{
+		// The compiler is concurrency-safe on macOS 27 (C26/C30).  The pool is
+		// sized by the device's maximumConcurrentCompilationTaskCount(), or by the
+		// user's Shader Compiler Threads setting when it is non-zero.  Shrinking is
+		// not implemented: the pool is started once per session and its threads
+		// exit with the registry, so growing it is the only case that matters.
+		count = std::clamp<u32>(count, 1, 16);
+
+		std::lock_guard lock(m_link_mutex);
+		if (m_link_stop)
+		{
+			return;
+		}
+
+		while (m_link_workers.size() < count)
+		{
+			m_link_workers.emplace_back([this] { link_worker_main(); });
+		}
 	}
 
 	void pipeline_jobs::link_worker_main()
@@ -540,17 +608,26 @@ namespace mtl
 	{
 		{
 			std::lock_guard lock(m_link_mutex);
-			if (!m_link_worker.joinable())
+			if (m_link_workers.empty())
 			{
 				return;
 			}
 
 			m_link_stop = true;
 			m_link_queue.clear();
-			m_link_condition.notify_all();
 		}
 
-		m_link_worker.join();
+		m_link_condition.notify_all();
+
+		for (std::thread& worker : m_link_workers)
+		{
+			if (worker.joinable())
+			{
+				worker.join();
+			}
+		}
+
+		m_link_workers.clear();
 	}
 
 	pipeline_jobs::~pipeline_jobs()
@@ -672,7 +749,7 @@ namespace mtl
 			m_link_queue.push_back(std::move(compile));
 		}
 
-		m_link_condition.notify_one();
+		m_link_condition.notify_all();
 		return true;
 	}
 
@@ -838,14 +915,21 @@ namespace mtl
 
 					// A transient link failure carries an error string, so the old
 					// `error[0] == '\0'` test made this branch dead and latched the
-					// pipeline forever (C27).  Retry twice with a backoff, then
-					// latch; a deterministic MSL error costs two extra attempts.
-					if (work->attempts < 2 && libraries_done && now >= work->retry_at)
+					// pipeline forever (C27).  Retry soft failures three times with an
+					// exponential backoff; a hard MSL error latches on the first pass.
+					const bool hard = is_hard_compile_error(work->error);
+					if (!hard && work->attempts < 3 && libraries_done && now >= work->retry_at)
 					{
 						work->attempts++;
 						work->error[0] = '\0';
-						work->retry_at = now + std::chrono::milliseconds(500);
-						submit_link(work);
+						work->retry_at = now + std::chrono::milliseconds(50) * (1u << work->attempts);
+
+						// A soft failure may have come from a library, so clear both
+						// latches and restart the job at the library phase.  Without
+						// this the retry sees `failed` and gives up immediately.
+						work->vertex->reset_library_latch();
+						work->fragment->reset_library_latch();
+						work->phase.store(job_phase::libraries, std::memory_order_release);
 					}
 					else if (libraries_done)
 					{
@@ -886,6 +970,10 @@ namespace mtl
 					std::lock_guard lock(m_mutex);
 					m_failures[work->id] = 1;
 				}
+
+				// R7: a latched pipeline is geometry that never appears; the overlay
+				// prints this count next to the interpreter refusals.
+				stats::get().latched_failures.fetch_add(1, std::memory_order_relaxed);
 
 				rsx_log.error("Metal: asynchronous pipeline failed (vp %u, fp %u): %s",
 					work->id.vertex_id, work->id.fragment_id,

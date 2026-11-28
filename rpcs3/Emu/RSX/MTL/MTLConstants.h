@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <vector>
 
 namespace mtl
@@ -76,7 +77,7 @@ namespace mtl
 	// does not emulate it (REVIEW-FINDINGS.md C1).  The MSL block ends in a vec4,
 	// so its size is 48 bytes; the trailing words keep the stride equal to that,
 	// or every block after the first lands at the wrong offset (D1).
-	struct blend_values
+	struct alignas(16) blend_values
 	{
 		u32 reserved;
 		u32 blend_eqn;
@@ -87,6 +88,9 @@ namespace mtl
 		u32 reserved_tail[3];
 	};
 	static_assert(sizeof(blend_values) == 48);
+	// The MSL struct puts its vec4 at byte 16; the C++ block must agree or every
+	// block after the first is misaligned (D1).
+	static_assert(offsetof(blend_values, blend_constants) == 16);
 
 	// The built-in fill's values (MTLFill.h).  Bytes 0..15 are the colour and byte
 	// 16 is the depth, which is the MSL struct the fill library declares.  A fill
@@ -145,9 +149,13 @@ namespace mtl
 	// Metal 4 command buffers hold no strong reference, and the GPU reads a buffer
 	// at execution time, not at encode time.  A ring is therefore per frame slot and
 	// is reused only after that slot's frame has completed (HLD-02 I7).
-	template <typename T>
+	template <typename T, usz ShaderStride = sizeof(T)>
 	class block_ring
 	{
+		// The shader-side stride is the C++ stride here; a block whose MSL struct
+		// is larger (the padded vec4 tail of blend_values) names it explicitly so a
+		// future field cannot silently change the stride (D1).
+		static_assert(sizeof(T) == ShaderStride, "C++ block and MSL block strides differ");
 	public:
 		void init(resource_manager& resources, u64 capacity)
 		{
@@ -649,7 +657,7 @@ namespace mtl
 			block_ring<fragment_context> fragment_context;
 			block_ring<sampler_info> sampler_info;
 			block_ring<vec4_block> stipple;
-			block_ring<blend_values> blend_values;
+			block_ring<blend_values, 48> blend_values;
 			block_ring<fill_values> fill_values;
 			block_ring<blit_values> blit_values;
 			block_ring<u32> vertex_draw_params;

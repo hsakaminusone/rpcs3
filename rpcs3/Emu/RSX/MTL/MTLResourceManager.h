@@ -2,6 +2,8 @@
 
 #include "MTLDevice.h"
 
+#include <mutex>
+
 #ifdef RSX_ENABLE_METAL4
 
 #include <array>
@@ -102,6 +104,14 @@ namespace mtl
 		bool m_dirty = false;
 	};
 
+	class resource_manager;
+
+	// R1-window bridges the guest mapping thread to the live resource layer.  The
+	// owner is set by on_init and cleared before the layer is destroyed, so a late
+	// notification cannot reach a freed manager.
+	void set_guest_mapping_owner(resource_manager* owner);
+	void note_guest_mapping_range(u32 address, u32 size);
+
 	// The resource layer (HLD-01 C5, HLD-02 §2.1).  A buffer or a texture is
 	// sub-allocated from the placement heap for its storage class.  Guest memory is
 	// never a texture source, so surfaces and textures are copies (§2.1).
@@ -117,6 +127,24 @@ namespace mtl
 		// The one no-copy buffer over the guest block (HLD-02 §3.5).  A guest address
 		// is the offset into it, so a load needs no staging copy.
 		MTL::Buffer* guest_buffer() const { return m_guest; }
+
+		// R1-window.  The application-lifetime import keeps the physical page that
+		// existed when it was made, so a guest range that is mapped later (shm-backed
+		// 64 KB / 1 MB areas, mmapper shared memory) needs its own no-copy import.
+		// `note_guest_mapping` only queues the range, so it is safe on the guest's
+		// mapping thread; the import is created on the RSX thread by the next
+		// resolution.  A range no import covers resolves to the window, exactly as
+		// before, so the common path is unchanged.
+		void note_guest_mapping(u32 address, u32 size);
+
+		// The buffer backing `[address, address + length)`, with `offset` relative to
+		// it.  A block import is used only when it covers the whole range; a partial
+		// cover would read the wrong physical pages past its end.
+		MTL::Buffer* guest_buffer_for(u32 address, u64 length, u32& offset);
+
+		// A CPU pointer into the same backing for the surface decoders, or null when
+		// the range is not inside the window.
+		const u8* guest_contents_for(u32 address, u64 length);
 
 		// A label is the only GPU write into guest memory.  A no-copy import is
 		// fixed at creation, so a page the CPU maps after the application-lifetime
@@ -199,6 +227,21 @@ namespace mtl
 			MTL::Buffer* buffer = nullptr;
 		};
 		std::vector<label_page> m_label_pages;
+
+		// R1-window: a guest range that was mapped after the window import, and the
+		// no-copy import that now backs it.  Created lazily on the RSX thread because
+		// the mapping notification runs on a guest thread and the residency set is
+		// RSX-thread state.
+		struct guest_block
+		{
+			u32 base = 0;
+			u32 size = 0;
+			MTL::Buffer* buffer = nullptr;
+		};
+		std::mutex m_mapping_lock;
+		std::vector<std::pair<u32, u32>> m_pending_mappings;
+		std::vector<guest_block> m_guest_blocks;
+		void process_pending_mappings();
 		// (length, options) -> heapBufferSizeAndAlign, which is a driver call on the
 		// allocation path but depends only on these two values.
 		std::map<std::pair<u64, u64>, MTL::SizeAndAlign> m_buffer_size_align;

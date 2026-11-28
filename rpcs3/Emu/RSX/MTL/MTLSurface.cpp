@@ -1,5 +1,6 @@
 #include "MTLSurface.h"
 #include "MTLInstrumentation.h"
+#include "MTLStats.h"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -575,7 +576,16 @@ namespace mtl
 				return;
 			}
 
-			decode_depth_plane(staging->contents(), static_cast<const u8*>(m_resources->guest_buffer()->contents()) + base_addr,
+			const u64 guest_bytes = static_cast<u64>(rsx_pitch) * target_h;
+			const u8* guest = m_resources->guest_contents_for(base_addr, guest_bytes);
+
+			if (!guest)
+			{
+				// A range no import and no window covers cannot be decoded.
+				return;
+			}
+
+			decode_depth_plane(staging->contents(), guest,
 				target_w, target_h, rsx_pitch, get_bpp(), depth_format);
 
 			encoder->copyFromBuffer(staging, 0, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
@@ -598,7 +608,14 @@ namespace mtl
 					return;
 				}
 
-				decode_stencil_plane(stencil_staging->contents(), static_cast<const u8*>(m_resources->guest_buffer()->contents()) + base_addr,
+				const u8* guest_stencil = m_resources->guest_contents_for(base_addr, guest_bytes);
+
+				if (!guest_stencil)
+				{
+					return;
+				}
+
+				decode_stencil_plane(stencil_staging->contents(), guest_stencil,
 					target_w, target_h, rsx_pitch, get_bpp(), stencil_pitch);
 
 				if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
@@ -633,7 +650,14 @@ namespace mtl
 				return;
 			}
 
-			decode_packed16_plane(staging->contents(), static_cast<const u8*>(m_resources->guest_buffer()->contents()) + base_addr,
+			const u8* guest = m_resources->guest_contents_for(base_addr, static_cast<u64>(rsx_pitch) * target_h);
+
+			if (!guest)
+			{
+				return;
+			}
+
+			decode_packed16_plane(staging->contents(), guest,
 				target_w, target_h, rsx_pitch, get_surface_color_format());
 
 			encoder->copyFromBuffer(staging, 0, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
@@ -665,7 +689,13 @@ namespace mtl
 					return;
 				}
 
-				encoder->copyFromBuffer(m_resources->guest_buffer(), base_addr, staging, 0, staging_size);
+				{
+					// R1-window: a range that was mapped after the window import resolves
+					// to its own import; the common case is still the window.
+					u32 source_offset = base_addr;
+					MTL::Buffer* source = m_resources->guest_buffer_for(base_addr, staging_size, source_offset);
+					encoder->copyFromBuffer(source, source_offset, staging, 0, staging_size);
+				}
 
 				cmd.swap_bytes(encoder, staging, 0, staging_size, element_size);
 
@@ -677,9 +707,13 @@ namespace mtl
 			}
 			else
 			{
-				// The guest address is the offset into the guest window (HLD-02 §3.5).
-				encoder->copyFromBuffer(m_resources->guest_buffer(), base_addr,
-					rsx_pitch, static_cast<u64>(rsx_pitch) * target_h,
+				// The guest address is the offset into the guest window (HLD-02 §3.5),
+				// unless a later mapping gave the range its own import (R1-window).
+				const u64 guest_size = static_cast<u64>(rsx_pitch) * target_h;
+				u32 source_offset = base_addr;
+				MTL::Buffer* source = m_resources->guest_buffer_for(base_addr, guest_size, source_offset);
+				encoder->copyFromBuffer(source, source_offset,
+					rsx_pitch, guest_size,
 					MTL::Size::Make(target_w, target_h, 1),
 					target->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
 			}
@@ -815,6 +849,8 @@ namespace mtl
 	// drop a partial row and shift a range whose destination is not row aligned.
 	void surface::write_to_memory(command_recorder& cmd, MTL::Buffer* target, u32 dst_offset, u32 src_offset, u32 write_length)
 	{
+		// R7: guest bytes this readback writes.
+		stats::get().readback_bytes.fetch_add(write_length, std::memory_order_relaxed);
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "surface/write to memory");
 		// TODO(excise): level 2; a surface written back to guest memory (area G, H).

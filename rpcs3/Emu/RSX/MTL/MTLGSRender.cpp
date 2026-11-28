@@ -5,6 +5,9 @@
 
 #include "MTLGSRender.h"
 
+#include "MTLDiagnosticState.h"
+#include "MTLFrameResources.h"
+
 #ifdef RSX_ENABLE_METAL4
 
 #include "MTLArgumentBinds.h"
@@ -26,6 +29,7 @@
 #include "MTLSamplerState.h"
 #include "MTLShader.h"
 #include "MTLShaderInterpreter.h"
+#include "MTLStats.h"
 #include "MTLSurfaceCache.h"
 #include "MTLSurfaceState.h"
 #include "MTLTextureCache.h"
@@ -33,6 +37,7 @@
 
 #include "Emu/Memory/vm.h"
 #include "Emu/Memory/vm_locking.h"
+#include "Emu/system_config.h"
 #include "Emu/RSX/Common/BufferUtils.h"
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/Common/io_buffer.h"
@@ -99,7 +104,6 @@ namespace mtl
 	{
 		// TODO(excise): level 5; the index of the draw being encoded, so a
 		// geometry dump can name it without reaching into the draw entry.
-		u32 diagnostic_current_draw = 0;
 
 		// EXCISE-BEGIN only-draw-probe
 		// TODO(excise): level 5; MTL_PROBE_ONLY_DRAW=<n> or <lo>-<hi>.  Every other
@@ -195,7 +199,6 @@ namespace mtl
 		// TODO(excise): level 5; the monotonic subdraw id the per-draw record and
 		// the draw-parameter block share.  The ABI's draw_id was always zero, so a
 		// dumped draw could not be joined to the census's global id.
-		u32 diagnostic_global_draw_id = 0;
 
 		// TODO(excise): whole-unit; level 5; a field-wise hash of the state the pipeline key
 		// carries.  Hashing the struct bytes would read the padding the enums
@@ -280,7 +283,6 @@ namespace mtl
 		// The frame counter the capture window uses.  It advances in open_frame(),
 		// the one place every draw frame is opened, so a window covers complete
 		// frames rather than an arbitrary run of draws.
-		u64 diagnostic_frame_index = 0;
 		u64 diagnostic_capture_last_frame = 0;
 		bool diagnostic_capture_armed = false;
 
@@ -301,7 +303,6 @@ namespace mtl
 		// image dumps and the ring snapshots.  Two counters would name the same
 		// frame differently, and the analysis joins a screenshot to its rings by
 		// this number alone.
-		u32 diagnostic_present_index = 0;
 
 		// TODO(excise): level 1; the present-gap watchdog.  A frame that never
 		// presents is the one failure the RSX thread cannot report, because it is
@@ -309,12 +310,7 @@ namespace mtl
 		// state, so the run leaves a timestamped record instead of a silent stall.
 		std::thread diagnostic_watchdog;
 		atomic_t<bool> diagnostic_watchdog_stop{false};
-		atomic_t<bool> diagnostic_watchdog_gap{false};
 		atomic_t<u64> diagnostic_watchdog_last_flip{0};
-		atomic_t<u32> diagnostic_watchdog_present{0};
-		atomic_t<u32> diagnostic_watchdog_frame{0};
-		atomic_t<u32> diagnostic_watchdog_slot{0};
-		atomic_t<u32> diagnostic_watchdog_draw{0};
 
 		void diagnostic_watchdog_main()
 		{
@@ -908,6 +904,11 @@ namespace mtl
 			rsx::index_array_type index_type = rsx::index_array_type::u32;
 			u32 index_offset = 0;
 			u32 index_length = 0;
+
+			// D5: a u32 strip with restart disabled that named 0xFFFFFFFF as a real
+			// vertex was converted to an independent list, so the draw is a list and
+			// its clause subranges do not apply.
+			bool converted_to_list = false;
 		};
 
 		// The expansion predicate.  A native primitive reads the guest array
@@ -935,6 +936,88 @@ namespace mtl
 			return primitive == rsx::primitive_type::line_strip ||
 				primitive == rsx::primitive_type::triangle_strip ||
 				primitive == rsx::primitive_type::quad_strip;
+		}
+
+		// D5: Metal always restarts a strip at the maximum index and has no toggle,
+		// so a u32 strip that uses 0xFFFFFFFF as a real vertex cannot stay a strip.
+		bool strip_uses_max_index(std::span<const std::byte> source)
+		{
+			for (usz at = 0; at + sizeof(u32) <= source.size(); at += sizeof(u32))
+			{
+				be_t<u32> word;
+				std::memcpy(&word, source.data() + at, sizeof(u32));
+
+				if (word.value() == 0xFFFFFFFFu)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		// Convert a line or triangle strip to an independent list, keeping the
+		// winding of every triangle.  The destination is host-endian u32, the same
+		// form the shared writer produces.  Quad strips are left to the native path.
+		u32 convert_strip_to_list(std::span<std::byte> dst, std::span<const std::byte> src,
+			rsx::primitive_type primitive, u32& min_index, u32& max_index)
+		{
+			const u32 count = static_cast<u32>(std::min(dst.size() / sizeof(u32), src.size() / sizeof(u32)));
+			u32 written = 0;
+			bool have_bounds = false;
+
+			const auto read = [&](u32 index) -> u32
+			{
+				be_t<u32> word;
+				std::memcpy(&word, src.data() + index * sizeof(u32), sizeof(u32));
+				return word.value();
+			};
+
+			const auto push = [&](u32 value)
+			{
+				std::memcpy(dst.data() + written * sizeof(u32), &value, sizeof(u32));
+				++written;
+				min_index = have_bounds ? std::min(min_index, value) : value;
+				max_index = have_bounds ? std::max(max_index, value) : value;
+				have_bounds = true;
+			};
+
+			if (primitive == rsx::primitive_type::line_strip)
+			{
+				for (u32 index = 0; index + 1 < count; ++index)
+				{
+					const u32 a = read(index);
+					const u32 b = read(index + 1);
+					push(a);
+					push(b);
+				}
+			}
+			else
+			{
+				for (u32 index = 0; index + 2 < count; ++index)
+				{
+					const u32 a = read(index);
+					const u32 b = read(index + 1);
+					const u32 c = read(index + 2);
+
+					// The guest strip alternates winding, so the odd triangles swap
+					// the first two vertices to keep their face orientation.
+					if (index & 1)
+					{
+						push(b);
+						push(a);
+						push(c);
+					}
+					else
+					{
+						push(a);
+						push(b);
+						push(c);
+					}
+				}
+			}
+
+			return written;
 		}
 
 		std::tuple<u32, u32, u32> widen_index_array(std::span<std::byte> dst, std::span<const std::byte> src)
@@ -1084,6 +1167,53 @@ namespace mtl
 					!ctx.register_state->restart_index_enabled() &&
 					!expand &&
 					strip_topology(clause.primitive);
+
+				// D5: a u32 strip with restart disabled keeps 0xFFFF/0xFFFFFFFF as a
+				// real index, but Metal restarts a strip at its maximum index.  A strip
+				// that names 0xFFFFFFFF is written as a list instead.  A quad strip
+				// cannot be listed from index position alone on this path, so it stays
+				// native and the guest's max index restarts it as before.
+				// The whole clause must be one draw: the conversion writes every index
+				// in the buffer, so a clause with subranges would draw the other
+				// subranges' geometry too.
+				const bool convert_strip = !expand && !widen && clause.is_single_draw() &&
+					type == rsx::index_array_type::u32 &&
+					!ctx.register_state->restart_index_enabled() &&
+					(clause.primitive == rsx::primitive_type::line_strip || clause.primitive == rsx::primitive_type::triangle_strip) &&
+					strip_uses_max_index(command.raw_index_buffer);
+
+				if (convert_strip)
+				{
+					const u32 source_count = static_cast<u32>(command.raw_index_buffer.size() / sizeof(u32));
+					const u32 list_count = clause.primitive == rsx::primitive_type::line_strip
+						? (source_count > 1 ? 2 * (source_count - 1) : 0u)
+						: (source_count > 2 ? 3 * (source_count - 2) : 0u);
+
+					if (!list_count)
+					{
+						return {};
+					}
+
+					const u32 list_length = list_count * sizeof(u32);
+					u32 list_offset = 0;
+					void* list_dst = index_ring.alloc(list_length, list_offset);
+
+					if (!list_dst)
+					{
+						MTL_PROBE_LATCH(2, "draw/skipped ring exhausted strip list");
+						return {};
+					}
+
+					vertex_input_state result;
+					result.vertex_draw_count = convert_strip_to_list({ static_cast<std::byte*>(list_dst), list_length },
+						command.raw_index_buffer, clause.primitive, result.min_index, result.max_index);
+					result.has_index_buffer = true;
+					result.index_type = rsx::index_array_type::u32;
+					result.index_offset = list_offset;
+					result.index_length = list_length;
+					result.converted_to_list = true;
+					return result;
+				}
 
 				const u32 type_size = widen ? static_cast<u32>(sizeof(u32)) : ::get_index_type_size(type);
 				const u32 length = index_count * type_size;
@@ -1570,174 +1700,6 @@ namespace mtl
 		}
 	}
 
-	// The backend objects of one renderer instance.  They are built in
-	// on_init_thread and torn down in on_exit, in reverse order.
-	struct MTLGSRender::frame_resources
-	{
-		frame_resources()
-			: programs([this](const pipeline_properties& properties, const RSXVertexProgram& vp, const RSXFragmentProgram& fp)
-			{
-				// A pipeline the draw path built joins the on-disk set, so the next
-				// boot starts warm (HLD-07 §4.1).  The preload does not notify, so a
-				// load never rewrites what it read.
-				if (shaders)
-				{
-					shaders->store(properties, vp, fp);
-				}
-			})
-		{
-		}
-
-		resource_manager resources;
-		command_recorder recorder;
-		surface_cache cache;
-		framebuffer attachments;
-		fill_pass fill;
-		blit_pass blit;
-		presenter present;
-		frame_output output;
-
-		// The draw path (HLD-05 §3.5).
-		constants_heap constants;
-		depth_stencil_cache depth_cache;
-		sampler_cache samplers;
-		texture_cache textures;
-		program_cache programs;
-
-		// The asynchronous shader registry.  It is declared after the program
-		// cache, so the cache is still alive when the registry destroys its jobs,
-		// and before the disk set, which is only touched by the drain callback.
-		pipeline_jobs jobs;
-
-		// The fallback interpreter's shader and pipeline cache.  It lives beside
-		// the real registry because its first-use link is serialized through the
-		// same compiler gate (LLD-shader-interpreter.md §10).
-		interpreter_cache interpreter;
-
-		// The on-disk pipeline set of this title (HLD-07 §4.1).  It indexes
-		// `programs`, so it shares this scope and dies before it.
-		std::unique_ptr<shader_cache> shaders;
-		rsx::vertex_input_layout vertex_layout;
-		argument_binder binder;
-
-		// The transform-constant file changes rarely, so it is uploaded only when
-		// the shared state flag says so (Core/RSXDriverState.h:15) and the block
-		// index is remembered between draws.
-		u32 transform_constants_index = 0;
-		bool transform_constants_valid = false;
-		MTL::GPUAddress transform_constants_ring = 0;
-
-		// The fragment constants follow the same contract, for the same reason
-		// (Core/RSXDriverState.h:16).  A draw list revisits a program many times
-		// and the literal block is identical for each visit, so the upload is
-		// latched instead of repeated per draw.  The ring address is part of the
-		// latch because a block index only names the bound buffer while that
-		// buffer is still the current one (MTLConstants.h, block_ring::alloc).
-		u32 fragment_constants_index = 0;
-		bool fragment_constants_valid = false;
-		MTL::GPUAddress fragment_constants_ring = 0;
-
-		// The indexed-constant tables of the current instanced draw, by address.
-		MTL::GPUAddress instancing_lookup = 0;
-		MTL::GPUAddress instancing_constants = 0;
-
-		// The compiled fragment program of the open clause.  emit_geometry needs its
-		// literal relocation table.
-		const fragment_program* compiled_fragment = nullptr;
-
-		// The compiled vertex program of the open clause.  emit_geometry needs its
-		// constant relocation table (GLGSRender.cpp:1159-1171).
-		const vertex_program* compiled_vertex = nullptr;
-
-		// The interpreter state of the open clause.  The mapping and output count
-		// come from the linked interpreter pipeline; the instruction addresses are
-		// frame-ring blocks uploaded once per draw, before the subdraw loop.
-		bool interpreter_active = false;
-		interpreter_texture_mapping interpreter_mapping;
-		u32 interpreter_output_count = 1;
-		// The compact bind range of the open fragment clause: the highest
-		// referenced unit plus one.  A single-type shader indexes its array by RSX
-		// unit, so this bounds the units it can read (LLD-shader-interpreter §6).
-		u32 interpreter_texture_count = 0;
-		MTL::GPUAddress interpreter_vertex_instructions = 0;
-		MTL::GPUAddress interpreter_fragment_instructions = 0;
-		u64 interpreter_vertex_key = 0;
-		u64 interpreter_fragment_key = 0;
-		MTL::GPUAddress interpreter_vertex_address = 0;
-		MTL::GPUAddress interpreter_fragment_address = 0;
-		argument_binder interpreter_binder;
-
-		// The instruction blocks already uploaded in this frame, by program key.
-		// The ring is per slot and reset at begin_frame, so the map is per frame.
-		std::unordered_map<u64, MTL::GPUAddress> interpreter_vertex_blocks;
-		std::unordered_map<u64, MTL::GPUAddress> interpreter_fragment_blocks;
-
-		// The resolved texture units of the open clause.  The unit resolution runs
-		// once per clause in end() and the subdraws only re-bind it, because a
-		// subdraw never changes the texture registers (HLD-05 §3.2).
-		std::array<texture_bind, fragment_texture_count> fragment_textures{};
-		std::array<texture_bind, vertex_texture_count> vertex_textures{};
-
-		// The depth-as-texture reads of the open clause.  A redirected depth unit
-		// reads the stencil view of its surface at [30..45]; the emulated depth
-		// compare reads the depth mirror at [50] (MTLArgumentBinds.h).
-		std::array<texture_bind, fragment_texture_count> fragment_stencil{};
-		texture_bind depth_input{};
-
-		// The hazard record of the frame and its pass boundaries (HLD-03 §2.4).
-		pass_scheduler scheduler;
-
-		// The occlusion-query counters.  One shared visibility buffer serves every
-		// pass of every slot (MTLZCULL.h).
-		zcull zcull_control;
-
-		// The open pass.  The header is metal-cpp-free, so the encoder lives here.
-		MTL4::RenderCommandEncoder* encoder = nullptr;
-		// EXCISE-BEGIN encoder-provenance-frame-stamp
-		// TODO(excise): level 1; the recorder transition this encoder was opened
-		// at, so a later bind can tell an open encoder from one that was closed.
-		u32 encoder_stamp = 0;
-		// EXCISE-END encoder-provenance-frame-stamp
-
-		// The pass this draw opened and what the open encoder carries, so a guest
-		// read inside the draw can be repaired.  Such a read (the vertex/index
-		// copy, the constant fill, a pipeline-dependency decode) can fault on a
-		// page the texture cache protects; the fault flushes a cached surface
-		// (texture_cache.h:795 -> cached_texture_section::copy_texture ->
-		// command_recorder::open_compute), which ends this render encoder and may
-		// re-enter the slot.  The draw then owns an encoder the recorder already
-		// ended, and the driver faults inside setArgumentTable:atStages: on it
-		// (EXPERIMENT-argtable-lifetime.mm: ended-encoder-vertex faults at 0x28a0
-		// in AGXMetalG17P).  emit_geometry reopens the pass from this record and
-		// replays the state before it encodes.  The clear is consumed by the first
-		// open only; a restart loads, or it would wipe the draws already encoded.
-		surface_state pass_surface{};
-		MTL::RenderPipelineState* pass_pipeline = nullptr;
-		encoder_state pass_encoder_state{};
-		MTL::ScissorRect pass_scissor{};
-		bool pass_restartable = false;
-
-		// The recorder's argument-table generation the binders below have seen.
-		// A re-entered slot that had to take fresh objects has new tables, and a
-		// binder that still believes the old ones are written would leave the new
-		// tables null for the rest of the frame (command_recorder.h:158).
-		u32 binder_generation = 0;
-
-		// EXCISE-BEGIN draw-record-state
-		// The state the draw path needs for the per-draw record but that only
-		// end() computes.  The pipeline is set once per clause, so emit_geometry
-		// cannot ask the program cache for it again without a second lookup.
-		MTL::RenderPipelineState* current_pipeline_state = nullptr;
-		u32 current_pipeline_key = 0;
-		u32 current_vp_id = 0;
-		u32 current_fp_id = 0;
-		f32 current_viewport[4] = {};
-		u32 current_blend_hash = 0;
-		u32 current_depth_hash = 0;
-		u32 current_raster_hash = 0;
-		// EXCISE-END draw-record-state
-	};
-
 	// The deferred flush queue.  A guest write into a range the texture cache owns
 	// faults on the protected page, and the guest bytes are canonical, so the dirty
 	// sections must reach guest memory before the faulting instruction is retried.
@@ -1822,6 +1784,14 @@ namespace mtl
 		m_frame_resources = std::make_unique<frame_resources>();
 		m_flush_queue = std::make_unique<flush_queue>();
 		m_frame_resources->resources.init(*m_device, frame_slot_count);
+
+		// R1-window: a guest range mapped after the window import gets a fresh
+		// no-copy import.  The guest's mapping thread only queues the range.
+		mtl::set_guest_mapping_owner(&m_frame_resources->resources);
+		RSX(m_ctx)->set_guest_memory_mapped_handler([](u32 address, u32 size)
+		{
+			mtl::note_guest_mapping_range(address, size);
+		});
 		m_frame_resources->textures.set_bc_texture_support(m_frame_resources->resources.supports_bc_texture_compression());
 		m_frame_resources->recorder.init(*m_device, m_frame_resources->resources);
 		m_frame_resources->fill.init(*m_device, m_frame_resources->resources);
@@ -1829,6 +1799,16 @@ namespace mtl
 		m_frame_resources->constants.init(m_frame_resources->resources, frame_slot_count);
 		m_frame_resources->depth_cache.init(m_device->dev());
 		m_frame_resources->samplers.init(m_device->dev());
+
+		// C30: the device reports how many compilations it can run at once.  The
+		// user's Shader Compiler Threads setting overrides it when non-zero, which
+		// is the same contract VK and GL use.  setShouldMaximizeConcurrentCompilation
+		// is already set in device::create().
+		{
+			const u32 device_tasks = static_cast<u32>(m_device->dev()->maximumConcurrentCompilationTaskCount());
+			const u32 configured = g_cfg.video.shader_compiler_threads_count.get();
+			m_frame_resources->jobs.set_worker_count(configured ? configured : device_tasks);
+		}
 
 		// Every transfer route (the 2D engine here, and the cache's own subresource
 		// copies) uses this one blitter and its pipeline cache.
@@ -1993,6 +1973,15 @@ namespace mtl
 			m_frame_resources->constants.shutdown();
 			m_frame_resources->blit.shutdown();
 			m_frame_resources->fill.shutdown();
+			// The mapping hook must not outlive the layer it reaches.
+			rsx::thread* thread = RSX(m_ctx);
+
+			if (thread)
+			{
+				thread->set_guest_memory_mapped_handler({});
+			}
+
+			mtl::set_guest_mapping_owner(nullptr);
 			m_frame_resources->resources.shutdown();
 			m_frame_resources.reset();
 		}
@@ -2012,6 +2001,8 @@ namespace mtl
 	{
 		++m_draws_skipped;
 		++m_ring_drops;
+		mtl::stats::get().draws_skipped.fetch_add(1, std::memory_order_relaxed);
+		mtl::stats::get().ring_drops.fetch_add(1, std::memory_order_relaxed);
 
 		// A ring that cannot grow drops every draw until the frame ends, so one
 		// line per frame names the first failure and the total stays in the
@@ -4701,6 +4692,54 @@ namespace mtl
 			frame.encoder = nullptr;
 		}
 
+		// F6: the CPU reads the index array and the fragment ucode inside
+		// emit_geometry, which runs while the render encoder is open.  A read that lands on a protected page flushes a section there,
+		// ends the encoder and forces the restart path.  Resolve those guest ranges
+		// now, before any pass opens: the texture cache flushes any CPU-written
+		// section while the boundary is still clean, and the reads below cannot
+		// fault.  The vertex attributes are bound no-copy and read by the GPU, so
+		// they are not part of this set.
+		{
+			const auto pre_invalidate = [&](const void* data, usz size)
+			{
+				if (!data || !size || !m_frame_resources)
+				{
+					return;
+				}
+
+				const u32 address = static_cast<u32>(vm::get_addr(data));
+
+				if (!address)
+				{
+					return;
+				}
+
+				m_frame_resources->textures.invalidate_range(m_frame_resources->recorder,
+					utils::address_range32::start_length(address, static_cast<u32>(std::min<usz>(size, 0xFFFFFFFFu))),
+					rsx::invalidation_cause::read);
+			};
+
+			std::visit([&](const auto& command)
+			{
+				using command_type = std::decay_t<decltype(command)>;
+
+				if constexpr (std::is_same_v<command_type, rsx::draw_indexed_array_command>)
+				{
+					pre_invalidate(command.raw_index_buffer.data(), command.raw_index_buffer.size());
+				}
+			}, RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state));
+
+			// The vertex program's `data` is a host-side copy the core already made,
+			// so only the fragment ucode is still a guest read here.
+			pre_invalidate(m_ctx->program.fragment_program.get_data(), m_ctx->program.fragment_program.ucode_length);
+
+			// The texture uploads are not part of this set: the core resolves them
+			// through resolve_sampler_state() before this call, so their guest reads
+			// already happen with no pass open.  The remaining in-pass CPU reads are
+			// the vertex and constant copies of emit_geometry, which need the draw
+			// clause's layout and are the next step of the R3 prepare split.
+		}
+
 		// The core's resolve_scissor already intersected the viewport, clamped to the
 		// window and marked the invalid case.
 		const areau scissor_region = scaled_scissor(m_ctx->draw_state.scissor, m_ctx->fb.layout,
@@ -5124,8 +5163,16 @@ namespace mtl
 		// `interpreter_only` never builds a real program at all
 		// (LLD-shader-interpreter.md §10).
 		const shader_mode shadermode = g_cfg.video.shadermode.get();
-		const bool interpreter_enabled = shadermode == shader_mode::async_with_interpreter ||
-			shadermode == shader_mode::interpreter_only;
+		// §10.2: the Metal Interpreter Mode setting can switch the hybrid cover off
+		// without changing the shared Shader Mode; off means the Vulkan "Async (no
+		// interpreter)" contract.
+		// `interpreter_only` has no real program to fall back to, so the Metal mode
+		// only gates the hybrid cover of `async_with_interpreter`.  Gating it here
+		// for both would leave an Interpreter Only session with no pipeline at all.
+		const bool interpreter_enabled =
+			shadermode == shader_mode::interpreter_only ||
+			(shadermode == shader_mode::async_with_interpreter &&
+				g_cfg.video.metal_interpreter_mode == metal_interpreter_mode::hybrid);
 		const bool interpreter_only = shadermode == shader_mode::interpreter_only;
 
 		interpreter_request interpreted_request;
@@ -5254,6 +5301,7 @@ namespace mtl
 
 			// The host miss contract yields once; the link is on Metal's compiler
 			// threads.  Do not drain here: the next end()/begin() publishes.
+			mtl::stats::get().draws_skipped_compiling.fetch_add(1, std::memory_order_relaxed);
 			std::this_thread::yield();
 			return false;
 		}
@@ -5282,6 +5330,7 @@ namespace mtl
 		if (use_interpreter)
 		{
 			MTL_PROBE_LATCH(2, "draw/interpreter");
+			mtl::stats::get().interpreter_draws.fetch_add(1, std::memory_order_relaxed);
 		}
 		else
 		{
@@ -5425,8 +5474,54 @@ namespace mtl
 		// resolved the unit to a temporary: that copy closed the encoder itself.
 		const auto samples_open_pass = [&]() -> bool
 		{
+			// C6: the attachment set the layout describes is the one the draw is
+			// about to bind, even when the cache has not materialised a surface for
+			// it yet.  Test the sampled guest range against those addresses as well,
+			// so a target that appears only at bind time cannot be sampled inside
+			// the pass.
+			const auto layout_conflict = [&](const utils::address_range32& range)
+			{
+				if (!range.valid())
+				{
+					return false;
+				}
+
+				for (u32 index = 0; index < rsx::limits::color_buffers_count; ++index)
+				{
+					if (!m_ctx->fb.layout.color_addresses[index] || !m_ctx->fb.layout.actual_color_pitch[index])
+					{
+						continue;
+					}
+
+					const auto target = utils::address_range32::start_length(m_ctx->fb.layout.color_addresses[index],
+						m_ctx->fb.layout.actual_color_pitch[index] * m_ctx->fb.layout.height);
+
+					if (range.overlaps(target))
+					{
+						return true;
+					}
+				}
+
+				if (m_ctx->fb.layout.zeta_address && m_ctx->fb.layout.actual_zeta_pitch)
+				{
+					const auto target = utils::address_range32::start_length(m_ctx->fb.layout.zeta_address,
+						m_ctx->fb.layout.actual_zeta_pitch * m_ctx->fb.layout.height);
+
+					if (range.overlaps(target))
+					{
+						return true;
+					}
+				}
+
+				return false;
+			};
+
 			const auto conflicts = [&](MTL::ResourceID resource, const utils::address_range32& range)
 			{
+				if (layout_conflict(range))
+				{
+					return true;
+				}
 				for (u32 index = 0; index < frame.attachments.color_count(); ++index)
 				{
 					mtl::surface* color = frame.attachments.color(index);
@@ -7717,6 +7812,7 @@ namespace mtl
 			}
 
 			MTL_PROBE_LATCH(1, "recorder/pass restarted");
+			mtl::stats::get().pass_restarts.fetch_add(1, std::memory_order_relaxed);
 
 			encoder = frame.attachments.open_pass(frame.recorder, 0, frame.pass_surface);
 			if (!encoder)
@@ -7938,13 +8034,17 @@ namespace mtl
 
 		m_ctx->stats.setup_time += m_profiler.duration();
 
-		const MTL::PrimitiveType primitive = get_primitive_type(draw_call.primitive, flat);
+		// D5: a converted strip is drawn as its list topology.
+		const rsx::primitive_type draw_primitive = !input.converted_to_list ? draw_call.primitive :
+			(draw_call.primitive == rsx::primitive_type::line_strip
+				? rsx::primitive_type::lines : rsx::primitive_type::triangles);
+		const MTL::PrimitiveType primitive = get_primitive_type(draw_primitive, flat);
 
 		// A flat draw is always unrolled to a list, so a guest draw barrier no
 		// longer needs to split it: the visitor expanded each subrange's groups
 		// and joined them into one contiguous list (draw_command_visitor).
 		const bool single_draw = draw_call.is_single_draw() ||
-			(flat && rotates_flat(draw_call.primitive));
+			(flat && rotates_flat(draw_call.primitive)) || input.converted_to_list;
 
 		// A ZCULL query that started or ended between draws takes effect on the
 		// encoder that carries the following draws (MTLZCULL.h).
@@ -8435,6 +8535,11 @@ namespace mtl
 		open_frame();
 
 		m_profiler.start();
+
+		// R7: the capture window is one presented frame, so the trace starts before
+		// the first encoder is recorded and stops after the submit.
+		++m_present_frame_count;
+		mtl::capture_begin_frame(m_present_frame_count, m_device->dev(), m_device->queue());
 
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 5; one index for this presented frame, shared by
@@ -8952,6 +9057,10 @@ namespace mtl
 					"texture upload time: %8lldus\n"
 					"draw call execution: %8lldus\n"
 					"submit and flip: %12lldus\n"
+					"ring drops: %17llu\n"
+					"draws skipped: %14llu\n"
+					"pass restarts: %14llu\n"
+					"interpreter draws: %10llu\n"
 					"Program cache lookup ellision: %u/%u",
 					info.stats.framebuffer_stats.to_string(RSX(m_ctx)->resolution_scaling_config, !m_config.supports_hw_msaa),
 					RSX(m_ctx)->get_load(), info.stats.draw_calls, info.stats.submit_count,
@@ -8960,6 +9069,10 @@ namespace mtl
 					static_cast<long long>(info.stats.textures_upload_time),
 					static_cast<long long>(info.stats.draw_exec_time),
 					static_cast<long long>(info.stats.flip_time),
+					static_cast<unsigned long long>(m_ring_drops),
+					static_cast<unsigned long long>(m_draws_skipped),
+					static_cast<unsigned long long>(mtl::stats::get().pass_restarts.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(mtl::stats::get().interpreter_draws.load(std::memory_order_relaxed)),
 					info.stats.program_cache_lookups_ellided, info.stats.program_cache_lookups_total));
 			}
 
@@ -9000,6 +9113,37 @@ namespace mtl
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "present/flip/present");
 			resources.present.present(resources.recorder);
+		}
+
+		mtl::capture_end_frame(m_present_frame_count);
+
+		// R7: the diagnostics overlay's source, once per second at notice level.  A
+		// run without the setting pays one clock read per frame and nothing else.
+		if (g_cfg.video.metal_diagnostics)
+		{
+			const auto now = std::chrono::steady_clock::now();
+
+			if (now >= m_stats_log_deadline)
+			{
+				m_stats_log_deadline = now + std::chrono::seconds(1);
+				mtl::stats& counters = mtl::stats::get();
+				rsx_log.notice("Metal 4 stats: renders %llu, computes %llu, commits %llu, waits %llu (%llu us), restarts %llu, "
+					"ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B, readback %llu B, allocated %llu B",
+					static_cast<unsigned long long>(counters.render_encoders.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.compute_encoders.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.commits.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.gpu_waits.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.wait_microseconds.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.pass_restarts.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.ring_drops.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.draws_skipped_compiling.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.interpreter_draws.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.interpreter_refusals.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.latched_failures.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.upload_bytes.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.readback_bytes.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(m_device->dev()->currentAllocatedSize()));
+			}
 		}
 
 #if MTL_DEBUG_LOGS

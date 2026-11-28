@@ -1,0 +1,117 @@
+#include "MTLStats.h"
+
+#ifdef RSX_ENABLE_METAL4
+
+#include "MTLInstrumentation.h"
+
+#include "Emu/system_config.h"
+#include "util/logs.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+
+namespace mtl
+{
+	namespace
+	{
+		// One capture per run.  Starting a second capture without stopping the
+		// first is an error the manager reports, and a hotkey that fires twice must
+		// not spam it.
+		std::atomic<bool> g_capture_done{false};
+		std::atomic<u64> g_capture_frame{~0ull};
+
+		u64 configured_capture_frame()
+		{
+			if (const char* from_env = std::getenv("RPCS3_MTL_CAPTURE"))
+			{
+				const unsigned long long value = std::strtoull(from_env, nullptr, 10);
+				return value ? static_cast<u64>(value) : 0;
+			}
+
+			return g_cfg.video.metal_capture_frame.get();
+		}
+	}
+
+	void capture_begin_frame(u64 frame, MTL::Device* device, MTL4::CommandQueue* queue)
+	{
+		if (g_capture_done.load(std::memory_order_acquire) || !device || !queue)
+		{
+			return;
+		}
+
+		const u64 target = configured_capture_frame();
+
+		if (!target || target != frame)
+		{
+			return;
+		}
+
+		if (g_capture_frame.exchange(frame, std::memory_order_acq_rel) == frame)
+		{
+			return;
+		}
+
+		NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+
+		MTL::CaptureManager* manager = MTL::CaptureManager::sharedCaptureManager();
+
+		MTL::CaptureDescriptor* descriptor = MTL::CaptureDescriptor::alloc()->init();
+		descriptor->setCaptureObject(static_cast<NS::Object*>(queue));
+		descriptor->setDestination(MTL::CaptureDestinationGPUTraceDocument);
+
+		// startCapture fails if the destination directory does not exist, and the
+		// default is a temporary path that is never created by the dumps.
+		std::error_code directory_error;
+		std::filesystem::create_directories(probe::dump_directory(), directory_error);
+
+		const std::string path = fmt::format("%smetal-frame-%llu.gputrace",
+			probe::dump_directory(), static_cast<unsigned long long>(frame));
+		NS::String* path_string = NS::String::string(path.c_str(), NS::UTF8StringEncoding);
+		NS::URL* url = NS::URL::fileURLWithPath(path_string);
+		descriptor->setOutputURL(url);
+
+		NS::Error* error = nullptr;
+
+		if (!manager->startCapture(descriptor, &error))
+		{
+			const char* message = (error && error->localizedDescription()) ? error->localizedDescription()->utf8String() : "unknown";
+			rsx_log.error("Metal 4: GPU capture could not start: %s", message);
+			g_capture_done.store(true, std::memory_order_release);
+		}
+		else
+		{
+			rsx_log.notice("Metal 4: GPU capture started for frame %llu, writing %s",
+				static_cast<unsigned long long>(frame), path);
+		}
+
+		descriptor->release();
+		pool->release();
+	}
+
+	void capture_end_frame(u64 frame)
+	{
+		if (g_capture_frame.load(std::memory_order_acquire) != frame)
+		{
+			return;
+		}
+
+		MTL::CaptureManager* manager = MTL::CaptureManager::sharedCaptureManager();
+
+		if (manager->isCapturing())
+		{
+			manager->stopCapture();
+			rsx_log.notice("Metal 4: GPU capture stopped for frame %llu", static_cast<unsigned long long>(frame));
+		}
+
+		g_capture_done.store(true, std::memory_order_release);
+	}
+
+	bool capture_active()
+	{
+		return MTL::CaptureManager::sharedCaptureManager()->isCapturing();
+	}
+}
+
+#endif // RSX_ENABLE_METAL4

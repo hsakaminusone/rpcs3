@@ -50,6 +50,12 @@ namespace mtl
 		// stay so the harness can assert the decode; pruning them is a harness
 		// decision, recorded in the E13 entry.
 		f32 point_size = 1.0f;
+		// D4: Metal has no line width, and neither does MoltenVK on Apple GPUs, so
+		// every line is one pixel here.  That is parity, not a missing feature, and
+		// the field is captured only so the dial harness can assert the decode.  A
+		// title that needs a wider line would have to expand each segment to two
+		// triangles offset by the screen-space normal; that is not implemented and
+		// no title has needed it yet.
 		f32 line_width = 1.0f;
 		bool line_smooth = false;
 		u32 user_clip_control = 0;

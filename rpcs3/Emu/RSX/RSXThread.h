@@ -36,6 +36,9 @@ extern atomic_t<bool> g_disable_frame_limit;
 extern rsx::frame_trace_data frame_debug;
 extern rsx::frame_capture_data frame_capture;
 
+#include <functional>
+#include <mutex>
+
 namespace rsx
 {
 	struct context;
@@ -288,6 +291,11 @@ namespace rsx
 
 		// I hate this flag, but until hle is closer to lle, its needed
 		bool isHLE{ false };
+
+		// R1-window: a mapping notification can arrive on the guest's mapping
+		// thread while the RSX thread installs or drops the handler.
+		std::mutex m_guest_mapping_mutex;
+		std::function<void(u32, u32)> m_guest_memory_mapped;
 		bool serialized = false;
 
 		int debug_level = CELL_GCM_DEBUG_LEVEL0;
@@ -442,6 +450,15 @@ namespace rsx
 		 * handles it immediately.
 		 */
 		void on_notify_memory_mapped(u32 address_base, u32 size);
+
+		// A backend that imported a guest range as one no-copy GPU buffer has to
+		// be told when the guest maps the range again, because the import keeps
+		// the physical page from the first import.  The handler runs on the
+		// guest's mapping thread; a backend must only queue work (R1-window).
+		// It is installed and dropped with set_guest_memory_mapped_handler(), which
+		// serialises against the mapping thread.
+		void notify_guest_mapping(u32 address_base, u32 size);
+		void set_guest_memory_mapped_handler(std::function<void(u32, u32)> handler);
 
 		/**
 		 * Notify that a section of memory is to be unmapped

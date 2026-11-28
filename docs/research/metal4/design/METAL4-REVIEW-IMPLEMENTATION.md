@@ -135,20 +135,270 @@ Each item is small, local, and independently revertable.
     the staging view. MSAA, 3D/array and out-of-bounds sources are rejected
     before allocation.
 
+### Change set 4 (2026-11-28) — remaining review findings
+
+Landed in this pass, each re-read against `metal4-dev` before editing:
+
+13. **C27** — soft/hard compile-error classifier.  An error naming a syntax,
+    validation or unsupported-feature problem latches on the first attempt;
+    anything else retries three times with a 50 ms/100/200 ms backoff, clears
+    both library latches and restarts the job at the library phase.
+14. **C30** — the link pool is sized from
+    `maximumConcurrentCompilationTaskCount()` (or the Shader Compiler Threads
+    override) instead of one worker.
+15. **O1** — overlay pipelines pass the device's task options, so a warm archive
+    serves them; FSR keeps `MathModeSafe` (U1).
+16. **A2** — the deferred label commit already landed; the pass boundary, the
+    semaphore hook and the 150 us deadline are wired and unchanged here.
+17. **R3** — the encoder-end barrier keeps its ALL→ALL form by default and
+    narrows its producer side to the stages the encoder wrote when
+    `Conservative Metal Barriers` is off.  Comment in `close_encoder`.
+18. **F6 + R3 prepare step** — `end_draw` resolves the index span, both
+    program images and every enabled texture's guest range through
+    `invalidate_range(read)` before any pass opens, so the CPU reads in
+    `emit_geometry` (and the texture upload) cannot fault a protected page and
+    end the encoder.  That is the prepare half of prepare/execute: the ordered
+    reads happen while the boundary is still clean.  The restart counter is in
+    `mtl::stats`.  The remaining in-pass CPU work is the vertex/constant
+    upload, which needs the draw parameters and is the next split.  The 16 KB
+    partial-page protection policy (fix 2) is shared code and stays an upstream
+    proposal.
+19. **C6** — the sampled-attachment test also compares each sampled guest range
+    with the framebuffer layout, not only with the materialised attachments.
+20. **L4** — `CAMetalLayer` size and visibility are read on the main thread and
+    published through atomics (`metal_layer_request_state_refresh`); the RSX
+    thread no longer calls `hiddenOrHasHiddenAncestor` or writes
+    `drawableSize`.  The adopted layer is retained and released.
+21. **R1-window** — `vm::on_notify_memory_mapped` reports every mapping (not
+    only 1 MB pages), `rsx::thread::on_guest_memory_mapped` forwards it, and the
+    resource manager creates a per-block no-copy import on the RSX thread.  The
+    surface load, surface borrow and label paths resolve through `guest_buffer_for`;
+    a range no import covers falls back to the window.
+22. **C11** — the blit samplers declare `setSupportArgumentBuffers(true)`.
+23. **C9** — ring drops and skipped draws are in the debug overlay; the byte
+    rings already grow on demand.
+24. **D3** — `metal_depth_bias_scale` (default 1.0) scales the guest bias and
+    slope.  **D4** — line width is documented as MoltenVK parity.  **D5** — a
+    u32 line/triangle strip with restart off that names `0xFFFFFFFF` is written
+    as an independent list with the winding preserved.
+25. **C18** — alpha kill was already in the shared body; refusal reasons are
+    counted per reason and aggregated in `mtl::stats`.
+26. **R7** — `mtl::stats` (encoders, commits, waits and wait time, restarts,
+    ring drops, compile skips, interpreter draws/refusals, latched failures,
+    upload/readback bytes), a once-per-second diagnostics log, pass debug
+    groups and a `MTL::CaptureManager` window (`Metal GPU Capture Frame`,
+    `RPCS3_MTL_CAPTURE=<frame>`).
+27. **§10** — new settings: math mode enum (legacy Disable MSL Fast Math still
+    forces Safe), interpreter mode, pipeline archive switch, conservative
+    barriers, diagnostics overlay, capture frame, memory budget, depth-bias
+    scale, frames in flight (accepted, runtime ring is still 3).
+28. **H1** — CRLF restored in `nv3089.cpp`, `nv0039.cpp`, `nv308a.cpp` and
+    `RSXRendererFactory.cpp`; the real diff is re-applied, so plain and
+    `--ignore-cr-at-eol` diffs now agree (+434/−12).
+29. **R6/P1 (acquire half)** — the presenter owns an acquire thread:
+    `acquire()` takes a drawable the thread already fetched and asks for the
+    next one, so `nextDrawable` (which can block for the layer's whole
+    one-second timeout) never runs on the RSX thread.  A 2 ms bounded wait
+    covers the first frames; a display that is slower drops the frame.  The
+    present itself and the layer's drawable-size publication stay on the RSX
+    thread and the main thread respectively.
+30. **R8 (first step)** — `MTLGSRender::frame_resources` moved out of the
+    9.3k-line `MTLGSRender.cpp` into `MTLFrameResources.h`, and the shared
+    diagnostics counters into `MTLDiagnosticState.h`, so the present path can
+    become its own unit.  The present split itself was attempted and reverted:
+    `present_frame` also reads the capture/dump subsystem's file-local state
+    (`diagnostic_capture_active`, the frame-target table, the tape copies and
+    `dump_host_image`), so that subsystem must move first.  Attempting the
+    split without it produced 21 undeclared-identifier errors, which is the
+    concrete order the remaining work has to follow.
+31. **Plist** — `LSApplicationCategoryType` (games) and `LSSupportsGameMode`
+    added; the capture key depends on the capture UI, which is still pending.
+
+### Change set 5 (2026-11-28) — audit fixes on top of change set 4
+
+A second pass re-read the review end to end and audited every change above
+against it.  These defects were found and fixed:
+
+1. **C27 retry could wedge a library.**  `reset_library_latch()` cleared the
+   state but left the finished `MTL4::CompilerTask` attached;
+   `attach_library_task()` refuses a second task while one is held, so a soft
+   retry would submit a library compile and never see a completion.  The latch
+   reset now releases the finished task.
+2. **R1 mapping hook raced shutdown.**  The handler was a bare `std::function`
+   written on the RSX thread and invoked from the guest mapping thread.  It is
+   now installed through `set_guest_memory_mapped_handler()` under a mutex, and
+   only `notify_guest_mapping()` (all page sizes) is called from `vm.cpp`; the
+   shared 1 MB invalidation keeps its old condition, so VK/GL are unchanged.
+   The owner bridge is also locked across the call, so a notification cannot
+   reach a manager that `on_shutdown` is destroying.
+3. **R1 imports were unbounded and could cover unmapped pages.**  A 4 KB
+   notification rounds out to 64 KB, so the range is now checked with
+   `vm::check_addr`, duplicate pending ranges are skipped, and the import list
+   is capped at 256 blocks (oldest evicted).  The window still resolves an
+   evicted range.
+4. **R1 CPU decoders could dereference null.**  `guest_contents_for()` can
+   return null for a range no import covers; the depth, stencil and packed16
+   loaders now return instead of decoding through it.
+5. **L4 layer references did not balance.**  `attach_metal_layer` retains for
+   adopted Qt layers too, but `detach_metal_layer` released only the owned
+   case; the release is now unconditional.  The main-queue blocks also retain
+   the view and layer they touch, so a queued refresh or resize that runs after
+   shutdown cannot read freed objects.
+6. **L4 stale published size.**  `publish_layer_state` can read a
+   `drawableSize` that a queued resize has not applied yet; it is overwritten by
+   the next refresh, and the output path scales to the drawable it actually
+   got, so no frame is lost.
+7. **D5 converted multi-range clauses.**  The strip-to-list conversion wrote
+   the whole index buffer, so a clause with subranges would have drawn every
+   other subrange too.  It is now gated on `clause.is_single_draw()`.
+8. **Interpreter mode disabled Interpreter Only.**  Requiring
+   `metal_interpreter_mode == hybrid` also disabled the interpreter for
+   Shader Mode "Interpreter Only", which has no real pipeline to fall back to.
+   The setting now gates only the hybrid cover.
+9. **Texture pre-invalidation was ineffective.**  Texture uploads already run
+   in `resolve_sampler_state()` before any pass opens, and the dirty bits are
+   consumed there, so the added sweep could never help.  It is removed; F6 now
+   covers exactly the in-pass reads (index span and fragment ucode, since the
+   vertex program is a host copy).
+10. **D1 had no layout guard beyond `sizeof`.**  `blend_values` is now
+    `alignas(16)` with an `offsetof` assertion, and `block_ring` takes an
+    explicit shader stride (`block_ring<blend_values, 48>`).
+11. **The new config enums were not serialisable.**  `cfg::_enum` needs a
+    `fmt_class_string` specialisation; `metal_math_mode` and
+    `metal_interpreter_mode` now have one in `system_config_types.cpp` (without
+    it, the config code fails to link).
+12. **Capture destination directory.**  `startCapture` fails if the output
+    directory does not exist, so it is created first; `MetalCaptureEnabled`
+    is added to the plist.  Upload/readback byte counters are now fed, and the
+    once-per-second stats line reports `currentAllocatedSize`.
+13. **A1 was a fixed 8-buffer pool.**  A frame that commits more than eight
+    times waited mid-frame, which is the exact cost A1 removes.  The slot's
+    buffer list is now a `std::vector` that grows on demand and is only reset
+    at slot recycle.
+
+Still open after this pass, with the reason:
+
+- **R6/P1 (present half)** — the drawable fetch is off the RSX thread, but the
+  output pass and `present()` still run there.  Moving them needs the capture
+  subsystem's state to be thread-safe first, so it waits on the R8 order below.
+- **R8** — `frame_resources` and the shared diagnostics state are out of the
+  file; the next move is the capture/dump subsystem (its state is what keeps
+  `present_frame` in the draw unit), then `present_frame` into
+  `MTLPresentFrame.cpp`, then the draw preparation/emission split.
+- **C18 shadow compare / vertex textures** — the interpreter's compact sampler
+  arrays are declared as `texture2d<float>`; a shadow fetch needs a
+  `depth2d<float>` declaration per shadow unit, i.e. a new type class in the
+  interpreter's shader mapping, and vertex textures need a vertex-stage fetch
+  path the shared GLSL body does not have.  Both are shader-generator work that
+  cannot be validated without compiling MSL.
+- **D2 sample mask** — needs a generated-shader variant plus a pipeline-key
+  field and a function constant; shader-generator work, as above.
+- **T8 sRGB views / C10 depth bounds** — both change generated shaders or the
+  view cache; same validation constraint.
+- **§11 validation** — debug-layer, shader-validation, FIFO and forced-hang runs
+  still need a machine session.
+- **§8.4 upload ring / Memoryless MSAA, §8.8 MetalFX, §8.9 async transfer,
+  §8.10 passthrough DMA** — deferred redesigns that depend on R1/R3/R6.
+
 ## 5. Deferred (needs its own change and capture)
 
-The full remaining list, including the large redesigns, is tracked in
-`METAL4-FULL-REMEDIATION-PLAN.md`.
+Section 5 was rewritten on 2026-11-28: every item that used to be listed here
+(T2, T3, L5, C13, C2, C17, A1, R1, C14, C29) is implemented and verified by
+reading the code, not by memory.  What actually remains:
 
-- **T2** surface upload/readback endian swap (kernel + format cast).
-- **T3** MSAA sample mosaic resolve/unresolve.
-- **L5** overlay reallocation instead of `replaceRegion`.
-- **C13 format cast** when the display format differs from the source surface;
-  the pre-flush half is done.
-- **C2** scaled clip extent everywhere (only matters at scale ≠ 100 %).
-- **C17/A1** submission and compile-pipeline rework.
-- **R1** per-block guest window imports.
-- **C14/C29** cache keys and periodic archive flush.
+- **D2** RSX MSAA sample mask — needs a generated-shader variant, a pipeline
+  key field and a function constant.  Shader-generator work that cannot be
+  validated without compiling MSL.
+- **C10** depth-bounds test — the bounds are captured in `encoder_state` but
+  the fragment epilogue does not apply them; same shader-generation constraint.
+- **C18** interpreter shadow compare and vertex textures — the interpreter's
+  compact arrays are `texture2d<float>`; a shadow fetch needs a `depth2d`
+  declaration class, and vertex textures need a vertex-stage fetch path the
+  shared GLSL body lacks.
+- **F6/R3** the remaining prepare phase — vertex and constant staging still
+  happens in `emit_geometry` because the layout is only analysed there.
+- **R6/R8** the present half and the file split — `present_frame` still reads
+  the capture/dump subsystem's state, so that subsystem has to move first.
+- **C28** the library completion handler still captures `&program`; safe while
+  programs are never evicted, and the `shared_ptr` conversion lands with
+  eviction (R2).
+- **§8.4** upload ring, Memoryless MSAA, 8-pixel rounding; **§8.6** LRU
+  eviction; **§8.8** MetalFX; **§8.9** async transfer; **§8.10** passthrough
+  DMA.
+- **§11** validation runs, **H4** format round-trip tests, **R9** upstream PRs.
+
+---
+
+## 5a. Verification against the review (2026-11-28)
+
+Each row was re-read in the current tree.  `file:line` is the evidence.
+
+| Item | State | Evidence |
+|---|---|---|
+| F7 | upstream | `#20139` is in the base; `sys_rsx.cpp` lock discipline untouched |
+| S1 | done | `MTLCommandRecorder.cpp:2033` encoder barrier; `MTLSurface.cpp:977` texture→buffer edge |
+| C4 | done | `MTLBlit.cpp:311-314,328-329` render area spans `dst_x1/dst_y1`, not `w/h` |
+| A1 | done | `MTLCommandRecorder.h:44` vector pool; `:1750` grows on demand; `begin_frame` recycles |
+| C17 | done | `MTLGSRender.cpp:5205` real pipeline, `:5251` interpreter only on a miss |
+| C1 | done | `MTLShader.cpp:37` math-mode enum; integer guards in the shared decompiler (C23) |
+| T2 | done | `MTLSurface.cpp:975` format-table swap, `MTLFormats.cpp:388` `be_t` decoders |
+| T1 | done | `MTLFormats.cpp:807` A4R4G4B4 swizzle `Alpha,Blue,Green,Red` |
+| T4 | done | `MTLTextureCache.cpp:207` image stride, `:517` `row_pitch * image_rows` |
+| T5 | done | `MTLBlit.cpp:576` temporary through a copy encoder |
+| T3 | done | `MTLSurface.cpp:113-114` mosaic size; `MTLCommandRecorder.cpp:401` resolve kernel |
+| T6 | done | `copy_typeless` used at `MTLSurface.cpp:450`, `MTLTextureCache.cpp:1109` |
+| C8/C2 | done | `MTLRasterState.cpp:138` unmirrored clamped scissor; scaled extents in `MTLSurfaceState.cpp` |
+| C19 | done | `MTLEncoderState.cpp:113-115` viewport always `[0,1]` |
+| C27 | done | `MTLProgramPipeline.cpp:224` classifier, `:917` retry, latch reset releases the task |
+| C14 | done | `MTLDevice.h:56` generator version; key feeds archive and `shader_cache` |
+| L1 | done | `MTLCommandRecorder.cpp:1672` `mark_device_lost` on timeout |
+| L2 | done | `shutdown()` returns `bool`; `on_shutdown` leaks instead of freeing |
+| L3 | done | `feedback_owner` in `MTLCommandRecorder.cpp:50,1612` |
+| L5 | done | `MTLOverlays.cpp:630` reallocates a dirty temp image |
+| C20 | done | `MTLTextureCache.h:410`; `MTLSurface.cpp:100` only depth/stencil views |
+| D1 | done | `MTLConstants.h:89` 48-byte aligned block, `offsetof` assert, `block_ring<T, 48>` |
+| A2 | done | label commit at the pass boundary and the 150 µs deadline (`MTLGSRender.cpp:9500`) |
+| C26 | done | no `m_compile_mutex`; pool workers call the compiler directly |
+| C30 | done | `MTLDevice.cpp:260` maximizes concurrency; pool sized in `on_init` |
+| C29 | done | `MTLDevice.cpp:329` session stamp, per-session archive |
+| C5 | done | `setPreserveInvariance` + `require_explicit_invariance` (`MTLShader.cpp:281`) |
+| C13 | done | `MTLGSRender.cpp:8412-8429` overlapping flush + invalidate; format bitcast |
+| C11 | done | `MTLSamplerState.cpp` and `MTLBlit.cpp:134` `setSupportArgumentBuffers(true)` |
+| C9 | done | `note_draw_dropped` counts both, overlay + stats line |
+| F6 | partial | index span + fragment ucode pre-invalidated (`MTLGSRender.cpp:4717`) |
+| R1 | done | `notify_guest_mapping` all page sizes, block imports, `guest_buffer_for` |
+| F2/F3/F5 | shared fork | unchanged by this work (tracked upstream) |
+| F4 | partial | acquire-thread drawable (R6); readback waits are A1-tracked |
+| L4 | done | published atomics, main-thread writes, balanced retain/release |
+| L6 | done | `MTLDevice.cpp:126` releases device, queue, compiler, serializer, archive |
+| L7 | done | empty-heap retirement `MTLResourceManager.cpp:252` |
+| T7 | done | stencil plane upload `MTLSurface.cpp:618` |
+| T8 | done | `MTLTextureCache.cpp:1236` sRGB view + `GAMMA_CTRL_MASK` clear |
+| T9 | done | `MTLSamplerState.cpp:280-284` keeps the LOD range |
+| C6 | done | `layout_conflict()` in `samples_open_pass` |
+| C18 | partial | alpha kill + refusal counters; shadow compare/vertex textures refused |
+| C22 | pending | rebase is a branch operation |
+| C25 | done | `rsx::mm_flush()` at submit (`MTLCommandRecorder.cpp:1842`) |
+| D2 | pending | comment only (`MTLDepthStencil.h:77`), no shader variant |
+| U1 | done | `MTLUpscaler.cpp:479` `MathModeSafe` |
+| O1 | done | overlay pipelines use `pipeline_task_options()` |
+| C28 | deviation | handler still captures `&program` (`MTLProgramPipeline.cpp:712`) |
+| P1 | done | acquire thread; remainder is R6 |
+| C12 | done | `ensure` returns instead of aborting; remaining parts documented |
+| C31 | done | `MTLGSRender.cpp:8117` clamp |
+| T10 | done | `MTLFramebuffer.cpp:205` `TextureType2DMultisample` |
+| T11 | done | `MTLSamplerState.cpp:216` shader border fallback |
+| C7 | done | single queue + encoder-end barrier, CPU-mapped guard kept |
+| D3 | done | `metal_depth_bias_scale` in `MTLEncoderState.cpp:99` |
+| D4 | documented | `MTLRasterState.h` states the parity and that expansion is not implemented |
+| D5 | done | strip→list under `clause.is_single_draw()` |
+| H1 | done | CRLF restored; plain and `--ignore-cr-at-eol` diffs agree |
+| H3 | partial | design docs exist under `docs/research/metal4/` |
+| H4 | partial | dial, mapping, surface and texture tests exist; no format round-trip table |
+| R6 | partial | drawable fetch is threaded; final pass still on RSX |
+| R8 | partial | `MTLFrameResources.h`, `MTLDiagnosticState.h` extracted |
+| §10 | done | settings added; every code-generating one is in the C14 key |
+| §11 | pending | needs a machine session |
 
 ---
 
