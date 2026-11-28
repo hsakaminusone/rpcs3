@@ -12,6 +12,32 @@
 
 namespace mtl::capture
 {
+	// One unit that sampled a bound render target.  Metal has neither the GL
+	// texture barrier nor Vulkan's feedback-loop layout, so the backend copies
+	// such a target; the witness records which path a unit took, per frame.
+	struct feedback_binding
+	{
+		MTL::Texture* image = nullptr;
+		u32 unit = 0;
+		u32 address = 0;
+		u32 target = 0;
+		u32 draw = 0;
+		bool copy = false;
+	};
+
+	constexpr u32 feedback_binding_capacity = 8;
+	using feedback_binding_table = feedback_binding[feedback_binding_capacity];
+
+	// The per-frame black total: a single frame can move a defect between
+	// patches, so the tally, not one patch's count, is what frames compare on.
+	u32& black_count();
+
+	// Units bound live vs copied this frame, and the last few such bindings.
+	u32& feedback_live();
+	u32& feedback_copy();
+	u32& feedback_binding_count();
+	feedback_binding_table& feedback_bindings();
+
 	// The last frame the current window covers; 0 when no window is armed.
 	u64& last_frame();
 

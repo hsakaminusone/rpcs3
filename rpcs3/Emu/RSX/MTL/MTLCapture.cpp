@@ -16,6 +16,37 @@ namespace mtl::capture
 		u64 g_last_frame = 0;
 		bool g_armed = false;
 		u64 g_snapshot_end = 0;
+
+		u32 g_black_count = 0;
+		u32 g_feedback_live = 0;
+		u32 g_feedback_copy = 0;
+		u32 g_feedback_binding_count = 0;
+		feedback_binding_table g_feedback_bindings{};
+	}
+
+	u32& black_count()
+	{
+		return g_black_count;
+	}
+
+	u32& feedback_live()
+	{
+		return g_feedback_live;
+	}
+
+	u32& feedback_copy()
+	{
+		return g_feedback_copy;
+	}
+
+	u32& feedback_binding_count()
+	{
+		return g_feedback_binding_count;
+	}
+
+	feedback_binding_table& feedback_bindings()
+	{
+		return g_feedback_bindings;
 	}
 
 	u64& last_frame()
