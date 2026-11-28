@@ -1,6 +1,6 @@
 # Metal 4 review — applicability and implementation
 
-**Status:** live implementation log. Companion to
+**Status:** live implementation log, current through `13ef532a8`. Companion to
 `docs/research/review/METAL4-BACKEND-REVIEW.md` (v1, 2026-11-27).
 **Tree:** `metal4-dev`, rebased onto `upstream/master` `0ca5eb0ef`
 (2026-11-25), base of this work `ddee3c969`.
@@ -330,26 +330,19 @@ Section 5 was rewritten on 2026-11-28: every item that used to be listed here
 (T2, T3, L5, C13, C2, C17, A1, R1, C14, C29) is implemented and verified by
 reading the code, not by memory.  What actually remains:
 
-- **D2** RSX MSAA sample mask — needs a generated-shader variant, a pipeline
-  key field and a function constant.  Shader-generator work that cannot be
-  validated without compiling MSL.
-- **C10** depth-bounds test — the bounds are captured in `encoder_state` but
-  the fragment epilogue does not apply them; same shader-generation constraint.
 - **C18** interpreter shadow compare and vertex textures — the interpreter's
   compact arrays are `texture2d<float>`; a shadow fetch needs a `depth2d`
   declaration class, and vertex textures need a vertex-stage fetch path the
   shared GLSL body lacks.
 - **F6/R3** the remaining prepare phase — vertex and constant staging still
   happens in `emit_geometry` because the layout is only analysed there.
-- **R6/R8** the present half and the file split — `present_frame` still reads
-  the capture/dump subsystem's state, so that subsystem has to move first.
-- **C28** the library completion handler still captures `&program`; safe while
-  programs are never evicted, and the `shared_ptr` conversion lands with
-  eviction (R2).
+- **R6/R8** the present half and the file split — `present_frame` reads the
+  capture/dump subsystem, so that subsystem moves first.  Four units are out;
+  `MTLGSRender.cpp:2607-2769` (the tape block) is the remainder.  Status in §5c.
 - **§8.4** upload ring, Memoryless MSAA, 8-pixel rounding; **§8.6** LRU
   eviction; **§8.8** MetalFX; **§8.9** async transfer; **§8.10** passthrough
   DMA.
-- **§11** validation runs, **H4** format round-trip tests, **R9** upstream PRs.
+- **§11** validation runs, **R9** upstream PRs.
 
 ---
 
@@ -393,7 +386,7 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | F6 | partial | index span + fragment ucode pre-invalidated before the pass opens; the vertex/constant ring fills in `emit_geometry` still read guest memory in-pass and need the R3 prepare split |
 | R1 | done | `notify_guest_mapping` all page sizes, block imports, `guest_buffer_for` |
 | F2/F3/F5 | shared fork | unchanged by this work (tracked upstream) |
-| F4 | partial | acquire-thread drawable (R6); readback waits are A1-tracked |
+| F4 | partial | the drawable is fetched on the acquire thread, so the RSX thread no longer waits on `nextDrawable`; the output pass still runs there (R6); readback waits are A1-tracked |
 | L4 | done | main-thread writes, balanced retain/release, and the published size is now read: a drawable whose texture does not match the applied size is skipped instead of presented at the old extent |
 | L6 | done | `MTLDevice.cpp:126` releases device, queue, compiler, serializer, archive |
 | L7 | done | empty-heap retirement `MTLResourceManager.cpp:252` |
@@ -401,7 +394,7 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | T8 | done | `MTLTextureCache.cpp:1236` sRGB view + `GAMMA_CTRL_MASK` clear |
 | T9 | done | `MTLSamplerState.cpp:280-284` keeps the LOD range |
 | C6 | done | `layout_conflict()` in `samples_open_pass` |
-| C18 | partial | alpha kill + refusal counters; shadow compare/vertex textures refused |
+| C18 | partial, by decision | alpha kill + refusal counters; shadow compare and vertex textures refused with a counter each.  The interpreter body is shared with GL/VK (`MTLShaderInterpreter.cpp:699,:726`), so supporting them changes two backends and needs a title capture — see §5c |
 | C22 | pending | rebase is a branch operation |
 | C25 | done | `rsx::mm_flush()` at submit (`MTLCommandRecorder.cpp:1842`) |
 | D2 | done (variant-free) | the epilogue writes `gl_SampleMask[0]` from `mtl_rasteriser_state.z` (`MTLFragmentProgram.cpp:660`), fed at `MTLGSRender.cpp:6483`; the review's function-constant variant is not used, so HSR is given up on every draw |
@@ -419,9 +412,9 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | D5 | done | strip→list under `clause.is_single_draw()` |
 | H1 | done | CRLF restored; plain and `--ignore-cr-at-eol` diffs agree |
 | H3 | partial | design docs exist under `docs/research/metal4/` |
-| H4 | partial | dial, mapping, surface and texture tests exist; no format round-trip table |
-| R6 | partial | drawable fetch is threaded; the output pass and `present()` still run on the RSX thread |
-| R8 | partial | `MTLFrameResources.h` and `MTLDiagnosticState.h` extracted; no separate present/draw translation units yet |
+| H4 | done | dial, mapping, surface and texture tests plus the format round-trip table (`rpcs3/tests/test_rsx_metal4_format_roundtrip.cpp`) |
+| R6 | partial | drawable fetch is threaded (P1 closed); the output pass and `present()` still run on the RSX thread.  Blocked on R8's present translation unit, not on design: see §5c |
+| R8 | in progress | extracted: `MTLFrameResources.h`, `MTLDiagnosticState.h` (state only), `MTLFrameCapture.h/.cpp` (readback), `MTLCapture.h/.cpp` (window, witness, tape freeze).  Left: the tape block, `MTLPresentFrame.cpp`, then the draw prepare/emit split |
 | §10 | done (config only) | settings added and read; frames-in-flight is live through `active_frame_slot_count()`; only invariance has a Qt widget |
 | §8.6 | done | budget = setting or `recommendedMaxWorkingSetSize`, `memory_load_severity()`, a throttled per-flip reclaim (sections at severe, held objects at moderate) and `currentAllocatedSize` in the stats line |
 | R1 timeline | done (ZCULL included) | slot idleness and waits are on the shared event, and the ZCULL gate now accepts `signaled_value() >= end_value`; the feedback count stays as a fallback |
@@ -453,6 +446,54 @@ resolved, reclassified, or left open with the reason.
 
 ---
 
+## 5c. R1/R2 and the R8 split (2026-11-28, later passes)
+
+### Landed
+
+| Commit | Change | Verification |
+|---|---|---|
+| `1901a6367` | R1/R2: objects retire on the completion timeline.  `resource_manager::set_open_commit_value` stamps a release with the value of the commit that opened the frame, `collect_releases(signaled)` frees what the timeline has passed; the recorder publishes at `begin_frame` and collects after each `commit_slot`.  ZCULL's `end_value` replaces the feedback-count gate; the count stays as a fallback for a pre-first-commit query | `-fsyntax-only`, `MTLCommandRecorder.cpp`, `MTLResourceManager.cpp`, `MTLZCULL.cpp` |
+| `e5e16f8b6` | per-slot EASU/RCAS `ArgumentTable`s (one table per frame in flight, indexed by `recorder.slot()`), compiler pool size logged at `set_worker_count`, `await_value` fails immediately after device loss | `MTLUpscaler.cpp`, `MTLProgramPipeline.cpp`, `MTLCommandRecorder.cpp` |
+| `14ed1ce7c` | R8: `dump_host_image` + host-format size helpers into `MTLFrameCapture.h/.cpp`, registered in `rpcs3/Emu/CMakeLists.txt`.  The old definition was inside `#if MTL_DEBUG_LOGS` while its declaration was unconditional | `MTLFrameCapture.cpp`, `MTLGSRender.cpp` |
+| `a7d006f43` | R8: the capture window into `MTLCapture.h/.cpp` — `last_frame()`, `armed()`, `snapshot_end()`, `active()` | `MTLCapture.cpp`, `MTLGSRender.cpp` |
+| `af490004a` | R8: black tally + feedback witness; `mtl::capture::feedback_binding` and its four accessors | same |
+| `13ef532a8` | R8: tape freeze — `tape_frozen()`, `tape_freeze()` | same |
+
+### Why the capture state moves by reference
+
+Every accessor returns a **reference to state private to `MTLCapture.cpp`**, and
+`MTLGSRender.cpp` binds those to the names its diagnostics already used
+(`u64& diagnostic_capture_last_frame = mtl::capture::last_frame();`).  One owner
+of the state, no call-site churn, and no window in which two copies can disagree.
+This is what makes each move a small commit instead of a rename of ~200 sites.
+
+### Pending in R8
+
+1. `MTLGSRender.cpp:2607-2769`: `diagnostic_tape_slot`, `_slot_for`, `_reserve`,
+   `_copy` and `_flush`.  One block: the ring depth, the 512 MB / 448 MB budgets,
+   the max-dimension rule and the flush's readback are one policy.  Moving `copy`
+   without `slot_for`/`reserve` splits the allocator across two units.
+2. `diagnostic_frame_targets[12]` and `diagnostic_target_tally`
+   (`MTLGSRender.cpp:738`) — read by the same dumps, moves with the tape.
+3. `MTLPresentFrame.cpp` — `get_present_source`, `present_frame`, `post_present`
+   moved verbatim; then R6's queue and thread.
+
+### Deviations from the review doc
+
+| Review item | What the review asked | What is implemented | Why |
+|---|---|---|---|
+| R1 | retire on an object's own slot list | retire on the frame's open commit value, with the recording-slot list kept for objects that predate the first commit | the value is already published by `commit_slot`; a per-object list allocates on every retire |
+| R2 | remove the slot list outright | kept as an explicit fallback | an object created before the first commit has no value to stamp |
+| D2 | sample mask from a function constant, HSR kept | mask from `mtl_rasteriser_state.z`, HSR given up per draw | no generated-shader variant is needed, and no MSL is compiled in this work |
+| C10 | discard behind an enable bit | unconditional discard with `[0,1]` bounds when the guest test is off | one pipeline shape instead of two |
+| C18 | implement shadow compare and vertex textures | refusal + per-reason counter | the interpreter body is shared with GL/VK; adding `depth2d` and a vertex fetch path changes two backends and cannot be validated here |
+| F6 | move the whole prepare phase | index span and fragment ucode pre-invalidated; vertex/constant fills stay in `emit_geometry` | they are the R3 prepare split, which needs the R8 draw units first |
+| R6 | present thread with a depth-2 queue | not started | depends on `MTLPresentFrame.cpp`, which depends on the tape block above |
+| §10 | Qt widgets for every `metal_*` setting | config-file settings only; invariance has a widget | each widget needs an `emu_settings_type` entry, a `.ui` row and a tooltip, none verifiable here |
+| R3 | narrow barrier scope as the default | conservative barriers default on, narrow scope opt-in | the narrow producer scope is unvalidated |
+
+---
+
 ## 6. Log
 
 | Date | Change | Build | Tests |
@@ -462,6 +503,8 @@ resolved, reclassified, or left open with the reason.
 | 2026-11-27 | T5 in-place blit staging (`cc7157d43`); full remediation plan created | `build-tests`, arm64 Release: clean | `rpcs3_test`: 690/690, 2 disabled; `.metal4-release-scrub.py check`: clean |
 | 2026-11-28 | the review's local findings (`1045f29be`) | not built in this session (user asked for no full build) | `-fsyntax-only` over 38 Metal/shared TUs: clean |
 | 2026-11-28 | C28 slot, frames-in-flight reader, §8.6 reclaim, per-file audit fixes (this pass) | not built (same instruction) | `-fsyntax-only` over every touched TU: clean |
+| 2026-11-28 | R1/R2 retirement on the completion timeline, ZCULL gate, per-slot FSR tables, device-loss fast fail (`1901a6367`, `e5e16f8b6`) | not built (same instruction) | `-fsyntax-only`: `MTLCommandRecorder`, `MTLResourceManager`, `MTLZCULL`, `MTLUpscaler`, `MTLProgramPipeline` |
+| 2026-11-28 | R8 units: capture readback, window, witness, tape freeze (`14ed1ce7c`, `a7d006f43`, `af490004a`, `13ef532a8`) | not built (same instruction) | `-fsyntax-only`: `MTLFrameCapture.cpp`, `MTLCapture.cpp`, `MTLGSRender.cpp` |
 
 ### Notes from this pass
 
