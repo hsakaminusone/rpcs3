@@ -261,10 +261,30 @@ TEST(MTLFormatRoundTrip, AWordSwapIsItsOwnInverse)
 
 TEST(MTLFormatRoundTrip, EverySurfaceColorFormatHasAHostFormatAndTexelSize)
 {
-	for (u32 raw = static_cast<u32>(rsx::surface_color_format::x1r5g5b5_z1r5g5b5);
-		raw <= static_cast<u32>(rsx::surface_color_format::x32); ++raw)
+	// The CELL_GCM_SURFACE_* values are not contiguous (6 and 7 are gaps, and
+	// the x8b8g8r8/a8b8g8r8 values come after x32), so iterate the enum members
+	// explicitly.  A raw integer range would cast invalid values such as 6 and
+	// 7 into the enum, and get_format_block_size_in_bytes throws on them.
+	constexpr std::array formats{
+		rsx::surface_color_format::x1r5g5b5_z1r5g5b5,
+		rsx::surface_color_format::x1r5g5b5_o1r5g5b5,
+		rsx::surface_color_format::r5g6b5,
+		rsx::surface_color_format::x8r8g8b8_z8r8g8b8,
+		rsx::surface_color_format::x8r8g8b8_o8r8g8b8,
+		rsx::surface_color_format::a8r8g8b8,
+		rsx::surface_color_format::b8,
+		rsx::surface_color_format::g8b8,
+		rsx::surface_color_format::x8b8g8r8_z8b8g8r8,
+		rsx::surface_color_format::x8b8g8r8_o8b8g8r8,
+		rsx::surface_color_format::a8b8g8r8,
+		rsx::surface_color_format::w16z16y16x16,
+		rsx::surface_color_format::w32z32y32x32,
+		rsx::surface_color_format::x32,
+	};
+
+	for (const rsx::surface_color_format format : formats)
 	{
-		const auto format = static_cast<rsx::surface_color_format>(raw);
+		const u32 raw = static_cast<u32>(format);
 		const MTL::PixelFormat host = mtl::get_surface_color_format(format);
 
 		EXPECT_NE(host, MTL::PixelFormat::PixelFormatInvalid) << "format " << raw;
