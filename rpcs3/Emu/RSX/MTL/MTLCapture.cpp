@@ -22,6 +22,25 @@ namespace mtl::capture
 		u32 g_feedback_copy = 0;
 		u32 g_feedback_binding_count = 0;
 		feedback_binding_table g_feedback_bindings{};
+
+		bool g_tape_frozen = false;
+	}
+
+	bool& tape_frozen()
+	{
+		return g_tape_frozen;
+	}
+
+	void tape_freeze()
+	{
+		if (!probe::tape_depth() || g_tape_frozen)
+		{
+			return;
+		}
+
+		g_tape_frozen = true;
+		MTL_NOTE(2, "Metal 4: pixel tape frozen at frame %llu, depth %u",
+			static_cast<unsigned long long>(mtl::diagnostic_frame_index), probe::tape_depth());
 	}
 
 	u32& black_count()

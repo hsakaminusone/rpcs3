@@ -100,7 +100,12 @@ namespace mtl
 
 	// TODO(excise): level 5; the rolling tape is frozen where a window is armed,
 	// so an automatic trigger keeps the frames before it too.
-	void diagnostic_tape_freeze();
+	// The freeze has to be seen by the flip, so it lives with the rest of the
+	// capture window in MTLCapture.cpp; this keeps the name the call sites use.
+	inline void diagnostic_tape_freeze()
+	{
+		mtl::capture::tape_freeze();
+	}
 
 	namespace
 	{
@@ -2633,7 +2638,7 @@ namespace mtl
 	// keeps a pathological guest extent from sizing a persistent buffer.
 	constexpr u32 diagnostic_tape_max_dimension = 2048;
 	std::vector<diagnostic_tape_slot> diagnostic_tape;
-	bool diagnostic_tape_frozen = false;
+	bool& diagnostic_tape_frozen = mtl::capture::tape_frozen();
 	u64 diagnostic_tape_bytes = 0;
 	u64 diagnostic_tape_allocated = 0;
 	u32 diagnostic_tape_dumps = 0;
@@ -2766,17 +2771,6 @@ namespace mtl
 		slot->valid = true;
 	}
 
-	void diagnostic_tape_freeze()
-	{
-		if (!probe::tape_depth() || diagnostic_tape_frozen)
-		{
-			return;
-		}
-
-		diagnostic_tape_frozen = true;
-		MTL_NOTE(2, "Metal 4: pixel tape frozen at frame %llu, depth %u",
-			static_cast<unsigned long long>(diagnostic_frame_index), probe::tape_depth());
-	}
 
 	void diagnostic_tape_flush(command_recorder& recorder)
 	{
