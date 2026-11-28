@@ -875,6 +875,16 @@ namespace mtl
 			return;
 		}
 
+		// R2: the commit value is exact where the slot is not.  The recording
+		// commit can still reference the object, and every earlier commit has a
+		// smaller value, so "timeline reached this value" is the first safe moment
+		// (one queue, monotone values).
+		if (m_open_commit_value)
+		{
+			m_pending_releases.push_back({ m_open_commit_value, allocation });
+			return;
+		}
+
 		if (m_deferred.empty())
 		{
 			allocation->release();
@@ -882,6 +892,46 @@ namespace mtl
 		}
 
 		m_deferred[m_frame_slot % static_cast<u32>(m_deferred.size())].push_back(allocation);
+	}
+
+	void resource_manager::collect_releases(u64 signaled_value)
+	{
+		if (!signaled_value || m_pending_releases.empty())
+		{
+			return;
+		}
+
+		// The timeline is monotone and one queue orders every commit, so an entry
+		// whose value the event has reached can reference nothing in flight.
+		usz keep = 0;
+
+		for (usz index = 0; index < m_pending_releases.size(); ++index)
+		{
+			pending_release& entry = m_pending_releases[index];
+
+			if (entry.value <= signaled_value)
+			{
+				if (const auto found = m_spans.find(entry.allocation); found != m_spans.end())
+				{
+					const allocation_span& span = found->second;
+					span.pool->free(span.block, span.offset, span.size);
+					m_spans.erase(found);
+				}
+
+				m_residency.remove(entry.allocation);
+				entry.allocation->release();
+				continue;
+			}
+
+			if (keep != index)
+			{
+				m_pending_releases[keep] = entry;
+			}
+
+			++keep;
+		}
+
+		m_pending_releases.resize(keep);
 	}
 
 	void resource_manager::garbage_collect()

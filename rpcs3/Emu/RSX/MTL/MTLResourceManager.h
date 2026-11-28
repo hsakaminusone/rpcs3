@@ -192,11 +192,22 @@ namespace mtl
 		void drain_quarantine();
 
 		// Deferred release (HLD-02 I7).  A Metal 4 command buffer holds no strong
-		// reference, so an object must survive until every frame that can reference it
-		// completes.  A release is queued on the frame slot that asks for it and runs
-		// when that slot's frame completes, which is the first moment nothing on the
-		// queue can still reference it.
+		// reference, so an object must survive until every commit that can reference
+		// it has signalled.  With a commit value published (R2), the release is
+		// stamped with the value of the commit that is recording and freed when the
+		// completion timeline reaches it.  Before the recorder publishes one, the
+		// release falls back to the recording frame slot, which is the older rule.
 		void defer_release(MTL::Allocation* allocation);
+
+		// The value the commit that is recording will signal (R2).  Zero until the
+		// recorder has committed once, which keeps the slot fallback for objects
+		// created before the first commit.
+		void set_open_commit_value(u64 value) { m_open_commit_value = value; }
+
+		// Release every queued object whose stamp the completion timeline has
+		// reached.  Called by the recorder after a commit and at a frame begin.
+		void collect_releases(u64 signaled_value);
+
 		void garbage_collect();
 
 	private:
@@ -246,8 +257,19 @@ namespace mtl
 		// allocation path but depends only on these two values.
 		std::map<std::pair<u64, u64>, MTL::SizeAndAlign> m_buffer_size_align;
 		std::unordered_map<MTL::Allocation*, allocation_span> m_spans;
+		// The slot fallback for a release queued before the first commit.
 		std::vector<std::vector<MTL::Allocation*>> m_deferred;
 		std::vector<MTL::Allocation*> m_quarantine;
+
+		// R2: the commit-value queue.  Each entry names the completion value the
+		// object was last visible to, and is freed once the timeline reaches it.
+		struct pending_release
+		{
+			u64 value = 0;
+			MTL::Allocation* allocation = nullptr;
+		};
+		std::vector<pending_release> m_pending_releases;
+		u64 m_open_commit_value = 0;
 		u32 m_frame_slot = 0;
 		// One monotonic serial per recorded frame, and per-slot completion.  The
 		// slot that just went idle completed the frame it was last given, which is

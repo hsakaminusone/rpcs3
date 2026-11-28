@@ -1,0 +1,242 @@
+# R1–R8 execution plan (2026-11-28)
+
+This is the working plan for the review's long-term redesigns.  It records what
+has landed, what each remaining item actually needs in this tree, and the order
+that keeps every step verifiable between builds.  The authoritative behaviour
+notes stay in `METAL4-REVIEW-IMPLEMENTATION.md`; this file is the engineering
+plan.
+
+Every step below obeys two rules:
+
+1. **One lifetime model.** A GPU object is freed when the completion timeline
+   passes the value of the commit that could still reference it.  Nothing
+   reaches for "the slot" when a value is available.
+2. **No step needs a build to be reviewable.** Each step is either a pure move,
+   a new accessor with no behaviour change, or a switch with the old path kept
+   behind a setting until the new one is measured.
+
+---
+
+## R1. Submission v2: one timeline, every commit tracked
+
+**Landed.**
+
+- `command_recorder::commit_slot` already assigns `++m_completion_sequence`, sets
+  `slot.completion_value`, and calls `m_queue->signalEvent(m_completion_event,
+  completion)` — one monotone value per commit on one queue.
+- **New:** `open_commit_value()` (the value the commit being recorded will
+  signal) and `signaled_value()` (what the GPU has reached).
+- **New:** `resource_manager::set_open_commit_value()` /
+  `collect_releases(signaled)` — the retire-on-value queue (R2).
+- **New:** the ZCULL gate now accepts the event as proof:
+  `signaled_value() >= entry.end_value` (`MTLZCULL.cpp`), with the delivered
+  commit count kept as the fallback for a query already in a closed commit.
+
+**Already event-based, verified while writing this plan.** `slot_idle()` compares
+`slot.completion_value` against `signaledValue()`, `await_slot()` forwards to
+`await_value()`, and `await_value()` is a bounded wait on the event with a pause
+spin — no feedback round trip is on the RSX thread's path.
+
+**Remaining.**
+
+1. **The feedback block becomes diagnostic.** `on_feedback` keeps the counters,
+   the GPU timing gauges and the device-lost detection; its `m_completed`
+   counter only feeds the ZCULL fallback and the diagnostics now.  One
+   `m_device_lost` path stays as it is.
+2. **Readback waits.** `flush_for_readback` and `await_value` are value based;
+   audit that every remaining `await_slot` call site names a value.
+3. **Error propagation.** A commit error sets the lost flag and must also bump
+   the timeline so waiters never block on a value that will never signal.
+
+Risk: a slot that never reports must still be recyclable.  The bound in
+`await_slot` already handles it; with the event the bound applies to
+`waitUntilSignaledValue`.
+
+---
+
+## R2. Lifetime v2: one queue, one rule
+
+**Landed.**
+
+- `resource_manager::defer_release` stamps `m_open_commit_value` when it is
+  published and falls back to the recording slot before the first commit.
+- `collect_releases(signaled)` frees every stamped object the timeline has
+  passed, untracking its heap span and removing it from the residency set.
+- The recorder publishes the open value at a frame begin and after every commit,
+  and collects at both points (RSX thread only; the queue and the span map are
+  not touched from the feedback thread).
+- The guest-import path (R1-window) uses the same queue: a replaced block, an
+  evicted block and a cached label page over one are deferred, never released in
+  place.
+
+**Remaining.**
+
+1. **Remove the slot fallback** once every object is created inside a frame with
+   a published value.  Then `m_deferred`, `quarantine` and `drain_quarantine`
+   collapse into the one queue.  The surfaces' frame-serial reuse test
+   (`is_frame_complete`) keeps its own clock, which is a different question: it
+   asks when guest memory may be reused, not when an object may be freed.
+2. **`mtl::ref<T>`.** A three-line RAII wrapper (`retain` in the constructor,
+   `release`/`defer_release` in the destructor) for the objects the `device` and
+   the passes own: the FSR pipelines, the overlay pipelines, the resolve
+   pipelines and the swap library.  `MTLDevice.cpp` already releases them by
+   hand in `shutdown()`; the wrapper makes that list impossible to forget.
+3. **Per-slot argument tables for FSR and overlays.** Today one table per pass is
+   rewritten every frame (`MTLUpscaler.cpp`, `MTLOverlays.cpp`).  It is safe
+   only while tables are captured at encode time.  Give each pass
+   `std::array<table, frame_slot_count>` and index by `recorder.slot()`, exactly
+   as the draw path does.  No lifetime change, no dependency on the present
+   thread.
+4. **CPU-write check.** `cpu_write_check(obj)` in a debug build: a
+   `replaceRegion`/`contents()` write on an object whose stamp the timeline has
+   already passed is a use-after-submit and should assert with the object's
+   stamp.
+
+---
+
+## R3. Barriers and encoder structure
+
+**Landed.** Encoder-end producer narrowing (`m_encoder_writes`), the conservative
+switch (now defaulting to on), the label commit at a pass boundary, the 150 µs
+deadline, and the per-pass debug group.
+
+**Remaining.**
+
+1. **`copy_write_set`.** The compute encoder records `Blit | Dispatch` today.  A
+   copy that only reads a buffer and writes a texture does not need the dispatch
+   stage.  Track the stages per encoded command in a small bitset
+   (`m_encoder_writes |= command_stages`) — the sites are the `copyFrom*`,
+   `fillBuffer` and `dispatchThreads` wrappers in `MTLCommandRecorder.cpp`.
+   Cheap, and only widens what is already there when in doubt.
+2. **Prepare/execute split (the F6 remainder).** `emit_geometry` currently
+   resolves the draw, fills the vertex/constant rings and encodes into one
+   function.  The split:
+   - `prepare_draw()`: the visitor's `vertex_input_state`, the ring allocations,
+     `write_vertex_data_to_memory`, the constant fill, the pipeline-dependency
+     decode.  Runs with no encoder open, so a guest read flushes a section
+     without ending a pass.
+   - `encode_draw()`: argument tables, encoder state, the draw calls.
+   The restart path stays for the residual reads (a texture uploaded by a
+   pipeline dependency), but it should stop firing for vertex/index/constant
+   data.  Measured by `mtl::stats::pass_restarts`.
+3. **Per-draw-clause debug groups.** Gate on `metal_diagnostics` and use a
+   fixed `MTLSTR` per draw index bucket (no per-draw `NS::String` allocation).
+   The capture then names a clause, not just a pass.
+
+---
+
+## R4. Shader compilation
+
+**Landed.** C17/C26/C27/C29/C30/C14: the classifier and retry, the worker pool
+sized by `maximumConcurrentCompilationTaskCount`, per-session archives, the
+generator-versioned key, and the refcounted library slot.
+
+**Remaining.**
+
+1. **Split the pipeline key** into `shader_key` (code generation) and `spec_key`
+   (blend/format/sample state) and cache the unspecialised pipeline per shader
+   key.  `pipeline_properties::operator==` is the one place to split
+   (`MTLPipeline.cpp`), and the cache `map<key, pipeline>` becomes
+   `map<shader_key, unspecialised>` + `map<(shader_key, spec_key), state*>`.
+   This needs Apple's flexible pipeline support to pay off; without it the split
+   still removes duplicate compiles of the same MSL.
+2. **Pool validation.** Log `maximumConcurrentCompilationTaskCount`, the pool
+   size and the per-worker compile counts once at level 2, so a run says whether
+   the concurrency assumption held.
+3. **AOT export.** A debug action that writes the archive's `metal-tt` script
+   for a session.  The serializer is already attached; this is an export path,
+   not a new subsystem.
+
+---
+
+## R5. One format description
+
+**Landed.** T1–T11, and the per-backend tables are covered by the table tests,
+including the new byte-level round-trip file.
+
+**Remaining.** A shared `rsx::format_description` (guest channels, host format,
+swizzle, transfer size, sRGB view, BC/DXT expansion, swap flag) consumed by
+Metal, VK and GL.  This is an upstream-first change: propose it as a refactor of
+`TextureUtils` with the three tables as adapters, land it in the shared tree,
+then delete the per-backend copies.  Doing it fork-only would drift again.
+
+---
+
+## R6. Present v2: the present thread
+
+**Not started.** This is the largest item and the one the review values most
+after A1.  The current state: `presenter` owns an acquire thread (the drawable
+fetch), while `present_frame`, the output pass and `present()` still run on the
+RSX thread.
+
+**Design.**
+
+1. RSX thread: commit the frame's scene work, then push
+   `{present_source_texture, completion_value, output_geometry}` onto a depth-2
+   queue and return.  No drawable is touched on this thread.
+2. Present thread: wait for `completion_value` with the shared event, acquire a
+   drawable, encode the final pass (copy, upscale, overlay) in its own command
+   buffer on the same queue, signal the drawable, commit.  It owns its own
+   argument tables and an allocator ring.
+3. Main thread: owns the layer (already true — size/format/visibility are
+   published and read).
+4. Queue full: replace the oldest pending frame (full sync) or drop it (adaptive
+   /no sync), matching the vsync mode.
+
+**Steps, each shippable.**
+
+1. **Extract the capture/dump subsystem** from `MTLGSRender.cpp` into
+   `MTLFrameCapture.h/.cpp`: `diagnostic_capture_active`, the frame-target table,
+   the tape copies and `dump_host_image`.  This is the blocker that made the
+   earlier split attempt fail with 21 undeclared identifiers.
+2. **Move present into `MTLPresentFrame.cpp`** with no behaviour change:
+   `get_present_source`, `present_frame`, `post_present`.  Pure move, one commit.
+3. **Introduce `mtl::present_request`** and have `present_frame` take one, still
+   called synchronously from the RSX thread.  No threading yet; this step is
+   what makes the thread possible.
+4. **Add the queue and the thread**, behind `metal_present_thread` (default off),
+   with the synchronous path kept for one release.
+5. **Measure**: `mtl::stats::gpu_waits`, `wait_microseconds` and the acquire
+   stall counters before/after; the RSX thread's present time must go to zero.
+
+**Why it is staged this way.** The present path reads RSX state
+(`RSX(m_ctx)->overlay_manager()`, the avconfig, the output geometry).  Moving it
+before the capture subsystem and the request struct exist means moving those
+reads too, in the same commit — which is why the earlier attempt could not
+compile.
+
+---
+
+## R8. File structure
+
+**Landed.** `MTLFrameResources.h`, `MTLDiagnosticState.h`.
+
+**Remaining, in the order the plan needs them.**
+
+1. `MTLFrameCapture.h/.cpp` — the capture/dump subsystem (also R6 step 1).
+2. `MTLPresentFrame.cpp` — present (R6 step 2).
+3. `MTLDrawPrepare.cpp` — the prepare half of `end_draw` and the guest reads of
+   `emit_geometry` (R3 step 2).
+4. `MTLDrawEmit.cpp` — encoding the draw and the subranges.
+5. `MTLSync.cpp` — labels, semaphores, `sync_label`, local tasks, access
+   violations.
+
+Each is one commit with no logic change, so `git log -L` survives.
+
+---
+
+## Verification per step
+
+| Step | What proves it |
+|---|---|
+| R1 idleness from the event | `mtl::stats::gpu_waits` / `wait_microseconds` drop; no slot timeout in a long run |
+| R2 removal of the slot fallback | no `m_deferred` growth; `currentAllocatedSize` flat over a 10-minute run |
+| R2 per-slot tables | one pass per frame still encodes the same argument table ids per slot |
+| R3 `copy_write_set` | unchanged output; barriers/frame count from the capture |
+| R3 prepare split | `pass_restarts` reaches zero in titles that used to restart |
+| R4 key split | program cache lookups vs pipeline builds in the overlay |
+| R6 present thread | RSX present time ~0; acquire stalls in the present thread only |
+| R8 | byte-identical behaviour between the move's parent and child commits |
+
+Until a machine session runs these, each step is code inspection only and the
+plan says so.

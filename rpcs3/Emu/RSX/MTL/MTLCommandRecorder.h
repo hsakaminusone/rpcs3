@@ -121,6 +121,14 @@ namespace mtl
 		// a result is readable in the frame that produced it (Q4).
 		u64 completed_commits(u32 slot) const;
 
+		// R1: the completion timeline, for gates that do not need a feedback.  The
+		// open value is the value the commit that is recording will signal, and
+		// `signaled_value` is what the GPU has actually reached.  A query encoded
+		// in the open buffer is final once the signalled value reaches the open
+		// value, which is one wait on the event rather than a feedback round trip.
+		u64 open_commit_value() const { return m_completion_sequence + 1; }
+		u64 signaled_value() const { return (m_completion_event ? m_completion_event->signaledValue() : 0); }
+
 		// Wait for every committed slot to report its feedback.  A CPU-visible
 		// memory write outside a frame uses this before it publishes the value.
 		bool wait_idle();

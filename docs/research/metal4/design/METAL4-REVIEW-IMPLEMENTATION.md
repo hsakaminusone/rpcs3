@@ -424,6 +424,8 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | R8 | partial | `MTLFrameResources.h` and `MTLDiagnosticState.h` extracted; no separate present/draw translation units yet |
 | §10 | done (config only) | settings added and read; frames-in-flight is live through `active_frame_slot_count()`; only invariance has a Qt widget |
 | §8.6 | done | budget = setting or `recommendedMaxWorkingSetSize`, `memory_load_severity()`, a throttled per-flip reclaim (sections at severe, held objects at moderate) and `currentAllocatedSize` in the stats line |
+| R1 timeline | done (ZCULL included) | slot idleness and waits are on the shared event, and the ZCULL gate now accepts `signaled_value() >= end_value`; the feedback count stays as a fallback |
+| R2 lifetime | foundation | releases are stamped with the open commit value and collected when the timeline passes it, with the recording-slot list kept for pre-first-commit objects |
 | R1-window lifetime | done | borrowed imports are retained by the buffer handle and dropped imports are deferred, not released in place; cached label pages leave with a replaced block; the per-page label import prefers a block import created after the remap |
 | C27 classifier | done | transient markers decide soft/hard (a plain `error: ` no longer latches), backoff is 50/100/200 ms |
 | vm mapping hook | done | one atomic load when no handler is installed; install/clear is ordered against the mapping thread |
