@@ -458,6 +458,9 @@ resolved, reclassified, or left open with the reason.
 | `a7d006f43` | R8: the capture window into `MTLCapture.h/.cpp` — `last_frame()`, `armed()`, `snapshot_end()`, `active()` | `MTLCapture.cpp`, `MTLGSRender.cpp` |
 | `af490004a` | R8: black tally + feedback witness; `mtl::capture::feedback_binding` and its four accessors | same |
 | `13ef532a8` | R8: tape freeze — `tape_frozen()`, `tape_freeze()` | same |
+| `983154103` | R8: the whole pixel tape (slot table, allocator, budgets, `diagnostic_tape_copy`/`_flush`) | `MTLCapture.cpp`, `MTLGSRender.cpp` |
+| `559307fe9` | R8: `frame_targets()`/`frame_target_count()`, `freeze_present_armed()`/`freeze_present_hold_frames()` | same |
+| `abe65c3d1` | R6: the flip split into `mtl::present_request` + `present_compose` | full build |
 
 ### Why the capture state moves by reference
 
@@ -467,6 +470,21 @@ Every accessor returns a **reference to state private to `MTLCapture.cpp`**, and
 of the state, no call-site churn, and no window in which two copies can disagree.
 This is what makes each move a small commit instead of a rename of ~200 sites.
 
+### R6: the present thread
+
+| Piece | Where | Why |
+|---|---|---|
+| `mtl::present_request` | `MTLPresent.h` | the flip's snapshot: the resolved source, the flip's statistics, the client area it measured, and the diagnostics indices it read before handing over |
+| `present_compose` | `MTLGSRender.cpp` | acquire -> upscale -> compose -> present, on the present side's own objects |
+| `present_resources` | `MTLFrameResources.h` | the present side's `resource_manager`, `command_recorder`, `frame_output` and `constants_heap`.  Two threads in one ring slot is the race R6 exists to remove |
+| `present_worker` / `present_drain` | `MTLGSRender.cpp` | `std::thread` with a depth-2 queue, drained in `on_shutdown` before any teardown path |
+| the scene submission | `present_frame` | the scene is committed before the request is queued, so the composition is ordered behind it by queue order alone; no timeline wait crosses the two threads |
+| `present_acquire` / `present_submit` | `MTLGSRender.cpp` | the presenter is display state and `update_vsync` runs on the RSX thread; both reach it through one mutex |
+
+The presenter's own acquire thread (P1) is what keeps `nextDrawable` off the RSX
+thread; R6 removes the last two things the flip did with the drawable — the
+acquire and the output pass — from that thread.
+
 ### Pending in R8
 
 1. `MTLGSRender.cpp:2607-2769`: `diagnostic_tape_slot`, `_slot_for`, `_reserve`,
@@ -475,8 +493,12 @@ This is what makes each move a small commit instead of a rename of ~200 sites.
    without `slot_for`/`reserve` splits the allocator across two units.
 2. `diagnostic_frame_targets[12]` and `diagnostic_target_tally`
    (`MTLGSRender.cpp:738`) — read by the same dumps, moves with the tape.
-3. `MTLPresentFrame.cpp` — `get_present_source`, `present_frame`, `post_present`
-   moved verbatim; then R6's queue and thread.
+3. `MTLSync.cpp` and the `MTLPresentFrame.cpp` move — `get_present_source`,
+   `present_frame`, `post_present` moved verbatim.  The present TU is blocked on
+   the capture cluster the flip still calls (`diagnostic_try_arm_capture`,
+   `diagnostic_reset_window_state`/`_frame_state`, `diagnostic_image_dump_allowed`,
+   `freeze_present_source` and the watchdog); those move into `MTLCapture.cpp`
+   next, and the present TU follows with no new seams.
 
 ### Deviations from the review doc
 
@@ -488,7 +510,7 @@ This is what makes each move a small commit instead of a rename of ~200 sites.
 | C10 | discard behind an enable bit | unconditional discard with `[0,1]` bounds when the guest test is off | one pipeline shape instead of two |
 | C18 | implement shadow compare and vertex textures | refusal + per-reason counter | the interpreter body is shared with GL/VK; adding `depth2d` and a vertex fetch path changes two backends and cannot be validated here |
 | F6 | move the whole prepare phase | index span and fragment ucode pre-invalidated; vertex/constant fills stay in `emit_geometry` | they are the R3 prepare split, which needs the R8 draw units first |
-| R6 | present thread with a depth-2 queue | not started | depends on `MTLPresentFrame.cpp`, which depends on the tape block above |
+| R6 | present thread with a depth-2 queue, `nextDrawable` off the RSX thread | present thread with a depth-2 queue and its own recorder/heap/output ring (`present_resources`), behind `Metal Present Thread` (default on); the flip still waits for its own composition before retiring the frame | the overlay manager and the texture cache are RSX-thread state that the composition reads, so overlapping frames would race on them; the wait is on the composition and not on a drawable, and the blocking `nextDrawable` is already the presenter's own acquire thread (P1) |
 | §10 | Qt widgets for every `metal_*` setting | config-file settings only; invariance has a widget | each widget needs an `emu_settings_type` entry, a `.ui` row and a tooltip, none verifiable here |
 | R3 | narrow barrier scope as the default | conservative barriers default on, narrow scope opt-in | the narrow producer scope is unvalidated |
 
@@ -505,6 +527,8 @@ This is what makes each move a small commit instead of a rename of ~200 sites.
 | 2026-11-28 | C28 slot, frames-in-flight reader, §8.6 reclaim, per-file audit fixes (this pass) | not built (same instruction) | `-fsyntax-only` over every touched TU: clean |
 | 2026-11-28 | R1/R2 retirement on the completion timeline, ZCULL gate, per-slot FSR tables, device-loss fast fail (`1901a6367`, `e5e16f8b6`) | not built (same instruction) | `-fsyntax-only`: `MTLCommandRecorder`, `MTLResourceManager`, `MTLZCULL`, `MTLUpscaler`, `MTLProgramPipeline` |
 | 2026-11-28 | R8 units: capture readback, window, witness, tape freeze (`14ed1ce7c`, `a7d006f43`, `af490004a`, `13ef532a8`) | not built (same instruction) | `-fsyntax-only`: `MTLFrameCapture.cpp`, `MTLCapture.cpp`, `MTLGSRender.cpp` |
+| 2026-11-28 | R6: `present_request` + `present_compose` split (`abe65c3d1`) | full build, arm64: clean | `-fsyntax-only` |
+| 2026-11-28 | R6: the present thread, `present_resources`, the presenter mutex, the composition wait (uncommitted at the time of writing) | not built | `-fsyntax-only`: `MTLGSRender.cpp`, `MTLCommandRecorder.cpp`, `MTLPresenter.cpp`, `MTLUpscaler.cpp`, `MTLFrameCapture.cpp` |
 
 ### Notes from this pass
 
