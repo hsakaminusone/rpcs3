@@ -61,11 +61,12 @@ namespace mtl
 		// `gather` and is set to linear to match it.
 		MTL::SamplerState* m_sampler = nullptr;
 
-		// One table per stage: Metal 4 reads an argument table when the command
-		// executes, so the two dispatches cannot share one that is rewritten between
-		// them (MTL4ArgumentTable.h).
-		MTL4::ArgumentTable* m_easu_table = nullptr;
-		MTL4::ArgumentTable* m_rcas_table = nullptr;
+		// One table per stage, per frame slot: Metal 4 reads an argument table when
+		// the command executes, so the two dispatches cannot share one that is
+		// rewritten between them (MTL4ArgumentTable.h), and a table rewritten by the
+		// next frame would change what an in-flight commit reads (R2).
+		std::array<MTL4::ArgumentTable*, frame_slot_count> m_easu_tables{};
+		std::array<MTL4::ArgumentTable*, frame_slot_count> m_rcas_tables{};
 
 		// The EASU result and the RCAS result.  Both are the output size; only the
 		// final one is returned.

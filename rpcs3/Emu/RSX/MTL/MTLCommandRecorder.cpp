@@ -1422,6 +1422,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return true;
 		}
 
+		// R1: a lost device will never signal again, so the wait reports the
+		// failure at once instead of spending the timeout on a value the timeline
+		// cannot reach.  The caller already reports the loss.
+		if (m_device_lost)
+		{
+			return false;
+		}
+
 		// The wait is bounded, because a signal that never arrives must not stop
 		// the RSX thread (VKPresent.cpp:250 bounds the same wait with
 		// FRAME_PRESENT_TIMEOUT).  A commit finishes in microseconds to

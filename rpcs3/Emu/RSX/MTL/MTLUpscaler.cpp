@@ -512,13 +512,20 @@ kernel void fsr_rcas_kernel(texture2d<float, access::read> source [[texture(@FSR
 		table_descriptor->setMaxTextureBindCount(fsr::destination_slot + 1);
 		table_descriptor->setMaxSamplerStateBindCount(fsr::sampler_slot + 1);
 		table_descriptor->setInitializeBindings(true);
-		m_easu_table = m_device->newArgumentTable(table_descriptor, nullptr);
-		m_rcas_table = m_device->newArgumentTable(table_descriptor, nullptr);
+		bool tables = true;
+
+		for (u32 slot = 0; slot < frame_slot_count; ++slot)
+		{
+			m_easu_tables[slot] = m_device->newArgumentTable(table_descriptor, nullptr);
+			m_rcas_tables[slot] = m_device->newArgumentTable(table_descriptor, nullptr);
+			tables = tables && m_easu_tables[slot] && m_rcas_tables[slot];
+		}
+
 		table_descriptor->release();
 
 		pool->release();
 
-		if (!m_easu || !m_rcas || !m_sampler || !m_easu_table || !m_rcas_table)
+		if (!m_easu || !m_rcas || !m_sampler || !tables)
 		{
 			rsx_log.error("Metal: FSR pass initialization failed");
 			return false;
@@ -541,16 +548,22 @@ kernel void fsr_rcas_kernel(texture2d<float, access::read> source [[texture(@FSR
 		release_image(m_intermediate);
 		release_image(m_output);
 
-		if (m_easu_table)
+		for (MTL4::ArgumentTable*& table : m_easu_tables)
 		{
-			m_easu_table->release();
-			m_easu_table = nullptr;
+			if (table)
+			{
+				table->release();
+				table = nullptr;
+			}
 		}
 
-		if (m_rcas_table)
+		for (MTL4::ArgumentTable*& table : m_rcas_tables)
 		{
-			m_rcas_table->release();
-			m_rcas_table = nullptr;
+			if (table)
+			{
+				table->release();
+				table = nullptr;
+			}
 		}
 
 		if (m_easu)
@@ -663,7 +676,11 @@ kernel void fsr_rcas_kernel(texture2d<float, access::read> source [[texture(@FSR
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "present/fsr");
 
-		if (!m_library || !m_easu || !m_rcas || !m_sampler || !m_easu_table || !m_rcas_table)
+		const u32 table_slot = recorder.slot() % frame_slot_count;
+		MTL4::ArgumentTable* easu_table = m_easu_tables[table_slot];
+		MTL4::ArgumentTable* rcas_table = m_rcas_tables[table_slot];
+
+		if (!m_library || !m_easu || !m_rcas || !m_sampler || !easu_table || !rcas_table)
 		{
 			return nullptr;
 		}
@@ -719,15 +736,15 @@ kernel void fsr_rcas_kernel(texture2d<float, access::read> source [[texture(@FSR
 		emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true });
 
 		// Only EASU gathers, so only its table carries the sampler.
-		m_easu_table->setSamplerState(m_sampler->gpuResourceID(), fsr::sampler_slot);
+		easu_table->setSamplerState(m_sampler->gpuResourceID(), fsr::sampler_slot);
 
-		dispatch(encoder, m_easu, m_easu_table, source, intermediate,
+		dispatch(encoder, m_easu, easu_table, source, intermediate,
 			constants.overlay_uniform_ring().address() + easu_offset, width, height);
 
 		// EASU and RCAS share one encoder, so their edge is the encoder-scope form.
 		emit_barrier(encoder, barrier_spec{ MTL::StageDispatch, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false });
 
-		dispatch(encoder, m_rcas, m_rcas_table, intermediate, output,
+		dispatch(encoder, m_rcas, rcas_table, intermediate, output,
 			constants.overlay_uniform_ring().address() + rcas_offset, width, height);
 
 		// TODO(excise): level 2; the FSR pass ran (area A).

@@ -594,9 +594,21 @@ namespace mtl
 			return;
 		}
 
+		const usz before = m_link_workers.size();
+
 		while (m_link_workers.size() < count)
 		{
 			m_link_workers.emplace_back([this] { link_worker_main(); });
+		}
+
+		// R4: the concurrency assumption is worth one line per session.  A device
+		// that recommends fewer tasks than the pool has threads means the pool is
+		// not the limiter; a pool that never grew past one says the device
+		// recommendation was missing.
+		if (m_link_workers.size() != before)
+		{
+			rsx_log.notice("Metal 4: shader compiler pool has %u worker(s) (requested %u)",
+				static_cast<u32>(m_link_workers.size()), count);
 		}
 	}
 
