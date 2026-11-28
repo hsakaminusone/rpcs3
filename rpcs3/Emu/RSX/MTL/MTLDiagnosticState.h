@@ -29,10 +29,8 @@ namespace mtl
 	inline std::atomic<u32> diagnostic_watchdog_slot{0};
 	inline std::atomic<u32> diagnostic_watchdog_draw{0};
 
-	// Declared here and defined with the other capture helpers in
-	// MTLGSRender.cpp; the present path dumps the composed image with it.
-	void dump_host_image(command_recorder& recorder, resource_manager& resources, MTL::Texture* image,
-		const char* label, u32 serial, u32 address);
+	// The dump helper moved to MTLFrameCapture.h with the rest of the capture
+	// readback, so this header carries state only.
 }
 
 #endif // RSX_ENABLE_METAL4
