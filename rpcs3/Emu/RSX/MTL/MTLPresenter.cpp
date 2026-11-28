@@ -292,6 +292,25 @@ namespace mtl
 		}
 #endif // MTL_DIAGNOSTICS
 
+		// L4: the main thread applies drawableSize asynchronously, so the first
+		// drawable after a resize can still carry the previous extent.  Presenting it
+		// would scale the frame to the wrong size (and tear the resize); the drawable
+		// returns to the pool unshown and the next frame presents the applied size.
+		{
+			MTL::Texture* probed = drawable->texture();
+			u32 published_width = 0;
+			u32 published_height = 0;
+
+			if (probed && metal_layer_published_size(m_layer, published_width, published_height) &&
+				(static_cast<u32>(probed->width()) != published_width || static_cast<u32>(probed->height()) != published_height))
+			{
+				// TODO(excise): level 1; running total.
+				MTL_PERF_COUNT(1, "present/acquire/stale drawable", 1);
+				drawable->release();
+				return false;
+			}
+		}
+
 		{
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "present/acquire/set drawable");

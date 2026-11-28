@@ -35,6 +35,13 @@ namespace mtl
 	// drawableSize stay on the main thread (L4).
 	void metal_layer_request_state_refresh(void* view, void* layer);
 
+	// The drawable size the main thread last applied to `layer`, in pixels.  False
+	// when the published record belongs to another layer or has not been written
+	// yet.  The presenter compares a new drawable against it: the main thread
+	// applies a resize asynchronously, so the first drawable after a resize can
+	// still carry the old extent (L4).
+	bool metal_layer_published_size(void* layer, u32& width, u32& height);
+
 	// True when the view is on screen: it carries no hidden ancestor, its window is
 	// visible and not miniaturised, and the window server is compositing it.  The
 	// display services a drawable only for such a window, and nextDrawable blocks for

@@ -509,6 +509,21 @@ namespace mtl
 
 	MTL::Buffer* resource_manager::label_buffer(u32 address, u32& offset)
 	{
+		// A block import made after the last mapping notification already covers a
+		// remapped page, so it is preferred over the per-page cache.  This is the
+		// part of R1-window the label path used to miss: the page cache could hold
+		// an import from before the remap (R1-window).
+		process_pending_mappings();
+
+		for (auto it = m_guest_blocks.rbegin(); it != m_guest_blocks.rend(); ++it)
+		{
+			if (address >= it->base && static_cast<u64>(address) + sizeof(u32) <= static_cast<u64>(it->base) + it->size)
+			{
+				offset = address - it->base;
+				return it->buffer;
+			}
+		}
+
 		// The host page is the unit of a guest mapping, so it is the unit of the
 		// import.  A page re-mapped after this call would keep the GPU on the old
 		// physical page, which is why the import is made here, after the page exists,
@@ -614,9 +629,30 @@ namespace mtl
 			{
 				if (block.base < end && base < block.base + block.size)
 				{
+					// Deferred, not immediate: a state object of this frame (a DMA
+					// buffer object, a cached texture) can still name this import, and
+					// the GPU work that reads it may be in flight in another slot.
+					// Releasing here is the use-after-free class L1/L2 removed
+					// (R1-window).
 					m_residency.remove(block.buffer);
-					block.buffer->release();
+					defer_release(block.buffer);
 					block.buffer = nullptr;
+				}
+			}
+
+			// A cached label page inside the replaced range names the old physical
+			// page too, so it leaves with the block import (R1-window).
+			for (auto it = m_label_pages.begin(); it != m_label_pages.end();)
+			{
+				if (it->base < end && base < it->base + 0x10000)
+				{
+					m_residency.remove(it->buffer);
+					defer_release(it->buffer);
+					it = m_label_pages.erase(it);
+				}
+				else
+				{
+					++it;
 				}
 			}
 
@@ -645,8 +681,10 @@ namespace mtl
 
 			while (m_guest_blocks.size() > max_guest_blocks)
 			{
+				// Same lifetime rule as the replacement above: the evicted import may
+				// still be referenced by this frame's state (R1-window).
 				m_residency.remove(m_guest_blocks.front().buffer);
-				m_guest_blocks.front().buffer->release();
+				defer_release(m_guest_blocks.front().buffer);
 				m_guest_blocks.erase(m_guest_blocks.begin());
 			}
 
@@ -745,7 +783,7 @@ namespace mtl
 
 	void resource_manager::on_frame_begin(u32 index)
 	{
-		m_frame_slot = index % frame_slot_count;
+		m_frame_slot = index % active_frame_slot_count();
 		m_slot_serial[m_frame_slot] = ++m_frame_serial;
 	}
 
@@ -763,7 +801,9 @@ namespace mtl
 
 	void resource_manager::on_commit_complete(u32 index)
 	{
-		index %= frame_slot_count;
+		// Must use the same mapping as on_frame_begin, or a slot with a shorter
+		// rotation would mark another slot's serial complete.
+		index %= active_frame_slot_count();
 		// begin_frame calls this before on_frame_begin, so m_slot_serial still
 		// names the frame the slot has just finished.
 		m_slot_completed[index] = m_slot_serial[index];

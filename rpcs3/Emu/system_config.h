@@ -187,7 +187,11 @@ struct cfg_root : cfg::node
 		cfg::_enum<metal_math_mode> metal_math_mode{ this, "Metal Shader Math Mode", metal_math_mode::relaxed };
 		cfg::_enum<metal_interpreter_mode> metal_interpreter_mode{ this, "Metal Interpreter Mode", metal_interpreter_mode::hybrid };
 		cfg::_bool metal_pipeline_archive{ this, "Metal Pipeline Archive", true };
-		cfg::_bool metal_conservative_barriers{ this, "Conservative Metal Barriers", false };
+		// On by default: the narrowed producer scope is the performance win, but a
+		// missed edge is corruption, and the narrow path has not been run under the
+		// Metal validation layer yet.  The safe form is the default until it has
+		// (R3).
+		cfg::_bool metal_conservative_barriers{this, "Conservative Metal Barriers", true};
 		cfg::_bool metal_diagnostics{ this, "Metal Diagnostics Overlay", false, true };
 		cfg::uint<0, 1000000> metal_capture_frame{ this, "Metal GPU Capture Frame", 0, true };
 		cfg::uint<0, 65536> metal_memory_budget_mb{ this, "Metal GPU memory budget (MB)", 0, true };

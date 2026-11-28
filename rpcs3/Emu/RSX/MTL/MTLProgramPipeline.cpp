@@ -218,22 +218,40 @@ namespace mtl
 			destination[255] = '\0';
 		}
 
-		// A soft failure is one the compiler may not repeat: a driver hiccup, a
-		// transient archive miss or a resource limit.  A deterministic MSL syntax or
-		// validation error costs nothing to stop retrying, so it latches at once
-		// (C27).  The classifier is deliberately conservative: an error string that
-		// names a syntax/validation problem is hard, everything else is soft.
+		// A soft failure is one a retry can clear: a driver hiccup, a transient
+		// archive miss or a resource limit.  A deterministic MSL syntax or
+		// validation error cannot, so it latches at once (C27).
+		//
+		// The old test treated any "error: " fragment as hard, but every real
+		// compiler diagnostic carries that prefix, so genuine transient failures
+		// latched on the first attempt and the retry path was dead.  The test is
+		// inverted: name the transient conditions explicitly, and treat a
+		// diagnostic that names none of them as hard.
+		bool is_transient_compile_error(std::string_view error)
+		{
+			for (const char* marker : {"internal error", "out of memory", "out of resources",
+					 "resource limit", "timeout", "timed out", "interrupted", "device removed",
+					 "resource busy", "archive", "not available", "try again"})
+			{
+				if (error.find(marker) != std::string_view::npos)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
 		bool is_hard_compile_error(std::string_view error)
 		{
 			if (error.empty())
 			{
+				// No diagnostic at all: nothing says the failure is deterministic, so
+				// let the bounded retry decide.
 				return false;
 			}
 
-			return error.find("unsupported") != std::string_view::npos ||
-				error.find("error: ") != std::string_view::npos ||
-				error.find("validation") != std::string_view::npos ||
-				error.find("syntax") != std::string_view::npos;
+			return !is_transient_compile_error(error);
 		}
 
 		// The link worker serializes the descriptor on its own thread.  Keep every
@@ -270,10 +288,12 @@ namespace mtl
 		};
 	}
 
-	shader_program::~shader_program()
+	library_slot::~library_slot()
 	{
 		// A live compile owns the library and the task.  The idle path must have
-		// drained it; on the timeout path the cache is deliberately leaked.
+		// drained it; on the timeout path the cache is deliberately leaked.  A
+		// handler that outlived its program reaches this with the state settled,
+		// which is why the slot, not the program, holds the objects (C28).
 		if (m_library_state.load(std::memory_order_acquire) != library_state::compiling)
 		{
 			if (m_library)
@@ -281,102 +301,33 @@ namespace mtl
 				m_library->release();
 			}
 
-			if (m_library_task)
+			if (m_task)
 			{
-				m_library_task->release();
+				m_task->release();
 			}
 		}
 	}
 
-	shader_program::shader_program(shader_program&& other) noexcept
-		: spv(std::move(other.spv))
-		, msl(std::move(other.msl))
-		, color_output_mask(other.color_output_mask)
-		, constant_offsets(std::move(other.constant_offsets))
-		, m_library(other.m_library)
-		, m_library_task(other.m_library_task)
-		, m_library_state(other.m_library_state.load(std::memory_order_relaxed))
-		, m_library_generation(other.m_library_generation.load(std::memory_order_relaxed))
+	u64 library_slot::begin(usz msl_bytes)
 	{
-		std::memcpy(m_library_error_text, other.m_library_error_text, sizeof(m_library_error_text));
-		other.m_library = nullptr;
-		other.m_library_task = nullptr;
-		other.m_library_state.store(library_state::absent, std::memory_order_relaxed);
-	}
-
-	shader_program& shader_program::operator=(shader_program&& other) noexcept
-	{
-		if (this == &other)
-		{
-			return *this;
-		}
-
-		// Invalidate a handler that captured the old generation before the MSL
-		// changes.  A live compile is a programming error on this path; leak its
-		// objects rather than release them from a handler's owner.
-		m_library_generation.fetch_add(1, std::memory_order_release);
-
-		if (m_library_state.load(std::memory_order_acquire) != library_state::compiling)
-		{
-			if (m_library)
-			{
-				m_library->release();
-			}
-
-			if (m_library_task)
-			{
-				m_library_task->release();
-			}
-		}
-
-		spv = std::move(other.spv);
-		msl = std::move(other.msl);
-		color_output_mask = other.color_output_mask;
-		constant_offsets = std::move(other.constant_offsets);
-		m_library = other.m_library;
-		m_library_task = other.m_library_task;
-		m_library_state.store(other.m_library_state.load(std::memory_order_relaxed), std::memory_order_release);
-		m_library_generation.store(other.m_library_generation.load(std::memory_order_relaxed), std::memory_order_release);
-		other.m_library = nullptr;
-		other.m_library_task = nullptr;
-		other.m_library_state.store(library_state::absent, std::memory_order_relaxed);
-		return *this;
-	}
-
-	MTL::Library* shader_program::library() const noexcept
-	{
-		return m_library;
-	}
-
-	library_state shader_program::library_compilation_state() const noexcept
-	{
-		return m_library_state.load(std::memory_order_acquire);
-	}
-
-	const char* shader_program::library_error() const noexcept
-	{
-		return m_library_error_text;
-	}
-
-	u64 shader_program::begin_library_compile() const
-	{
-		std::lock_guard lock(m_library_mutex);
+		std::lock_guard lock(m_mutex);
 		if (m_library_state.load(std::memory_order_acquire) != library_state::absent)
 		{
 			return 0;
 		}
 
+		m_msl_bytes = msl_bytes;
 		m_library_state.store(library_state::compiling, std::memory_order_release);
 		return m_library_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
 	}
 
-	void shader_program::finish_library_compile(MTL::Library* library, NS::Error* error, u64 generation) const
+	void library_slot::finish(MTL::Library* library, NS::Error* error, u64 generation)
 	{
-		std::lock_guard lock(m_library_mutex);
+		std::lock_guard lock(m_mutex);
 		if (m_library_generation.load(std::memory_order_acquire) != generation)
 		{
-			// The program was replaced while the compile ran.  The delivered object
-			// is retained by the handler and must not become the new program's
+			// A later compile superseded this one while it ran.  The delivered
+			// object is retained by the handler and must not become the slot's
 			// library.
 			if (library)
 			{
@@ -403,20 +354,20 @@ namespace mtl
 		}
 		else
 		{
-			rsx_log.error("Metal: library creation failed for msl bytes %zu: %s", msl.size(),
+			rsx_log.error("Metal: library creation failed for msl bytes %zu: %s", m_msl_bytes,
 				m_library_error_text[0] ? m_library_error_text : "unknown");
 		}
 
 		m_library_state.store(library ? library_state::ready : library_state::failed, std::memory_order_release);
-		m_library_cv.notify_all();
+		m_cv.notify_all();
 	}
 
-	void shader_program::reset_library_latch() const
+	void library_slot::reset_latch()
 	{
 		// A soft link failure must not latch the library forever: the next attempt
 		// has to resubmit the compile instead of reading `failed` and returning
 		// immediately (C27).  A library that is ready or in flight is untouched.
-		std::lock_guard lock(m_library_mutex);
+		std::lock_guard lock(m_mutex);
 		if (m_library_state.load(std::memory_order_acquire) != library_state::failed)
 		{
 			return;
@@ -426,27 +377,27 @@ namespace mtl
 		m_library_error_text[0] = '\0';
 
 		// The failed compile's task is finished.  It must be released here: the
-		// retry submits a new task, and attach_library_task refuses a second one
-		// while the stale pointer is held, which would leave the library stuck in
+		// retry submits a new task, and attach refuses a second one while the
+		// stale pointer is held, which would leave the library stuck in
 		// `compiling` with no completion handler coming.
-		if (m_library_task)
+		if (m_task)
 		{
-			m_library_task->release();
-			m_library_task = nullptr;
+			m_task->release();
+			m_task = nullptr;
 		}
 	}
 
-	void shader_program::attach_library_task(MTL4::CompilerTask* task) const
+	void library_slot::attach(MTL4::CompilerTask* task)
 	{
 		if (!task)
 		{
 			return;
 		}
 
-		std::lock_guard lock(m_library_mutex);
-		if (m_library_state.load(std::memory_order_acquire) == library_state::compiling && !m_library_task)
+		std::lock_guard lock(m_mutex);
+		if (m_library_state.load(std::memory_order_acquire) == library_state::compiling && !m_task)
 		{
-			m_library_task = task;
+			m_task = task;
 			return;
 		}
 
@@ -455,14 +406,90 @@ namespace mtl
 		task->release();
 	}
 
+	void library_slot::release_finished_task()
+	{
+		std::lock_guard lock(m_mutex);
+		if (m_task && m_library_state.load(std::memory_order_acquire) != library_state::compiling)
+		{
+			m_task->release();
+			m_task = nullptr;
+		}
+	}
+
+	library_state library_slot::wait(std::chrono::milliseconds timeout)
+	{
+		std::unique_lock lock(m_mutex);
+		m_cv.wait_for(lock, timeout, [this]
+			{
+				return m_library_state.load(std::memory_order_acquire) != library_state::compiling;
+			});
+		return m_library_state.load(std::memory_order_acquire);
+	}
+
+	shader_program::~shader_program() = default;
+
+	shader_program::shader_program(shader_program&& other) noexcept
+		: spv(std::move(other.spv)), msl(std::move(other.msl)), color_output_mask(other.color_output_mask), constant_offsets(std::move(other.constant_offsets)), m_library_slot(std::move(other.m_library_slot))
+	{
+	}
+
+	shader_program& shader_program::operator=(shader_program&& other) noexcept
+	{
+		if (this == &other)
+		{
+			return *this;
+		}
+
+		// The slot is replaced rather than mutated.  A handler still in flight
+		// holds the old slot through its own shared_ptr, so its delivery lands in
+		// memory that outlives this assignment (C28), and the old slot releases
+		// the library it receives.
+		spv = std::move(other.spv);
+		msl = std::move(other.msl);
+		color_output_mask = other.color_output_mask;
+		constant_offsets = std::move(other.constant_offsets);
+		m_library_slot = std::move(other.m_library_slot);
+		return *this;
+	}
+
+	MTL::Library* shader_program::library() const noexcept
+	{
+		return m_library_slot->library();
+	}
+
+	library_state shader_program::library_compilation_state() const noexcept
+	{
+		return m_library_slot->state();
+	}
+
+	const char* shader_program::library_error() const noexcept
+	{
+		return m_library_slot->error_text();
+	}
+
+	u64 shader_program::begin_library_compile() const
+	{
+		return m_library_slot->begin(msl.size());
+	}
+
+	void shader_program::finish_library_compile(MTL::Library* library, NS::Error* error, u64 generation) const
+	{
+		m_library_slot->finish(library, error, generation);
+	}
+
+	void shader_program::reset_library_latch() const
+	{
+		m_library_slot->reset_latch();
+	}
+
+	void shader_program::attach_library_task(MTL4::CompilerTask* task) const
+	{
+		m_library_slot->attach(task);
+	}
+
 	void shader_program::release_finished_library_task() const
 	{
-		std::lock_guard lock(m_library_mutex);
-		if (m_library_task && m_library_state.load(std::memory_order_acquire) != library_state::compiling)
-		{
-			m_library_task->release();
-			m_library_task = nullptr;
-		}
+		m_library_slot->release_finished_task();
 	}
 
 	bool shader_program::ensure_library(MTL4::Compiler* compiler) const
@@ -480,41 +507,43 @@ namespace mtl
 			return false;
 		}
 
-		u64 generation = 0;
+		// A local reference keeps the slot alive across the waits below even if a
+		// cache replacement drops the last reference to this program.
+		const std::shared_ptr<library_slot> slot = m_library_slot;
+
+		if (slot->state() == library_state::ready)
 		{
-			std::unique_lock lock(m_library_mutex);
+			// TODO(excise): level 2; the library cache served this program.
+			MTL_PROBE_LATCH(2, "cache/pipeline hit");
+			return true;
+		}
 
-			if (m_library_state.load(std::memory_order_acquire) == library_state::ready)
-			{
-				// TODO(excise): level 2; the library cache served this program.
-				MTL_PROBE_LATCH(2, "cache/pipeline hit");
-				return true;
-			}
+		if (slot->state() == library_state::failed)
+		{
+			return false;
+		}
 
-			if (m_library_state.load(std::memory_order_acquire) == library_state::failed)
+		if (slot->state() == library_state::compiling)
+		{
+			// A draw submitted this program; the synchronous preload path may
+			// reach it before the handler.  Wait is bounded, and the caller then
+			// skips the draw if the compile did not finish.
+			const library_state settled = slot->wait(std::chrono::seconds(10));
+
+			if (settled == library_state::compiling)
 			{
+				rsx_log.error("Metal: timed out waiting for the async library compile");
 				return false;
 			}
 
-			if (m_library_state.load(std::memory_order_acquire) == library_state::compiling)
-			{
-				// A draw submitted this program; the synchronous preload path may
-				// reach it before the handler.  Wait is bounded, and the caller then
-				// skips the draw if the compile did not finish.
-				if (!m_library_cv.wait_for(lock, std::chrono::seconds(10), [this]
-					{
-						return m_library_state.load(std::memory_order_acquire) != library_state::compiling;
-					}))
-				{
-					rsx_log.error("Metal: timed out waiting for the async library compile");
-					return false;
-				}
+			return settled == library_state::ready;
+		}
 
-				return m_library_state.load(std::memory_order_acquire) == library_state::ready;
-			}
+		const u64 generation = slot->begin(msl.size());
 
-			m_library_state.store(library_state::compiling, std::memory_order_release);
-			generation = m_library_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+		if (!generation)
+		{
+			return false;
 		}
 
 		// TODO(excise): level 2; the library cache missed this program.
@@ -528,7 +557,7 @@ namespace mtl
 
 		NS::Error* error = nullptr;
 		MTL::Library* library = compile_msl(compiler, msl, &error);
-		finish_library_compile(library, error, generation);
+		slot->finish(library, error, generation);
 		return library != nullptr;
 	}
 
@@ -693,43 +722,46 @@ namespace mtl
 		std::lock_guard lock(m_mutex);
 		const key id{ vertex_id, fragment_id, properties };
 		return m_failures.find(id) != m_failures.end();
-	}
-
-	bool pipeline_jobs::submit_library(const shader_program& program, MTL4::Compiler* compiler)
+	}	bool pipeline_jobs::submit_library(const shader_program& program, MTL4::Compiler* compiler)
 	{
-		if (program.library_compilation_state() != library_state::absent)
+		// The completion handler holds the slot, not the program, so a program the
+		// cache drops while the compile runs cannot leave the handler with a
+		// dangling pointer (C28).
+		const std::shared_ptr<library_slot> slot = program.library_control();
+
+		if (!slot || slot->state() != library_state::absent)
 		{
 			return false;
 		}
 
-		const u64 generation = program.begin_library_compile();
+		const u64 generation = slot->begin(program.msl.size());
 		if (!generation)
 		{
 			return false;
 		}
 
 		MTL::NewLibraryCompletionHandlerFunction handler =
-			[&program, generation](MTL::Library* library, NS::Error* error)
+			[slot, generation](MTL::Library* library, NS::Error* error)
 		{
 			NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
 			if (library)
 			{
 				library->retain();
 			}
-			program.finish_library_compile(library, error, generation);
+			slot->finish(library, error, generation);
 			pool->release();
 		};
 
 		MTL4::CompilerTask* task = compile_msl_async(compiler, program.msl, std::move(handler));
-		program.attach_library_task(task);
+		slot->attach(task);
 
 		if (!task)
 		{
 			// The handler may already have delivered a failure.  Only synthesize
 			// one when the state is still compiling.
-			if (program.library_compilation_state() == library_state::compiling)
+			if (slot->state() == library_state::compiling)
 			{
-				program.finish_library_compile(nullptr, nullptr, generation);
+				slot->finish(nullptr, nullptr, generation);
 			}
 			return false;
 		}
@@ -920,9 +952,11 @@ namespace mtl
 					const bool hard = is_hard_compile_error(work->error);
 					if (!hard && work->attempts < 3 && libraries_done && now >= work->retry_at)
 					{
+						// The delay is 50, 100 and 200 ms: the exponent is the attempt
+						// that has already failed, not the one about to start.
+						work->retry_at = now + std::chrono::milliseconds(50) * (1u << work->attempts);
 						work->attempts++;
 						work->error[0] = '\0';
-						work->retry_at = now + std::chrono::milliseconds(50) * (1u << work->attempts);
 
 						// A soft failure may have come from a library, so clear both
 						// latches and restart the job at the library phase.  Without

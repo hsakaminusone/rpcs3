@@ -37,6 +37,10 @@ namespace mtl
 	// worst; an occluded window simply drops one more frame.
 	static struct
 	{
+		// The layer the record belongs to.  One window is one layer, but recording it
+		// makes a read for a second layer an explicit miss instead of a wrong value
+		// (L4).
+		std::atomic<void*> layer{nullptr};
 		std::atomic<u32> width{0};
 		std::atomic<u32> height{0};
 		std::atomic<u32> format{0};
@@ -74,6 +78,7 @@ namespace mtl
 
 		if (layer)
 		{
+			g_published_layer_state.layer.store(static_cast<void*>(layer), std::memory_order_release);
 			g_published_layer_state.width.store(static_cast<u32>(std::max<CGFloat>(layer.drawableSize.width, 0.0)), std::memory_order_relaxed);
 			g_published_layer_state.height.store(static_cast<u32>(std::max<CGFloat>(layer.drawableSize.height, 0.0)), std::memory_order_relaxed);
 			g_published_layer_state.format.store(static_cast<u32>(layer.pixelFormat), std::memory_order_relaxed);
@@ -220,6 +225,7 @@ namespace mtl
 		// A CAMetalLayer is main-thread state, so the RSX thread never writes it.
 		// The write is queued and the presenter's published size covers the gap
 		// until the main thread has applied it (L4).
+		g_published_layer_state.layer.store(layer, std::memory_order_release);
 		g_published_layer_state.width.store(width, std::memory_order_relaxed);
 		g_published_layer_state.height.store(height, std::memory_order_relaxed);
 		g_published_layer_state.format.store(format, std::memory_order_relaxed);
@@ -341,6 +347,18 @@ namespace mtl
 		}
 
 		return nullptr;
+	}
+
+	bool metal_layer_published_size(void* layer, u32& width, u32& height)
+	{
+		if (!layer || g_published_layer_state.layer.load(std::memory_order_acquire) != layer)
+		{
+			return false;
+		}
+
+		width = g_published_layer_state.width.load(std::memory_order_relaxed);
+		height = g_published_layer_state.height.load(std::memory_order_relaxed);
+		return width && height;
 	}
 
 	bool metal_layer_visible(void*)

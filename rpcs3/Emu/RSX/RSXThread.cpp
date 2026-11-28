@@ -2107,6 +2107,13 @@ namespace rsx
 
 	void thread::notify_guest_mapping(u32 address, u32 size)
 	{
+		// Every guest mapping reaches this call in every backend, so a run that
+		// installed no handler pays one atomic load and no lock (R1-window).
+		if (!m_guest_mapping_handler_installed.load(std::memory_order_acquire))
+		{
+			return;
+		}
+
 		// Runs on the guest's mapping thread.  The handler is copied under the lock
 		// so a backend that installs or drops it during shutdown cannot race with
 		// this call (R1-window).
@@ -2126,7 +2133,18 @@ namespace rsx
 	void thread::set_guest_memory_mapped_handler(std::function<void(u32, u32)> handler)
 	{
 		std::lock_guard lock(m_guest_mapping_mutex);
-		m_guest_memory_mapped = std::move(handler);
+
+		if (handler)
+		{
+			m_guest_memory_mapped = std::move(handler);
+			m_guest_mapping_handler_installed.store(true, std::memory_order_release);
+			return;
+		}
+
+		// Clear the flag first: a mapping in flight either sees it and copies a
+		// null function (and does nothing), or does not reach the copy at all.
+		m_guest_mapping_handler_installed.store(false, std::memory_order_release);
+		m_guest_memory_mapped = nullptr;
 	}
 
 	void thread::on_notify_memory_mapped(u32 address, u32 size)
