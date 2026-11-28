@@ -54,6 +54,12 @@ namespace mtl::capture
 	// True while a window covers the current frame.  One level test when the
 	// probe is off, which is why it is a function rather than the flag itself.
 	bool active();
+
+	// The rolling tape stops writing once frozen, so the frames before a window
+	// are still in it when the window is dumped.  Freezing happens where a window
+	// or a capture key is armed; flushing happens in the flip.
+	bool& tape_frozen();
+	void tape_freeze();
 }
 
 #endif // RSX_ENABLE_METAL4
