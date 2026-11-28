@@ -21,6 +21,7 @@ namespace MTL
 namespace mtl
 {
 	class device;
+	struct present_request;
 
 	// The Metal 4 render backend (docs/research/metal4/08 §2.1; 10 §4.7).  The
 	// core owns the frame and draw lifecycle and hands this backend decoded state;
@@ -108,6 +109,14 @@ namespace mtl
 		// (GLPresent.cpp:57-139).  `width`/`height` come back as the image's extent.
 		void get_present_source(u32 address, u32& width, u32& height, u32 pitch, u32 format, u8 eye,
 			MTL::Texture*& image);
+
+		// The presentation half of a flip (R6).  `present_compose` runs on the
+		// present thread: it acquires the drawable, runs the upscale and the
+		// compose into it, and submits.  `submit_present_request` is what the RSX
+		// thread calls; with `metal_present_thread` off it forwards synchronously,
+		// which is the pre-R6 behaviour.
+		bool present_compose(const present_request& request);
+		bool submit_present_request(present_request&& request);
 
 		// Write the bound surfaces into the context's layout identity and tell the
 		// caches which ranges the surface store now owns.

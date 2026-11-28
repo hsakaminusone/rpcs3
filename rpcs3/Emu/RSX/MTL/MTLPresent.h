@@ -5,6 +5,7 @@
 #ifdef RSX_ENABLE_METAL4
 
 #include "../Common/simple_array.hpp"
+#include "Emu/RSX/RSXThread.h"
 #include "MTLOverlays.h"
 #include "MTLUpscaler.h"
 
@@ -32,6 +33,22 @@ namespace mtl
 		u32 width = 0;
 		u32 height = 0;
 	};
+
+	// One flip's presentation work, handed from the RSX thread to the present
+	// thread (R6).  It is the flip's snapshot: the source it resolved, the frame's
+	// statistics, and the client area it measured.  Everything the output pass
+	// derives (the drawable's extent, the aspect rectangle, the upscaled source)
+	// is derived on the presenting side, because it describes the drawable that
+	// side acquires and not the frame that was submitted.
+	struct present_request
+	{
+		present_source source;
+		rsx::display_flip_info_t info;
+		u32 target_width = 0;
+		u32 target_height = 0;
+		u64 submit_value = 0;
+	};
+
 
 	// The output tier of the present (HLD-06 §2.4).  It owns the scale, calibration
 	// and UI passes, plus the frame capture, and it holds no RSX state: the flip

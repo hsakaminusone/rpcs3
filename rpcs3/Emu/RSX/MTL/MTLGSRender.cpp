@@ -8193,153 +8193,15 @@ namespace mtl
 		const u32 target_width = static_cast<u32>(std::max(0, m_frame->client_width()));
 		const u32 target_height = static_cast<u32>(std::max(0, m_frame->client_height()));
 
-		MTL::Texture* drawable = nullptr;
-
-		// The drawable is acquired even when the present source is missing, so the
-		// window shows this flip's black clear and not the previous image
-		// (GLPresent.cpp:276-281, VKPresent.cpp:781-802).
-		if (!info.skip_frame && target_width && target_height &&
-			resources.present.acquire(resources.recorder, target_width, target_height, drawable))
-		{
-			// TODO(excise): level 1; block timer.
-			MTL_PERF_SCOPE(1, "present/flip/compose");
-
-			// The pass writes the drawable it was handed, so the size it covers is the
-			// drawable's and not the client area the acquire asked for: a resize leaves
-			// the drawables the layer already carries at the old size until they come
-			// back round the pool, and a pass that drew past its attachment would be a
-			// validation error.  VK measures the swapchain image after the acquire for
-			// the same reason (VKPresent.cpp:658-660).
-			const u32 present_width = static_cast<u32>(drawable->width());
-			const u32 present_height = static_cast<u32>(drawable->height());
-			const areau display_area{ 0, 0, present_width, present_height };
-			const areau aspect = (g_cfg.video.stretch_to_display_area.get() || !source.width || !source.height)
-				? display_area
-				: avconfig.aspect_convert_region({ source.width, source.height }, { present_width, present_height });
-
-			// FSR enlarges the guest image to the aspect rectangle before the output
-			// pass, exactly as VK and GL run it before calibration or the blit
-			// (VKPresent.cpp:855-873, GLPresent.cpp:450-457).  It encodes compute, so
-			// it has to run before the drawable's render pass opens.
-			const present_source output_source = resources.output.upscale_source(resources.recorder,
-				resources.constants, source, aspect);
-
-#if MTL_DEBUG_LOGS
-			// TODO(excise): level 5; the post-chain middle.  `present-<n>` is the
-			// source before the upscaler and the F12 screenshot is the drawable after
-			// the compose; this is the image the upscaler produced.  A world that is
-			// lit in the source but dark here convicts the upscaler, one that is dark
-			// in both is the world shading, and one that is lit here but dark on
-			// screen convicts the compose.
-			if (diagnostic_capture_active() && output_source.image && output_source.image != source.image &&
-				!freeze_present_armed())
-			{
-				dump_host_image(resources.recorder, resources.resources, output_source.image,
-					"upscaled", diagnostic_present_index, 0);
-			}
-
-			// TODO(excise): level 5; the three formats of the output chain.  A
-			// world that is lit in the source but dark after the upscaler or the
-			// compose is a colour-space or range fault in the Metal output path,
-			// and the pixel format is where that starts.
-			{
-				static u32 s_format_lines = 0;
-
-				if (diagnostic_capture_active() && s_format_lines++ < 128)
-				{
-					MTL_NOTE(5, "Metal 4: present format frame %llu source %ux%u fmt 0x%x, upscaled %ux%u fmt 0x%x, drawable %ux%u fmt 0x%x",
-						static_cast<unsigned long long>(diagnostic_frame_index),
-						source.width, source.height,
-						source.image ? static_cast<u32>(source.image->pixelFormat()) : 0u,
-						output_source.width, output_source.height,
-						output_source.image ? static_cast<u32>(output_source.image->pixelFormat()) : 0u,
-						present_width, present_height, static_cast<u32>(drawable->pixelFormat()));
-				}
-			}
-#endif
-
-			MTL4::RenderPassDescriptor* pass = MTL4::RenderPassDescriptor::alloc()->init();
-			MTL::RenderPassColorAttachmentDescriptor* attachment = pass->colorAttachments()->object(0);
-			attachment->setTexture(drawable);
-			// The area outside the aspect rectangle is the letterbox, and it is black
-			// (GLPresent.cpp:279).
-			attachment->setLoadAction(MTL::LoadActionClear);
-			attachment->setStoreAction(MTL::StoreActionStore);
-			attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
-
-			if (g_cfg.video.debug_overlay)
-			{
-				// The overlay is a guest-facing view; the counters are the shared
-				// frame statistics Vulkan and OpenGL already print
-				// (VKPresent.cpp:922-985).  Metal has no cache counters of its own,
-				// so the lines it cannot answer are left out rather than invented.
-				rsx::overlays::set_debug_overlay_text(fmt::format(
-					"Internal Resolution:      %s\n"
-					"RSX Load:                 %3u%%\n"
-					"draw calls: %17u\n"
-					"submits: %20u\n"
-					"draw call setup: %12lldus\n"
-					"vertex upload time: %9lldus\n"
-					"texture upload time: %8lldus\n"
-					"draw call execution: %8lldus\n"
-					"submit and flip: %12lldus\n"
-					"ring drops: %17llu\n"
-					"draws skipped: %14llu\n"
-					"pass restarts: %14llu\n"
-					"interpreter draws: %10llu\n"
-					"Program cache lookup ellision: %u/%u",
-					info.stats.framebuffer_stats.to_string(RSX(m_ctx)->resolution_scaling_config, !m_config.supports_hw_msaa),
-					RSX(m_ctx)->get_load(), info.stats.draw_calls, info.stats.submit_count,
-					static_cast<long long>(info.stats.setup_time),
-					static_cast<long long>(info.stats.vertex_upload_time),
-					static_cast<long long>(info.stats.textures_upload_time),
-					static_cast<long long>(info.stats.draw_exec_time),
-					static_cast<long long>(info.stats.flip_time),
-					static_cast<unsigned long long>(m_ring_drops),
-					static_cast<unsigned long long>(m_draws_skipped),
-					static_cast<unsigned long long>(mtl::stats::get().pass_restarts.load(std::memory_order_relaxed)),
-					static_cast<unsigned long long>(mtl::stats::get().interpreter_draws.load(std::memory_order_relaxed)),
-					info.stats.program_cache_lookups_ellided, info.stats.program_cache_lookups_total));
-			}
-
-			if (MTL4::RenderCommandEncoder* encoder = resources.recorder.open_pass(pass))
-			{
-				// The output tier samples images that the frame's earlier encoders
-				// wrote, and it is not an RSX pass, so the scheduler does not hold
-				// this edge.  The read is a later encoder, so the queue form
-				// applies (HLD-03 §2.1 item 6).
-				emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
-
-				resources.output.compose(encoder, resources.constants, drawable, output_source, aspect, display_area,
-					avconfig.gamma, !g_cfg.video.full_rgb_range_output.get(), avconfig.stereo_enabled, RSX(m_ctx)->overlay_manager());
-			}
-			else
-			{
-				// The output pass could not open, so the drawable stays empty.  It is
-				// still presented, because a drawable the queue signalled must reach
-				// the display or the layer keeps it.
-				rsx_log.error("Metal 4: the output pass could not open, so the frame presents empty");
-			}
-
-			pass->release();
-			// TODO(excise): level 1; running total.
-			MTL_PERF_COUNT(1, "present/flip/composed", 1);
-		}
-		// EXCISE-BEGIN flip-no-acquire
-		else
-		{
-			// TODO(excise): level 1; running total.
-			MTL_PERF_COUNT(1, "present/flip/no acquire", 1);
-		}
-		// EXCISE-END flip-no-acquire
-
-		// Present submits the frame and presents the drawable it holds, so a frame
-		// that acquired one always presents it and the ring advances.
-		{
-			// TODO(excise): level 1; block timer.
-			MTL_PERF_SCOPE(1, "present/flip/present");
-			resources.present.present(resources.recorder);
-		}
+		// R6: the drawable, the output pass and the present are the present thread's
+		// work.  The flip hands it one request and returns, so nothing here waits on
+		// the display or on the queue.
+		mtl::present_request request{};
+		request.source = source;
+		request.info = info;
+		request.target_width = target_width;
+		request.target_height = target_height;
+		const bool result = submit_present_request(std::move(request));
 
 		mtl::capture_end_frame(m_present_frame_count);
 
@@ -8429,6 +8291,179 @@ namespace mtl
 		// Window bookkeeping only; the present itself happened above.  A skipped
 		// frame is dropped, not presented late (GLPresent.cpp:174-178).
 		m_frame->flip(m_context, info.skip_frame);
+
+		return result;
+	}
+
+	bool MTLGSRender::submit_present_request(mtl::present_request&& request)
+	{
+		// R6 step one: the request exists and the composition is already its own
+		// method, but it still runs on the RSX thread.  The queue and the thread
+		// turn this call into a handoff without touching anything below.
+		return present_compose(request);
+	}
+
+	bool MTLGSRender::present_compose(const mtl::present_request& request)
+	{
+		auto& resources = *m_frame_resources;
+		const auto& avconfig = g_fxo->get<rsx::avconf>();
+		const present_source& source = request.source;
+		const rsx::display_flip_info_t& info = request.info;
+		const u32 target_width = request.target_width;
+		const u32 target_height = request.target_height;
+
+		// The request is the flip's snapshot: the source it resolved, the frame's
+		// statistics and the client area it measured.  Everything else below is
+		// derived here, because it belongs to the moment the drawable is acquired
+		// and not to the moment the flip was submitted.
+
+	MTL::Texture* drawable = nullptr;
+
+	// The drawable is acquired even when the present source is missing, so the
+	// window shows this flip's black clear and not the previous image
+	// (GLPresent.cpp:276-281, VKPresent.cpp:781-802).
+	if (!info.skip_frame && target_width && target_height &&
+		resources.present.acquire(resources.recorder, target_width, target_height, drawable))
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "present/flip/compose");
+
+		// The pass writes the drawable it was handed, so the size it covers is the
+		// drawable's and not the client area the acquire asked for: a resize leaves
+		// the drawables the layer already carries at the old size until they come
+		// back round the pool, and a pass that drew past its attachment would be a
+		// validation error.  VK measures the swapchain image after the acquire for
+		// the same reason (VKPresent.cpp:658-660).
+		const u32 present_width = static_cast<u32>(drawable->width());
+		const u32 present_height = static_cast<u32>(drawable->height());
+		const areau display_area{ 0, 0, present_width, present_height };
+		const areau aspect = (g_cfg.video.stretch_to_display_area.get() || !source.width || !source.height)
+			? display_area
+			: avconfig.aspect_convert_region({ source.width, source.height }, { present_width, present_height });
+
+		// FSR enlarges the guest image to the aspect rectangle before the output
+		// pass, exactly as VK and GL run it before calibration or the blit
+		// (VKPresent.cpp:855-873, GLPresent.cpp:450-457).  It encodes compute, so
+		// it has to run before the drawable's render pass opens.
+		const present_source output_source = resources.output.upscale_source(resources.recorder,
+			resources.constants, source, aspect);
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 5; the post-chain middle.  `present-<n>` is the
+		// source before the upscaler and the F12 screenshot is the drawable after
+		// the compose; this is the image the upscaler produced.  A world that is
+		// lit in the source but dark here convicts the upscaler, one that is dark
+		// in both is the world shading, and one that is lit here but dark on
+		// screen convicts the compose.
+		if (diagnostic_capture_active() && output_source.image && output_source.image != source.image &&
+			!freeze_present_armed())
+		{
+			dump_host_image(resources.recorder, resources.resources, output_source.image,
+				"upscaled", diagnostic_present_index, 0);
+		}
+
+		// TODO(excise): level 5; the three formats of the output chain.  A
+		// world that is lit in the source but dark after the upscaler or the
+		// compose is a colour-space or range fault in the Metal output path,
+		// and the pixel format is where that starts.
+		{
+			static u32 s_format_lines = 0;
+
+			if (diagnostic_capture_active() && s_format_lines++ < 128)
+			{
+				MTL_NOTE(5, "Metal 4: present format frame %llu source %ux%u fmt 0x%x, upscaled %ux%u fmt 0x%x, drawable %ux%u fmt 0x%x",
+					static_cast<unsigned long long>(diagnostic_frame_index),
+					source.width, source.height,
+					source.image ? static_cast<u32>(source.image->pixelFormat()) : 0u,
+					output_source.width, output_source.height,
+					output_source.image ? static_cast<u32>(output_source.image->pixelFormat()) : 0u,
+					present_width, present_height, static_cast<u32>(drawable->pixelFormat()));
+			}
+		}
+#endif
+
+		MTL4::RenderPassDescriptor* pass = MTL4::RenderPassDescriptor::alloc()->init();
+		MTL::RenderPassColorAttachmentDescriptor* attachment = pass->colorAttachments()->object(0);
+		attachment->setTexture(drawable);
+		// The area outside the aspect rectangle is the letterbox, and it is black
+		// (GLPresent.cpp:279).
+		attachment->setLoadAction(MTL::LoadActionClear);
+		attachment->setStoreAction(MTL::StoreActionStore);
+		attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
+
+		if (g_cfg.video.debug_overlay)
+		{
+			// The overlay is a guest-facing view; the counters are the shared
+			// frame statistics Vulkan and OpenGL already print
+			// (VKPresent.cpp:922-985).  Metal has no cache counters of its own,
+			// so the lines it cannot answer are left out rather than invented.
+			rsx::overlays::set_debug_overlay_text(fmt::format(
+				"Internal Resolution:      %s\n"
+				"RSX Load:                 %3u%%\n"
+				"draw calls: %17u\n"
+				"submits: %20u\n"
+				"draw call setup: %12lldus\n"
+				"vertex upload time: %9lldus\n"
+				"texture upload time: %8lldus\n"
+				"draw call execution: %8lldus\n"
+				"submit and flip: %12lldus\n"
+				"ring drops: %17llu\n"
+				"draws skipped: %14llu\n"
+				"pass restarts: %14llu\n"
+				"interpreter draws: %10llu\n"
+				"Program cache lookup ellision: %u/%u",
+				info.stats.framebuffer_stats.to_string(RSX(m_ctx)->resolution_scaling_config, !m_config.supports_hw_msaa),
+				RSX(m_ctx)->get_load(), info.stats.draw_calls, info.stats.submit_count,
+				static_cast<long long>(info.stats.setup_time),
+				static_cast<long long>(info.stats.vertex_upload_time),
+				static_cast<long long>(info.stats.textures_upload_time),
+				static_cast<long long>(info.stats.draw_exec_time),
+				static_cast<long long>(info.stats.flip_time),
+				static_cast<unsigned long long>(m_ring_drops),
+				static_cast<unsigned long long>(m_draws_skipped),
+				static_cast<unsigned long long>(mtl::stats::get().pass_restarts.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(mtl::stats::get().interpreter_draws.load(std::memory_order_relaxed)),
+				info.stats.program_cache_lookups_ellided, info.stats.program_cache_lookups_total));
+		}
+
+		if (MTL4::RenderCommandEncoder* encoder = resources.recorder.open_pass(pass))
+		{
+			// The output tier samples images that the frame's earlier encoders
+			// wrote, and it is not an RSX pass, so the scheduler does not hold
+			// this edge.  The read is a later encoder, so the queue form
+			// applies (HLD-03 §2.1 item 6).
+			emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
+
+			resources.output.compose(encoder, resources.constants, drawable, output_source, aspect, display_area,
+				avconfig.gamma, !g_cfg.video.full_rgb_range_output.get(), avconfig.stereo_enabled, RSX(m_ctx)->overlay_manager());
+		}
+		else
+		{
+			// The output pass could not open, so the drawable stays empty.  It is
+			// still presented, because a drawable the queue signalled must reach
+			// the display or the layer keeps it.
+			rsx_log.error("Metal 4: the output pass could not open, so the frame presents empty");
+		}
+
+		pass->release();
+		// TODO(excise): level 1; running total.
+		MTL_PERF_COUNT(1, "present/flip/composed", 1);
+	}
+	// EXCISE-BEGIN flip-no-acquire
+	else
+	{
+		// TODO(excise): level 1; running total.
+		MTL_PERF_COUNT(1, "present/flip/no acquire", 1);
+	}
+	// EXCISE-END flip-no-acquire
+
+	// Present submits the frame and presents the drawable it holds, so a frame
+	// that acquired one always presents it and the ring advances.
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "present/flip/present");
+		resources.present.present(resources.recorder);
+	}
 
 		return drawable != nullptr;
 	}
