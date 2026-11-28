@@ -5,6 +5,7 @@
 
 #include "MTLGSRender.h"
 
+#include "MTLCapture.h"
 #include "MTLDiagnosticState.h"
 #include "MTLFrameCapture.h"
 #include "MTLFrameResources.h"
@@ -284,8 +285,11 @@ namespace mtl
 		// The frame counter the capture window uses.  It advances in open_frame(),
 		// the one place every draw frame is opened, so a window covers complete
 		// frames rather than an arbitrary run of draws.
-		u64 diagnostic_capture_last_frame = 0;
-		bool diagnostic_capture_armed = false;
+		// The window state lives in MTLCapture.cpp so the present path reads the same
+		// window the draw path armed.  These are its accessors, not copies: every
+		// use site below keeps its name and writes the one variable.
+		u64& diagnostic_capture_last_frame = mtl::capture::last_frame();
+		bool& diagnostic_capture_armed = mtl::capture::armed();
 
 		// A window can be armed from the draw path (a content, cubemap or video
 		// bind), not only from the screenshot key.  The dump itself has to run in
@@ -298,7 +302,7 @@ namespace mtl
 		// The present index the ring dump should reach.  Every F12 press rewrites
 		// it, so a press that lands inside the window keeps the per-frame snapshot
 		// write going past the first press's window.
-		u64 diagnostic_snapshot_extend_present = 0;
+		u64& diagnostic_snapshot_extend_present = mtl::capture::snapshot_end();
 
 		// TODO(excise): level 5; one counter for a presented frame, shared by the
 		// image dumps and the ring snapshots.  Two counters would name the same
@@ -451,7 +455,7 @@ namespace mtl
 
 		bool diagnostic_capture_active()
 		{
-			return probe::at_least(5) && diagnostic_frame_index <= diagnostic_capture_last_frame;
+			return mtl::capture::active();
 		}
 
 		void diagnostic_frame_opened()
