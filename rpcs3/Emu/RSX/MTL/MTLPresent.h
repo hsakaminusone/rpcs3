@@ -46,7 +46,12 @@ namespace mtl
 		rsx::display_flip_info_t info;
 		u32 target_width = 0;
 		u32 target_height = 0;
-		u64 submit_value = 0;
+
+		// The diagnostics indices of the flip.  They are captured here because the
+		// flip increments them on the RSX thread and the composition reads them on
+		// the present thread.
+		u64 present_index = 0;
+		u64 frame_index = 0;
 	};
 
 

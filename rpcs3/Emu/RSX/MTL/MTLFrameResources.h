@@ -33,6 +33,20 @@ namespace mtl
 {
 	// The backend objects of one renderer instance.  They are built in
 	// on_init_thread and torn down in on_exit, in reverse order.
+	// R6: the present thread's backend objects.  The output path encodes the
+	// drawable in its own command buffer on the same queue, with its own argument
+	// tables, so it never shares the RSX thread's recorder or heap: two threads in
+	// one ring slot is the race R6 exists to remove.  The presenter itself stays
+	// with the frame resources, because the layer is display state and not a
+	// per-thread ring.
+	struct MTLGSRender::present_resources
+	{
+		resource_manager resources;
+		command_recorder recorder;
+		frame_output output;
+		constants_heap constants;
+	};
+
 	struct MTLGSRender::frame_resources
 	{
 		frame_resources()

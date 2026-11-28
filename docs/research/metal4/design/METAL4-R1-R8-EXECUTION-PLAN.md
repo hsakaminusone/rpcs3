@@ -167,10 +167,20 @@ then delete the per-backend copies.  Doing it fork-only would drift again.
 
 ## R6. Present v2: the present thread
 
-**Not started.** This is the largest item and the one the review values most
-after A1.  The current state: `presenter` owns an acquire thread (the drawable
-fetch), while `present_frame`, the output pass and `present()` still run on the
-RSX thread.
+**Implemented, with one documented deviation.** `present_frame` no longer
+touches a drawable: it commits the scene, builds an `mtl::present_request`
+(source, flip stats, client area, diagnostics indices) and pushes it onto a
+depth-2 queue.  `present_worker` composes the request on the present side's own
+`present_resources` (recorder, heap, output tier) and presents there; the
+presenter is reached through one mutex because `update_vsync` runs on the RSX
+thread.
+
+The deviation: the flip waits for its *own* composition before retiring the
+frame's temporaries, because the overlay manager and the texture cache the
+composition reads are RSX-thread state.  Overlapping frames needs those two
+double-buffered; the wait is on the composition and never on a drawable, and the
+blocking `nextDrawable` is already the presenter's acquire thread.  Keeping the
+old path is `Metal Present Thread` in the config file.
 
 **Design.**
 

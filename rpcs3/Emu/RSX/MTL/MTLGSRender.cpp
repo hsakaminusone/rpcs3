@@ -1848,6 +1848,26 @@ namespace mtl
 			die("Metal: output pass initialization failed");
 		}
 
+		// R6: the present thread's own recorder, heap and output tier.  The
+		// composition of a drawable is encoded into this ring, on the same queue,
+		// so the RSX thread's slot is never touched by the present side.
+		m_present_resources = std::make_unique<present_resources>();
+		m_present_resources->resources.init(*m_device, frame_slot_count);
+		m_present_resources->recorder.init(*m_device, m_present_resources->resources);
+		m_present_resources->constants.init(m_present_resources->resources, frame_slot_count);
+
+		if (!m_present_resources->output.init(*m_device, m_present_resources->resources))
+		{
+			die("Metal: present output pass initialization failed");
+		}
+
+		// R6: the present thread.  It composes on the ring above, so it starts only
+		// after that ring exists.
+		if (g_cfg.video.metal_present_thread)
+		{
+			m_present_thread = std::thread([this] { present_worker(); });
+		}
+
 		// A warm start: the pipeline set of a previous run is rebuilt here, off the
 		// draw path, so a draw never waits for a link (HLD-07 §4.1).  The version
 		// prefix carries the same code-generation inputs as the archive, so a
@@ -1903,6 +1923,11 @@ namespace mtl
 
 	void MTLGSRender::on_shutdown()
 	{
+		// R6: the present thread stops first, because every teardown path below --
+		// including the ones that leak the backend on a device loss -- leaves the
+		// rings and the layer's residency set behind it.
+		present_drain();
+
 		// The tables are printed one last time, because a bounded run ends in a
 		// signal and its periodic report is the only other chance to see them.
 		// TODO(excise): level 1; the final aggregate report.
@@ -1952,6 +1977,19 @@ namespace mtl
 			// The ring drains first: a frame that is still in flight refers to the
 			// drawable's residency set, so dropping the layer's set before the drain
 			// can fault the GPU and lose the very commit feedback the drain waits for.
+			// R6: the present ring drains before the layer's residency set is
+			// dropped, for the same reason as the frame ring below.
+			if (m_present_resources && !m_present_resources->recorder.shutdown())
+			{
+				MTL_PROBE_LATCH(1, "session/present ring did not drain");
+				rsx_log.error("Metal 4: present work still in flight at shutdown; leaking the backend to stay safe");
+				m_present_resources.release();
+				m_frame_resources.release();
+				m_device.release();
+				destroy_frame_context();
+				return;
+			}
+
 			if (!m_frame_resources->recorder.shutdown())
 			{
 				// L2: the drain failed, so the recorder's allocators, buffers and
@@ -1969,6 +2007,8 @@ namespace mtl
 			m_frame_resources->interpreter.shutdown();
 			m_frame_resources->present.shutdown();
 			m_frame_resources->output.shutdown();
+			m_present_resources->output.shutdown();
+			m_present_resources->constants.shutdown();
 
 			// The persistent present scratch is owned by the renderer, not the
 			// resource manager, so it returns to the deferred list before the heaps
@@ -7735,12 +7775,6 @@ namespace mtl
 		++m_present_frame_count;
 		mtl::capture_begin_frame(m_present_frame_count, m_device->dev(), m_device->queue());
 
-#if MTL_DEBUG_LOGS
-		// TODO(excise): level 5; one index for this presented frame, shared by
-		// the image dumps and the ring snapshot, so the analysis joins them.
-		++diagnostic_present_index;
-#endif
-
 		// §8.6: the device's memory budget is checked periodically, before any pass
 		// of this flip opens, so a reclaim never has to restart an encoder.  The
 		// severity is the device's own comparison of currentAllocatedSize() against
@@ -8187,7 +8221,10 @@ namespace mtl
 		if (info.emu_flip)
 		{
 			RSX(m_ctx)->display_ctrl().evaluate_cpu_usage_reduction_limits();
-			resources.present.update_vsync();
+			{
+				std::lock_guard lock(m_presenter_mutex);
+				resources.present.update_vsync();
+			}
 		}
 
 		const u32 target_width = static_cast<u32>(std::max(0, m_frame->client_width()));
@@ -8196,8 +8233,24 @@ namespace mtl
 		// R6: the drawable, the output pass and the present are the present thread's
 		// work.  The flip hands it one request and returns, so nothing here waits on
 		// the display or on the queue.
+		//
+		// The scene is its own submission now: the present side opens a second
+		// command buffer for the drawable, and it is ordered behind this one by
+		// queue order, so this one has to be committed before the request is
+		// queued.  A frame with no pass never opened its command buffer, and a
+		// submit of nothing is not a commit the queue can order behind.
+		if (m_frame_open)
+		{
+			resources.recorder.submit();
+			m_frame_open = false;
+		}
+
 		mtl::present_request request{};
 		request.source = source;
+#if MTL_DEBUG_LOGS
+		request.present_index = diagnostic_present_index;
+		request.frame_index = diagnostic_frame_index;
+#endif
 		request.info = info;
 		request.target_width = target_width;
 		request.target_height = target_height;
@@ -8242,6 +8295,18 @@ namespace mtl
 		// present, so a stall inside the acquire or the submit is the gap it sees.
 		diagnostic_watchdog_last_flip = probe::now_ns();
 #endif
+
+		// R6: the composition runs on the present thread, but the overlay manager
+		// and the texture cache are the RSX thread's, and the composition reads
+		// both.  The flip therefore waits for the frame it just handed over, which
+		// is a wait for its own composition and never for a drawable: the acquire
+		// that can block is the present thread's, and the presenter already fetches
+		// drawables ahead on its own thread.
+		if (m_present_thread.joinable())
+		{
+			std::unique_lock lock(m_present_mutex);
+			m_present_idle.wait(lock, [this] { return m_present_completed.load(std::memory_order_acquire) >= m_present_queued; });
+		}
 
 		// The overlays the frame retired lose their temporary images here, and the
 		// manager then frees them (GLPresent.cpp:283).
@@ -8297,20 +8362,108 @@ namespace mtl
 
 	bool MTLGSRender::submit_present_request(mtl::present_request&& request)
 	{
-		// R6 step one: the request exists and the composition is already its own
-		// method, but it still runs on the RSX thread.  The queue and the thread
-		// turn this call into a handoff without touching anything below.
-		return present_compose(request);
+		// R6: with the present thread off, the flip composes its own drawable, as
+		// it did before the thread existed.
+		if (!m_present_thread.joinable())
+		{
+			return present_compose(request);
+		}
+
+		// The queue is the back pressure: two requests, one composing and one
+		// waiting.  A full queue means the present side is behind, and the RSX
+		// thread waits here rather than on the display.
+		{
+			std::unique_lock lock(m_present_mutex);
+			m_present_space.wait(lock, [this] { return m_present_quit || m_present_queue.size() < 2; });
+			m_present_queue.push_back(std::make_unique<mtl::present_request>(std::move(request)));
+			++m_present_queued;
+		}
+
+		m_present_ready.notify_one();
+		return true;
+	}
+
+	void MTLGSRender::present_worker()
+	{
+		std::unique_lock lock(m_present_mutex);
+
+		while (true)
+		{
+			m_present_ready.wait(lock, [this] { return m_present_quit || !m_present_queue.empty(); });
+
+			if (m_present_queue.empty())
+			{
+				// The quit was asked for and the queue is drained.
+				break;
+			}
+
+			std::unique_ptr<mtl::present_request> request = std::move(m_present_queue.front());
+			m_present_queue.pop_front();
+			m_present_space.notify_one();
+			lock.unlock();
+
+			present_compose(*request);
+
+			m_present_completed.fetch_add(1, std::memory_order_release);
+			m_present_idle.notify_all();
+			lock.lock();
+		}
+	}
+
+	bool MTLGSRender::present_acquire(command_recorder& recorder, u32 width, u32 height, MTL::Texture*& target)
+	{
+		std::lock_guard lock(m_presenter_mutex);
+		return m_frame_resources->present.acquire(recorder, width, height, target);
+	}
+
+	void MTLGSRender::present_submit(command_recorder& recorder)
+	{
+		std::lock_guard lock(m_presenter_mutex);
+		m_frame_resources->present.present(recorder);
+	}
+
+	void MTLGSRender::present_drain()
+	{
+		if (!m_present_thread.joinable())
+		{
+			return;
+		}
+
+		{
+			std::lock_guard lock(m_present_mutex);
+			m_present_quit = true;
+		}
+
+		m_present_ready.notify_all();
+		m_present_thread.join();
+
+		// The queued requests are composed before the thread leaves, so the total
+		// it finished equals the total handed over.
+		m_present_queue.clear();
 	}
 
 	bool MTLGSRender::present_compose(const mtl::present_request& request)
 	{
-		auto& resources = *m_frame_resources;
+		auto& resources = *m_present_resources;
 		const auto& avconfig = g_fxo->get<rsx::avconf>();
 		const present_source& source = request.source;
 		const rsx::display_flip_info_t& info = request.info;
 		const u32 target_width = request.target_width;
 		const u32 target_height = request.target_height;
+
+		// The diagnostics indices of this flip, which the composition reads
+		// instead of the RSX thread's counters.
+		[[maybe_unused]] const u64 diagnostic_present_index = request.present_index;
+		[[maybe_unused]] const u64 diagnostic_frame_index = request.frame_index;
+
+		// The scene submission is on the same queue and is already committed, so
+		// the composition below is ordered behind it by queue order alone: no
+		// timeline wait is needed here, and the present side never touches the RSX
+		// thread's recorder.  What it does need is its own ring slot open.
+		if (!resources.recorder.begin_frame())
+		{
+			return false;
+		}
 
 		// The request is the flip's snapshot: the source it resolved, the frame's
 		// statistics and the client area it measured.  Everything else below is
@@ -8323,7 +8476,7 @@ namespace mtl
 	// window shows this flip's black clear and not the previous image
 	// (GLPresent.cpp:276-281, VKPresent.cpp:781-802).
 	if (!info.skip_frame && target_width && target_height &&
-		resources.present.acquire(resources.recorder, target_width, target_height, drawable))
+		present_acquire(resources.recorder, target_width, target_height, drawable))
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "present/flip/compose");
@@ -8462,7 +8615,7 @@ namespace mtl
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "present/flip/present");
-		resources.present.present(resources.recorder);
+		present_submit(resources.recorder);
 	}
 
 		return drawable != nullptr;

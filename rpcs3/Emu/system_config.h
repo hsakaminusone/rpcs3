@@ -193,6 +193,11 @@ struct cfg_root : cfg::node
 		// (R3).
 		cfg::_bool metal_conservative_barriers{this, "Conservative Metal Barriers", true};
 		cfg::_bool metal_diagnostics{ this, "Metal Diagnostics Overlay", false, true };
+
+		// R6: compose the drawable on a present thread instead of on the RSX
+		// thread.  The setting keeps the pre-R6 path reachable for comparison and
+		// for a revert without a rebuild.
+		cfg::_bool metal_present_thread{ this, "Metal Present Thread", true, true };
 		cfg::uint<0, 1000000> metal_capture_frame{ this, "Metal GPU Capture Frame", 0, true };
 		cfg::uint<0, 65536> metal_memory_budget_mb{ this, "Metal GPU memory budget (MB)", 0, true };
 		cfg::_float<0, 16> metal_depth_bias_scale{ this, "Metal Depth Bias Scale", 1.0 };

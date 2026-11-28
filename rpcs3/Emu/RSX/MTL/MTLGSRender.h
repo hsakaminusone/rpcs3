@@ -6,8 +6,13 @@
 
 #include "Emu/RSX/Core/RSXRenderBackend.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 // The present source and the CPU-upload scratch images are the only metal-cpp
 // types this header names, and it must not reach metal-cpp itself: the UI
@@ -21,6 +26,7 @@ namespace MTL
 namespace mtl
 {
 	class device;
+	class command_recorder;
 	struct present_request;
 
 	// The Metal 4 render backend (docs/research/metal4/08 §2.1; 10 §4.7).  The
@@ -93,6 +99,7 @@ namespace mtl
 		// attachments belong to, the built-in fill, the presenter and the draw path.
 		// Defined in the .cpp.
 		struct frame_resources;
+		struct present_resources;
 
 		// The deferred flush queue.  It is not part of the frame resources, because
 		// a request outlives the frame that is open when it arrives.  Defined in
@@ -118,6 +125,36 @@ namespace mtl
 		bool present_compose(const present_request& request);
 		bool submit_present_request(present_request&& request);
 
+		// R6: the present thread.  The flip hands a request over and returns; the
+		// thread waits for the frame's commit value, acquires the drawable, encodes
+		// the composition and presents it.  The queue holds two requests, one being
+		// composed and one waiting, so the RSX thread blocks only when both are
+		// taken.  With `metal_present_thread` off the request is composed inline.
+		void present_worker();
+		void present_drain();
+
+		// The presenter is display state: the layer's vsync settings are re-applied
+		// on the RSX thread while the present thread composes, so both reach it
+		// through this pair, which serializes them.
+		bool present_acquire(command_recorder& recorder, u32 width, u32 height, MTL::Texture*& target);
+		void present_submit(command_recorder& recorder);
+		std::mutex m_presenter_mutex;
+
+		std::thread m_present_thread;
+		std::mutex m_present_mutex;
+		std::condition_variable m_present_ready;
+		std::condition_variable m_present_space;
+		std::condition_variable m_present_idle;
+		bool m_present_quit = false;
+		std::deque<std::unique_ptr<present_request>> m_present_queue;
+
+		// Handed over, and finished by the present side.  The flip retires the
+		// frame's temporaries only once the present of that frame completed, which
+		// is the one place the RSX thread waits on the present thread.
+		u64 m_present_queued = 0;
+		std::atomic<u64> m_present_completed{0};
+
+
 		// Write the bound surfaces into the context's layout identity and tell the
 		// caches which ranges the surface store now owns.
 		void reconcile_render_targets();
@@ -133,6 +170,11 @@ namespace mtl
 
 		std::unique_ptr<device> m_device;
 		std::unique_ptr<frame_resources> m_frame_resources;
+
+		// R6: the present side's own ring.  Its recorder, heap and output tier are
+		// separate from the draw path's, so the composition of a drawable never
+		// shares an open ring slot with the RSX thread.
+		std::unique_ptr<present_resources> m_present_resources;
 		std::unique_ptr<flush_queue> m_flush_queue;
 
 		// The scratch images of the CPU upload path, one per stereo eye.
