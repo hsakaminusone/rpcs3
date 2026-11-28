@@ -6,7 +6,9 @@
 // in, so the tape and the window cannot diverge.
 #pragma once
 
+#include "MTLCommandRecorder.h"
 #include "MTLDevice.h"
+#include "MTLResourceManager.h"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -60,6 +62,16 @@ namespace mtl::capture
 	// or a capture key is armed; flushing happens in the flip.
 	bool& tape_frozen();
 	void tape_freeze();
+
+	// Append one image to the rolling tape: a GPU copy into a persistent buffer,
+	// recorded on the caller's recorder and never read back until the tape is
+	// flushed.  `stream` 0 is the present stream, 1..8 the feedback streams.
+	void diagnostic_tape_copy(command_recorder& recorder, resource_manager& resources,
+		MTL::Texture* image, u32 address, u32 draw, u32 unit, u64 frame, u32 stream,
+		bool present, bool copy);
+
+	// Read the frozen ring back once, write it out and disarm it.
+	void diagnostic_tape_flush(command_recorder& recorder);
 }
 
 #endif // RSX_ENABLE_METAL4
