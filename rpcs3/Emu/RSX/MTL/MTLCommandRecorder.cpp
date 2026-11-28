@@ -1679,6 +1679,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_resources->on_commit_complete(m_slot);
 		m_resources->on_frame_begin(m_slot);
 
+		// R2: retire what the timeline has already passed, and stamp later releases
+		// with the value this frame's next commit will signal.
+		if (m_completion_event)
+		{
+			m_resources->collect_releases(m_completion_event->signaledValue());
+		}
+
+		m_resources->set_open_commit_value(m_completion_sequence + 1);
+
 		// The ring is idle, so nothing can reference a deferred object (HLD-02 §4).
 		{
 			// TODO(excise): level 1; block timer.
@@ -2390,6 +2399,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const u64 completion = ++m_completion_sequence;
 		slot.completion_value = completion;
 		m_queue->signalEvent(m_completion_event, completion);
+
+		// R2: a new commit becomes the open one, and anything the timeline has
+		// already passed is retired here rather than at the next frame begin.
+		m_resources->set_open_commit_value(m_completion_sequence + 1);
+		m_resources->collect_releases(m_completion_event->signaledValue());
 
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "recorder/commits", 1);

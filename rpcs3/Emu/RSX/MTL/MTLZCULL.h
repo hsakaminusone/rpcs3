@@ -75,6 +75,11 @@ namespace mtl
 			// counting.  The value is final once a later commit of the same slot
 			// reports (Q4).
 			u64 end_commit = 0;
+			// R1: the completion value the open commit will signal when the query
+			// stopped counting.  The gate passes when the timeline reaches it, with no
+			// feedback round trip; the delivered-commit count above stays as the
+			// fallback for a query already in a closed commit.
+			u64 end_value = 0;
 			bool owned = false;
 			bool counted = false;
 			bool gated = false;

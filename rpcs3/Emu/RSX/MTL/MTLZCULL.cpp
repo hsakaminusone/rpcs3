@@ -245,6 +245,7 @@ namespace mtl
 		entry->end_slot = m_current_slot;
 		entry->end_generation = m_generations[m_current_slot];
 		entry->end_commit = m_recorder ? m_recorder->completed_commits(m_current_slot) : 0;
+		entry->end_value = m_recorder ? m_recorder->open_commit_value() : 0;
 		entry->gated = true;
 	}
 
@@ -258,6 +259,14 @@ namespace mtl
 		// A delivered commit of the slot proves the counters final: the queue is
 		// serialized, so every earlier commit of that slot has completed too.
 		if (m_recorder && m_recorder->completed_commits(entry.end_slot) > entry.end_commit)
+		{
+			return true;
+		}
+
+		// R1: the completion event is the primary timeline.  The counters were
+		// encoded before the open commit, so that commit's value covers them, and
+		// the event proves it without waiting for a feedback delivery.
+		if (m_recorder && entry.end_value && m_recorder->signaled_value() >= entry.end_value)
 		{
 			return true;
 		}
