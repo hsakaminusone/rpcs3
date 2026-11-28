@@ -188,10 +188,12 @@ RSX thread.
 
 **Steps, each shippable.**
 
-1. **Extract the capture/dump subsystem** from `MTLGSRender.cpp` into
-   `MTLFrameCapture.h/.cpp`: `diagnostic_capture_active`, the frame-target table,
-   the tape copies and `dump_host_image`.  This is the blocker that made the
-   earlier split attempt fail with 21 undeclared identifiers.
+1. **Extract the capture/dump subsystem** from `MTLGSRender.cpp`.
+   `dump_host_image` is done (`MTLFrameCapture.h/.cpp`).  The rest —
+   `diagnostic_capture_active`, `diagnostic_try_arm_capture`,
+   `diagnostic_tape_copy/freeze`, the frame-target table and the feedback
+   witness — is still file-local, and it is the blocker that made the earlier
+   split attempt fail with 21 undeclared identifiers.
 2. **Move present into `MTLPresentFrame.cpp`** with no behaviour change:
    `get_present_source`, `present_frame`, `post_present`.  Pure move, one commit.
 3. **Introduce `mtl::present_request`** and have `present_frame` take one, still
@@ -212,11 +214,20 @@ compile.
 
 ## R8. File structure
 
-**Landed.** `MTLFrameResources.h`, `MTLDiagnosticState.h`.
+**Landed.** `MTLFrameResources.h`, `MTLDiagnosticState.h`, and
+`MTLFrameCapture.h/.cpp`: `dump_host_image` with its pixel/block-size helpers now
+lives in its own translation unit, declared in `MTLFrameCapture.h` and
+registered in `rpcs3/Emu/CMakeLists.txt`.  `MTLGSRender.cpp` lost 213 lines and
+no longer carries the readback code; the declaration left
+`MTLDiagnosticState.h`, which is state only again.
 
 **Remaining, in the order the plan needs them.**
 
-1. `MTLFrameCapture.h/.cpp` — the capture/dump subsystem (also R6 step 1).
+1. `MTLCapture.cpp` — the capture/probe cluster still file-local to
+   `MTLGSRender.cpp`: `diagnostic_capture_active`, `diagnostic_try_arm_capture`,
+   `diagnostic_tape_copy`, `diagnostic_tape_freeze`, `diagnostic_frame_targets`,
+   `diagnostic_black_count` and the feedback witness.  Present needs all of them,
+   which is why the present TU is still blocked (see R6).
 2. `MTLPresentFrame.cpp` — present (R6 step 2).
 3. `MTLDrawPrepare.cpp` — the prepare half of `end_draw` and the guest reads of
    `emit_geometry` (R3 step 2).
