@@ -2105,6 +2105,30 @@ namespace rsx
 		check_zcull_status(false);
 	}
 
+	void thread::notify_guest_mapping(u32 address, u32 size)
+	{
+		// Runs on the guest's mapping thread.  The handler is copied under the lock
+		// so a backend that installs or drops it during shutdown cannot race with
+		// this call (R1-window).
+		std::function<void(u32, u32)> handler;
+
+		{
+			std::lock_guard lock(m_guest_mapping_mutex);
+			handler = m_guest_memory_mapped;
+		}
+
+		if (handler)
+		{
+			handler(address, size);
+		}
+	}
+
+	void thread::set_guest_memory_mapped_handler(std::function<void(u32, u32)> handler)
+	{
+		std::lock_guard lock(m_guest_mapping_mutex);
+		m_guest_memory_mapped = std::move(handler);
+	}
+
 	void thread::on_notify_memory_mapped(u32 address, u32 size)
 	{
 		// In the case where an unmap is followed shortly after by a remap of the same address space

@@ -4,6 +4,10 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 namespace mtl
 {
 	class command_recorder;
@@ -33,6 +37,10 @@ namespace mtl
 		// window is not on screen, which means the frame is dropped: the display
 		// services only a window it composites, and waiting on one it does not would
 		// block the RSX thread for the layer's whole acquire timeout.
+		// The drawable is fetched by the acquire thread (R6), so this call never
+		// waits on the display: it takes the drawable that is ready and asks for
+		// the next one, which is fetched while this frame is encoded and presented.
+		// False when none is ready yet, which drops the frame.
 		bool acquire(command_recorder& recorder, u32 width, u32 height, MTL::Texture*& target);
 
 		// Submit the frame and present the acquired drawable.  This is the only way a
@@ -74,6 +82,20 @@ namespace mtl
 		// Both are diagnostic; a build without diagnostics compiles them out of use.
 		[[maybe_unused]] f64 m_present_gap_ms = 0.0;
 		[[maybe_unused]] u64 m_last_present_ns = 0;
+
+		// R6/P1: the acquire thread.  It calls nextDrawable, which blocks until the
+		// display hands over a drawable (up to the layer's one-second timeout), so
+		// the RSX thread never does.  One request is outstanding at a time: the
+		// drawable it fetches is used by the next frame while the frame after that
+		// is already being fetched.
+		std::thread m_acquire_thread;
+		std::mutex m_acquire_mutex;
+		std::condition_variable m_acquire_cv;
+		bool m_acquire_quit = false;
+		bool m_acquire_request = false;
+		MTL::Drawable* m_acquired = nullptr;
+
+		void acquire_worker();
 	};
 }
 

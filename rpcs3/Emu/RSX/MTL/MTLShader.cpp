@@ -34,6 +34,21 @@
 
 namespace mtl
 {
+	MTL::MathMode msl_math_mode()
+	{
+		if (g_cfg.video.disable_msl_fast_math.get())
+		{
+			return MTL::MathModeSafe;
+		}
+
+		switch (g_cfg.video.metal_math_mode.get())
+		{
+		case metal_math_mode::fast: return MTL::MathModeFast;
+		case metal_math_mode::safe: return MTL::MathModeSafe;
+		case metal_math_mode::relaxed:
+		default: return MTL::MathModeRelaxed;
+		}
+	}
 	namespace
 	{
 		// Which MSL space a SPIRV-Cross resource couples to.  The Vulkan binding the
@@ -257,9 +272,10 @@ namespace mtl
 
 		// Relaxed is the default: it keeps the fast reciprocal and rsqrt paths but
 		// does not let the compiler assume finiteness, which Fast may do (C1).  The
-		// GUI setting still selects Safe (no substitution at all).
+		// GUI setting selects the enum, and the legacy checkbox still forces Safe
+		// (review §10.2).
 		MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
-		options->setMathMode(g_cfg.video.disable_msl_fast_math.get() ? MTL::MathModeSafe : MTL::MathModeRelaxed);
+		options->setMathMode(msl_math_mode());
 		// Keep the shared-edge vertex position identical to the value another draw
 		// computes for the same guest input (C5).
 		options->setPreserveInvariance(g_cfg.video.metal_invariance.get());
@@ -322,7 +338,7 @@ namespace mtl
 		owner->descriptor->setSource(NS::String::string(msl.c_str(), NS::UTF8StringEncoding));
 
 		owner->options = MTL::CompileOptions::alloc()->init();
-		owner->options->setMathMode(g_cfg.video.disable_msl_fast_math.get() ? MTL::MathModeSafe : MTL::MathModeRelaxed);
+		owner->options->setMathMode(msl_math_mode());
 		owner->options->setPreserveInvariance(g_cfg.video.metal_invariance.get());
 		owner->descriptor->setOptions(owner->options);
 		owner->handler = std::move(handler);

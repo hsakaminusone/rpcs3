@@ -13,6 +13,29 @@
 
 namespace mtl
 {
+	// The owner is swapped under a lock and the call happens under the same lock,
+	// so a notification that races with shutdown cannot reach a manager that is
+	// being destroyed.  The call only queues a range, so the lock is not held
+	// across real work.
+	static std::mutex g_guest_mapping_mutex;
+	static resource_manager* g_guest_mapping_owner = nullptr;
+
+	void set_guest_mapping_owner(resource_manager* owner)
+	{
+		std::lock_guard lock(g_guest_mapping_mutex);
+		g_guest_mapping_owner = owner;
+	}
+
+	void note_guest_mapping_range(u32 address, u32 size)
+	{
+		std::lock_guard lock(g_guest_mapping_mutex);
+
+		if (g_guest_mapping_owner)
+		{
+			g_guest_mapping_owner->note_guest_mapping(address, size);
+		}
+	}
+
 	MTL::ResourceOptions storage_options(MTL::StorageMode storage)
 	{
 		return storage == MTL::StorageModePrivate ? MTL::ResourceStorageModePrivate : MTL::ResourceStorageModeShared;
@@ -379,6 +402,21 @@ namespace mtl
 		}
 
 		m_label_pages.clear();
+
+		// R1-window: the per-block imports leave the set the same way.
+		for (guest_block& block : m_guest_blocks)
+		{
+			m_residency.remove(block.buffer);
+			block.buffer->release();
+		}
+
+		m_guest_blocks.clear();
+
+		{
+			std::lock_guard lock(m_mapping_lock);
+			m_pending_mappings.clear();
+		}
+
 		m_residency.shutdown();
 		m_shared.shutdown();
 		m_private.shutdown();
@@ -503,6 +541,147 @@ namespace mtl
 		m_label_pages.push_back({ base, buffer });
 		offset = address - base;
 		return buffer;
+	}
+
+	void resource_manager::note_guest_mapping(u32 address, u32 size)
+	{
+		// Runs on the guest's mapping thread.  The import and the residency set are
+		// the RSX thread's, so this only queues the range (R1-window).
+		if (!size || address >= guest_address_space)
+		{
+			return;
+		}
+
+		const u64 end = std::min<u64>(static_cast<u64>(address) + size, guest_address_space);
+		const u32 length = static_cast<u32>(end - address);
+
+		if (!length)
+		{
+			return;
+		}
+
+		std::lock_guard lock(m_mapping_lock);
+
+		// A range that is already queued carries nothing new: the import that the
+		// queue creates covers it.  This keeps a guest that maps the same block
+		// twice from rebuilding the import twice.
+		for (const auto& [pending_address, pending_size] : m_pending_mappings)
+		{
+			if (pending_address <= address && address + length <= pending_address + pending_size)
+			{
+				return;
+			}
+		}
+
+		m_pending_mappings.emplace_back(address, length);
+	}
+
+	void resource_manager::process_pending_mappings()
+	{
+		std::vector<std::pair<u32, u32>> pending;
+
+		{
+			std::lock_guard lock(m_mapping_lock);
+			pending.swap(m_pending_mappings);
+		}
+
+		constexpr u32 granularity = 0x10000;
+
+		for (const auto& [address, size] : pending)
+		{
+			const u32 base = address & ~(granularity - 1);
+			const u32 end = std::min<u32>(static_cast<u32>((static_cast<u64>(address) + size + granularity - 1) & ~static_cast<u64>(granularity - 1)),
+				static_cast<u32>(guest_address_space));
+			const u32 length = end - base;
+
+			if (!length)
+			{
+				continue;
+			}
+
+			// A no-copy import may only cover memory the guest has mapped.  A
+			// 4 KB notification rounds out to a 64 KB block that can include
+			// uncommitted pages, and an import over those would fault when the
+			// GPU touched it.
+			if (!vm::check_addr(base, vm::page_readable, length))
+			{
+				continue;
+			}
+
+			// A newer mapping replaces every older block it overlaps, because the
+			// physical page under it is now the new one.
+			for (guest_block& block : m_guest_blocks)
+			{
+				if (block.base < end && base < block.base + block.size)
+				{
+					m_residency.remove(block.buffer);
+					block.buffer->release();
+					block.buffer = nullptr;
+				}
+			}
+
+			m_guest_blocks.erase(std::remove_if(m_guest_blocks.begin(), m_guest_blocks.end(),
+				[](const guest_block& block) { return block.buffer == nullptr; }), m_guest_blocks.end());
+
+			MTL::Buffer* buffer = m_device->newBuffer(vm::g_sudo_addr + base, length,
+				MTL::ResourceStorageModeShared, nullptr);
+
+			if (!buffer)
+			{
+				// A failed import is not fatal: the window still resolves the range,
+				// and the surface cache keeps the copy it already had.
+				MTL_NOTE(2, "Metal 4: the mapping import at 0x%x (%u bytes) could not be created", base, length);
+				continue;
+			}
+
+			m_residency.make_persistent(buffer);
+			m_guest_blocks.push_back({ base, length, buffer });
+
+			// A guest can map a very large number of small blocks, and every one
+			// would stay resident for the session.  The window still resolves an
+			// evicted range (with the stale-page limitation R1 describes), so the
+			// oldest import is dropped instead of growing the set without bound.
+			constexpr usz max_guest_blocks = 256;
+
+			while (m_guest_blocks.size() > max_guest_blocks)
+			{
+				m_residency.remove(m_guest_blocks.front().buffer);
+				m_guest_blocks.front().buffer->release();
+				m_guest_blocks.erase(m_guest_blocks.begin());
+			}
+
+			MTL_NOTE(3, "Metal 4: mapping import 0x%x-0x%x", base, base + length);
+		}
+	}
+
+	MTL::Buffer* resource_manager::guest_buffer_for(u32 address, u64 length, u32& offset)
+	{
+		process_pending_mappings();
+
+		for (auto it = m_guest_blocks.rbegin(); it != m_guest_blocks.rend(); ++it)
+		{
+			if (address >= it->base && static_cast<u64>(address) + length <= static_cast<u64>(it->base) + it->size)
+			{
+				offset = address - it->base;
+				return it->buffer;
+			}
+		}
+
+		offset = address;
+		return m_guest;
+	}
+
+	const u8* resource_manager::guest_contents_for(u32 address, u64 length)
+	{
+		u32 offset = 0;
+		MTL::Buffer* buffer = guest_buffer_for(address, length, offset);
+
+		if (!buffer)
+		{
+			return nullptr;
+		}
+
+		return static_cast<const u8*>(buffer->contents()) + offset;
 	}
 
 	u8 resource_manager::supported_sample_count(u8 count) const

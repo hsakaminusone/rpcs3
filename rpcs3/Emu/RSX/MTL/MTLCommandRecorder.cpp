@@ -4,10 +4,12 @@
 
 #include "MTLInstrumentation.h"
 #include "MTLBarrier.h"
+#include "MTLStats.h"
 #include "MTLDepthStencil.h"
 
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/Common/TextureUtils.h"
+#include "Emu/system_config.h"
 #include "Emu/RSX/Host/MM.h"
 #include "util/asm.hpp"
 #include "util/logs.hpp"
@@ -47,6 +49,10 @@ namespace mtl
 		m_lost = &dev.lost_flag();
 		m_feedback = std::make_shared<feedback_owner>();
 		m_feedback->recorder = this;
+
+		// R3's A/B switch.  The blanket barrier stays the default until the
+		// scheduler's edges are measured against it.
+		m_conservative_barriers = g_cfg.video.metal_conservative_barriers.get();
 
 		// One timeline for every commit.  The queue signals it after the commit's
 		// work, so the CPU can read completion without the feedback handler's lock
@@ -1422,7 +1428,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// milliseconds, so a short pause spin covers the common case and lets the
 		// thread sleep only when the GPU is genuinely behind.  The clock is read
 		// on the sleep path only, so the spin costs nothing but the event read.
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(recorder_feedback_timeout);
+		// R7: the only place the RSX thread waits on the GPU, so the wait count and
+		// the time spent here are the submission cost a profile should show.
+		stats& counters = stats::get();
+		counters.gpu_waits.fetch_add(1, std::memory_order_relaxed);
+		const auto wait_start = std::chrono::steady_clock::now();
+		const auto deadline = wait_start + std::chrono::seconds(recorder_feedback_timeout);
 		u32 spins = 0;
 
 		while (m_completion_event->signaledValue() < value)
@@ -1443,6 +1454,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			std::this_thread::sleep_for(std::chrono::microseconds(50));
 		}
 
+		counters.wait_microseconds.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - wait_start).count()), std::memory_order_relaxed);
 		return true;
 	}
 
@@ -1745,22 +1758,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return true;
 		}
 
-		// The pool is exhausted only after every buffer it holds has been
-		// committed.  The queue runs them in order, so the slot's last commit
-		// proves the whole pool done and the allocator can be reset (A1/R1).
-		if (slot.buffer_index >= frame_slot::buffer_capacity)
-		{
-			if (!await_slot(slot, "buffer pool"))
-			{
-				mark_device_lost("the command-buffer pool did not complete");
-				return false;
-			}
-
-			slot.allocator->reset();
-			slot.buffer_index = 0;
-		}
-
+		// A1: the pool grows instead of waiting.  The only case that needs a
+		// wait is a slot that has exhausted the allocator's address space, which
+		// does not happen in a frame.
 		const u32 index = slot.buffer_index;
+
+		if (index >= slot.buffers.size())
+		{
+			slot.buffers.push_back(nullptr);
+		}
 
 		if (!slot.buffers[index])
 		{
@@ -1978,6 +1984,18 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		MTL4::RenderCommandEncoder* encoder = m_slots[m_slot].buffers[m_slots[m_slot].buffer_index - 1]->renderCommandEncoder(descriptor, options);
 		m_encoder = encoder;
+		stats::get().render_encoders.fetch_add(1, std::memory_order_relaxed);
+
+		if (g_cfg.video.metal_diagnostics)
+		{
+			// A constant CFString, so this needs no autorelease pool on the RSX
+			// thread and owns nothing to release.
+			encoder->pushDebugGroup(MTLSTR("RSX pass"));
+			m_debug_group_open = true;
+		}
+		// A pass writes its attachments through the fragment/tile stages, and a
+		// vertex-stage image write is still a pass write (R3).
+		m_encoder_writes = MTL::StageVertex | MTL::StageFragment | MTL::StageTile;
 		// EXCISE-BEGIN encoder-provenance-open-pass
 		note_encoder_event(encoder_event::open_pass, encoder, __builtin_return_address(0));
 		// EXCISE-END encoder-provenance-open-pass
@@ -2022,6 +2040,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL4::ComputeCommandEncoder* encoder = m_slots[m_slot].buffers[m_slots[m_slot].buffer_index - 1]->computeCommandEncoder();
 		m_encoder = encoder;
 		m_compute_encoder = encoder;
+		stats::get().compute_encoders.fetch_add(1, std::memory_order_relaxed);
+		m_encoder_writes = MTL::StageBlit | MTL::StageDispatch;
 		// EXCISE-BEGIN encoder-provenance-open-compute
 		note_encoder_event(encoder_event::open_compute, encoder, __builtin_return_address(0));
 		// EXCISE-END encoder-provenance-open-compute
@@ -2291,9 +2311,18 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// backend is obliged to reconstruct what it wrote.  StageAll includes the
 			// tile stage, so a stored attachment is ordered even when the producer was
 			// a render pass's tile flush (L202 question (a); KK does the same in
-			// end_encoder, kk_cmd_buffer.c:266).
+			// end_encoder, kk_cmd_buffer.c:266).  With the conservative switch off the
+			// producer side narrows to the stages this encoder wrote; the consumer
+			// side stays StageAll, so no later encoder can observe stale data (R3).
+			const MTL::Stages producer_stages = m_conservative_barriers ? MTL::StageAll : m_encoder_writes;
 			emit_producer_barrier(m_encoder,
-				barrier_spec{ MTL::StageAll, MTL::StageAll, MTL4::VisibilityOptionDevice, true });
+				barrier_spec{ producer_stages, MTL::StageAll, MTL4::VisibilityOptionDevice, true });
+
+			if (m_debug_group_open)
+			{
+				m_encoder->popDebugGroup();
+				m_debug_group_open = false;
+			}
 
 			m_encoder->endEncoding();
 			m_encoder = nullptr;
@@ -2304,6 +2333,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, u32 generation, MTL4::CommandBuffer* buffer)
 	{
+		stats::get().commits.fetch_add(1, std::memory_order_relaxed);
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/commit slot");
 		// A commit takes its own options, and Metal keeps them until the feedback is

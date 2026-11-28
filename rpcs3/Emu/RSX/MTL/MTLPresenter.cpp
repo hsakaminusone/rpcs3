@@ -16,6 +16,8 @@
 
 #include <mach/mach_time.h>
 
+#include <chrono>
+
 #include <Foundation/NSAutoreleasePool.hpp>
 #include <QuartzCore/QuartzCore.hpp>
 
@@ -69,11 +71,91 @@ namespace mtl
 			m_drawables->requestResidency();
 		}
 
+		// L4: the window state is read on the main thread from here on.
+		metal_layer_request_state_refresh(m_view, m_layer);
+
+		// R6/P1: the drawable fetch moves off the RSX thread before the first
+		// present, so no flip can wait on the display.
+		m_acquire_quit = false;
+		m_acquire_request = false;
+		m_acquire_thread = std::thread([this] { acquire_worker(); });
+
+		// Ask for the first drawable now; the first frame takes it if the display
+		// has already handed it over.
+		{
+			std::lock_guard lock(m_acquire_mutex);
+			m_acquire_request = true;
+		}
+		m_acquire_cv.notify_all();
+
 		return true;
+	}
+
+	void presenter::acquire_worker()
+	{
+		std::unique_lock lock(m_acquire_mutex);
+
+		while (!m_acquire_quit)
+		{
+			m_acquire_cv.wait(lock, [this] { return m_acquire_quit || m_acquire_request; });
+
+			if (m_acquire_quit)
+			{
+				break;
+			}
+
+			m_acquire_request = false;
+			lock.unlock();
+
+			// nextDrawable blocks until the display services the layer, and it calls
+			// back into frameworks, so the pool is bounded here rather than leaking
+			// into a thread with none.
+			MTL::Drawable* drawable = nullptr;
+			NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+
+			drawable = static_cast<CA::MetalLayer*>(m_layer)->nextDrawable();
+
+			if (drawable)
+			{
+				drawable->retain();
+			}
+
+			pool->release();
+
+			lock.lock();
+
+			if (m_acquired)
+			{
+				// The frame that was about to use it was dropped for another reason.
+				m_acquired->release();
+			}
+
+			m_acquired = drawable;
+			m_acquire_cv.notify_all();
+		}
 	}
 
 	void presenter::shutdown()
 	{
+		// Stop the acquire thread before the layer goes away, and release the
+		// drawable it may be holding.
+		if (m_acquire_thread.joinable())
+		{
+			{
+				std::lock_guard lock(m_acquire_mutex);
+				m_acquire_quit = true;
+			}
+
+			m_acquire_cv.notify_all();
+			m_acquire_thread.join();
+		}
+
+		if (m_acquired)
+		{
+			m_acquired->release();
+			m_acquired = nullptr;
+		}
+
 		// A drawable of a frame that never presented still holds the reference the
 		// acquire took.
 		if (m_drawable)
@@ -117,6 +199,11 @@ namespace mtl
 		// not exposed (gl_gs_frame.cpp:151) and VK avoids by letting the surface go
 		// out of date.  The frame is dropped instead, and m_frame->flip still runs, so
 		// the first flip shows the window and the next acquire finds it visible.
+		// Ask the main thread to republish the window state for the next frame.  The
+		// read below is the published value, so this frame's decision uses the
+		// previous publish and no AppKit state is touched here (L4).
+		metal_layer_request_state_refresh(m_view, m_layer);
+
 		if (!metal_layer_visible(m_view))
 		{
 			// TODO(excise): level 1; running total.
@@ -144,22 +231,23 @@ namespace mtl
 
 		{
 			// TODO(excise): level 1; block timer.
-			MTL_PERF_SCOPE(1, "present/acquire/next drawable");
+			MTL_PERF_SCOPE(1, "present/acquire/take drawable");
 
-			// The RSX thread runs no autorelease pool, and the framework calls here
-			// return retained-until-drained objects, so this bounds them.  The
-			// drawable outlives the pool, so the acquire takes its own reference
-			// until the present.
-			NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+			// R6/P1: the acquire thread already called nextDrawable, so this is a
+			// handover, not a wait.  A short bounded wait covers the first frames
+			// and a slow display; anything longer drops the frame instead of
+			// stalling the RSX thread.
+			std::unique_lock lock(m_acquire_mutex);
+			m_acquire_cv.wait_for(lock, std::chrono::milliseconds(2), [this] { return m_acquired != nullptr; });
 
-			drawable = static_cast<CA::MetalLayer*>(m_layer)->nextDrawable();
+			drawable = static_cast<CA::MetalDrawable*>(m_acquired);
+			m_acquired = nullptr;
 
-			if (drawable)
-			{
-				drawable->retain();
-			}
-
-			pool->release();
+			// Ask for the next drawable now, so the worker fetches it while this
+			// frame is encoded, committed and presented.
+			m_acquire_request = true;
+			lock.unlock();
+			m_acquire_cv.notify_all();
 		}
 
 #if MTL_DEBUG_LOGS

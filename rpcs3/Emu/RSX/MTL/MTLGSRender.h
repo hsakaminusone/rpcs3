@@ -157,6 +157,11 @@ namespace mtl
 		u64 m_draws_skipped = 0;
 		u64 m_ring_drops = 0;
 		bool m_ring_drop_reported = false;
+
+		// R7: the presented-frame serial the GPU capture compares against, and the
+		// once-per-second diagnostics clock.
+		u64 m_present_frame_count = 0;
+		std::chrono::steady_clock::time_point m_stats_log_deadline{};
 		void note_draw_dropped(const char* ring);
 	};
 }

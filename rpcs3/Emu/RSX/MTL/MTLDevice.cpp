@@ -24,9 +24,28 @@ namespace mtl
 {
 	std::atomic<bool> g_abandoned_worker{false};
 
+	u32 msl_math_mode_id()
+	{
+		// The legacy checkbox pins Safe; otherwise the enum is the input.  The
+		// value is part of every archive and shader-cache key, so a settings
+		// experiment cannot load a binary built under another mode (C14).
+		if (g_cfg.video.disable_msl_fast_math.get())
+		{
+			return 2;
+		}
+
+		switch (g_cfg.video.metal_math_mode.get())
+		{
+		case metal_math_mode::fast: return 1;
+		case metal_math_mode::safe: return 2;
+		case metal_math_mode::relaxed:
+		default: return 0;
+		}
+	}
+
 	std::string code_generation_key()
 	{
-		const u32 math = g_cfg.video.disable_msl_fast_math.get() ? 1u : 0u;
+		const u32 math = msl_math_mode_id();
 		const u32 invariance = g_cfg.video.metal_invariance.get() ? 1u : 0u;
 
 #ifndef NDEBUG
@@ -262,7 +281,7 @@ namespace mtl
 		// (06 §2.4; C14).  Each session and each flush writes its own file, so a
 		// crash loses at most the pipelines compiled since the last flush (C29).
 		if (const std::string cache_root = rpcs3::cache::get_ppu_cache();
-			!g_cfg.video.disable_on_disk_shader_cache && !cache_root.empty())
+			g_cfg.video.metal_pipeline_archive && !g_cfg.video.disable_on_disk_shader_cache && !cache_root.empty())
 		{
 			m_archive_prefix = fmt::format("%sshaders_cache/metal/archive-%llx-%u-%s-",
 				cache_root, static_cast<unsigned long long>(m_device->registryID()), macos_major(),
@@ -627,7 +646,12 @@ namespace mtl
 
 	rsx::problem_severity device::memory_load_severity() const
 	{
-		const u64 budget = m_device->recommendedMaxWorkingSetSize();
+		// §8.6: a user budget of zero means "auto", which is the device's own
+		// recommendation; a non-zero budget caps it, so a title can be kept below
+		// the size that starts paging.
+		const u64 recommended = m_device->recommendedMaxWorkingSetSize();
+		const u64 configured = static_cast<u64>(g_cfg.video.metal_memory_budget_mb.get()) * 0x100000;
+		const u64 budget = configured ? (recommended ? std::min(configured, recommended) : configured) : recommended;
 		const u64 allocated = m_device->currentAllocatedSize();
 
 		if (!budget || !allocated)

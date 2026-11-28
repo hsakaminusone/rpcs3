@@ -300,9 +300,12 @@ namespace mtl
 		}
 
 		// The guest window covers the whole range, so the merge records the range and
-		// copies nothing (HLD-02 §3.5).
+		// copies nothing (HLD-02 §3.5).  A range that was mapped after the window
+		// import borrows its own import instead (R1-window).
 		auto result = std::make_unique<buffer>(&cmd.resources());
-		result->borrow(cmd.resources().guest_buffer(), base, length);
+		u32 source_offset = base;
+		MTL::Buffer* source = cmd.resources().guest_buffer_for(base, length, source_offset);
+		result->borrow(source, source_offset, length);
 		return result;
 	}
 

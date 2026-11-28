@@ -79,6 +79,9 @@ namespace mtl
 		void attach_library_task(MTL4::CompilerTask* task) const;
 		void release_finished_library_task() const;
 
+		// Clear a latched library failure so a soft retry recompiles it (C27).
+		void reset_library_latch() const;
+
 		// Create the library once.  One MTL4::Compiler per device (workaround
 		// W11).  `ensure_library` waits for an in-flight async compile, so the
 		// synchronous preload path remains correct after a draw submitted the same
@@ -176,6 +179,10 @@ namespace mtl
 	public:
 		pipeline_jobs();
 		~pipeline_jobs();
+
+		// Grow the compile pool to the device's concurrency (C30).  Called once
+		// from on_init, after the device exists; the pool never shrinks.
+		void set_worker_count(u32 count);
 
 		bool submit(const vertex_program& vertex,
 			const fragment_program& fragment,
@@ -318,14 +325,15 @@ namespace mtl
 
 		// Metal 4's completion-handler render-pipeline path is not usable when a
 		// pipeline data set serializer is attached: even one task crashes the
-		// driver in MTLHashKey.  The synchronous call is safe, so links run on one
-		// worker.  The RSX thread never waits for a compile, and the queue
-		// serializes the calls without a second mutex (C17/C26).
+		// driver in MTLHashKey.  The synchronous call is safe, so links run on a
+		// worker pool.  The RSX thread never waits for a compile, and the queue
+		// serializes distribution without a second mutex (C17/C26).  The pool is
+		// sized by the device's concurrent-compilation limit (C30).
 		std::mutex m_link_mutex;
 		std::condition_variable m_link_condition;
 		std::deque<std::function<void()>> m_link_queue;
 		bool m_link_stop = false;
-		std::thread m_link_worker;
+		std::vector<std::thread> m_link_workers;
 	};
 
 	// The program_state_cache backend traits for Metal (HLD-01 §3.3; mirrors the

@@ -131,6 +131,11 @@ fragment float4 blit_fragment(blit_vertex_output in [[stage_in]],
 			descriptor->setTAddressMode(MTL::SamplerAddressModeClampToEdge);
 			descriptor->setRAddressMode(MTL::SamplerAddressModeClampToEdge);
 
+			// C11: the sampler is bound through an argument table by resource id,
+			// which is only legal when the descriptor declares argument-buffer
+			// support.  The draw path sets it; the blit path used the raw id without it.
+			descriptor->setSupportArgumentBuffers(true);
+
 			MTL::SamplerState* state = m_device->newSamplerState(descriptor);
 			descriptor->release();
 			return state;

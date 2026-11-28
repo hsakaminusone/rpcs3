@@ -811,9 +811,19 @@ namespace vm
 		//       the RSX might try to invalidate memory that got unmapped and remapped
 		if (const auto rsxthr = g_fxo->try_get<rsx::thread>())
 		{
-			if (flags & page_1m_size && ~bflags & rsx_incomp)
+			// A backend that imported a guest range no-copy has to refresh the pages
+			// a later 64 KB or 1 MB allocation now backs, so every mapping reaches
+			// that hook (R1-window).  It only queues the range.  The shared RSX
+			// invalidation below stays limited to the 1 MB guest heap, as before, so
+			// other backends see exactly the notifications they saw before.
+			if (~bflags & rsx_incomp)
 			{
-				rsxthr->on_notify_memory_mapped(addr, size);
+				rsxthr->notify_guest_mapping(addr, size);
+
+				if (flags & page_1m_size)
+				{
+					rsxthr->on_notify_memory_mapped(addr, size);
+				}
 			}
 		}
 

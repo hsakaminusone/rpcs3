@@ -30,12 +30,17 @@ namespace mtl
 	// so this is the whole of vsync (HLD-06 §2.8).
 	void set_metal_layer_sync(void* layer, bool enabled);
 
+	// Ask the main thread to re-read the window state and publish it.  The RSX
+	// thread calls this once per frame; reads of AppKit and writes of
+	// drawableSize stay on the main thread (L4).
+	void metal_layer_request_state_refresh(void* view, void* layer);
+
 	// True when the view is on screen: it carries no hidden ancestor, its window is
 	// visible and not miniaturised, and the window server is compositing it.  The
 	// display services a drawable only for such a window, and nextDrawable blocks for
 	// its one-second timeout when it does not (CAMetalLayer.h:95-102), so the
-	// presenter asks before it acquires.  GL gates its swap on the same condition
-	// (gl_gs_frame.cpp:151).
+	// presenter asks before it acquires.  The value is the one the main thread
+	// published, so this call is safe from the RSX thread (L4).
 	bool metal_layer_visible(void* view);
 
 	// One screen refresh in seconds, which the adaptive present paces to.  Falls

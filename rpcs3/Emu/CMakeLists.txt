@@ -740,6 +740,7 @@ if(TARGET 3rdparty_metal)
         RSX/MTL/MTLPresenter.cpp
         RSX/MTL/MTLPresent.cpp
         RSX/MTL/MTLUpscaler.cpp
+        RSX/MTL/MTLStats.cpp
         RSX/MTL/MTLOverlays.cpp
         RSX/MTL/MTLZCULL.cpp
         RSX/MTL/MTLMetalLayer.mm

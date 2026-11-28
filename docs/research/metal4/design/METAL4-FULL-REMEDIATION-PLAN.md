@@ -39,7 +39,16 @@ Implemented by this work:
 | C13 pre-flush | `b3075bc6a` |
 | T5 (in-place blit staging) | `cc7157d43` |
 
-Everything else below is open.
+Implemented by change sets 4 and 5 (2026-11-28), verified item by item in
+`METAL4-REVIEW-IMPLEMENTATION.md` §5a: A1 (growing buffer pool), A2, C1, C2, C4,
+C5, C6, C8, C9, C10 (captured, not applied), C11, C13, C14, C17, C18 (alpha
+kill and counters), C19, C20, C25, C26, C27, C28 (deviation noted), C29, C30,
+C31, D1, D3, D5, F6 (index and fragment program), L1-L7, O1, P1 (acquire
+thread), R1, R7, T1-T11, U1, §10 settings, H1.
+
+Open: D2, C10's epilogue, C18's shadow/vertex-texture paths, the F6 vertex
+staging half, the R6 final pass, the R8 present/file split, §8.4, §8.6 eviction,
+§8.8-§8.10, §11 runs, H4's format table, R9.
 
 ---
 
@@ -171,3 +180,4 @@ Items already covered by an earlier phase are not repeated.
 | Date | Phase | State |
 |---|---|---|
 | 2026-11-27 | plan created | T5 committed (`cc7157d43`); Phase A is next |
+| 2026-11-28 | change sets 4-5 | Phases A-F implemented except D2, C18 widening, F6 vertex staging, R6 present half, R8 split, §8.4/§8.6 eviction/§8.8-§8.10, §11 runs |

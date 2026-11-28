@@ -368,6 +368,25 @@ enum class output_scaling_mode
 	fsr
 };
 
+// The MSL floating-point mode (review §10).  Relaxed keeps the reciprocal and
+// rsqrt paths without letting the compiler assume finiteness; the integer NaN
+// guards in the decompiler make it safe (C1).  Fast lets the compiler assume
+// finiteness, and Safe disables the FP substitutions outright.
+enum class metal_math_mode
+{
+	relaxed,
+	fast,
+	safe
+};
+
+// The shader interpreter is a non-blocking fallback for a first-use pipeline
+// (C17).  Off is for A/B runs that want the Async (no interpreter) contract.
+enum class metal_interpreter_mode
+{
+	hybrid,
+	off
+};
+
 enum class stereo_render_mode_options
 {
 	disabled,

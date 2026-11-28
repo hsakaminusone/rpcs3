@@ -113,6 +113,9 @@ namespace mtl
 		// does not have, and the output path runs after the frame's draws.
 		MTL4::ArgumentTable* m_vertex_table = nullptr;
 		MTL4::ArgumentTable* m_fragment_table = nullptr;
+		// The device's archive lookup; passing it makes an overlay pipeline warm
+		// from the pipeline archive instead of compiling on first present (O1).
+		MTL4::CompilerTaskOptions* m_options = nullptr;
 		std::unordered_map<u64, pipeline_entry> m_pipelines;
 
 		// True when the pass's vertex stage emits Vulkan clip space, which is what the

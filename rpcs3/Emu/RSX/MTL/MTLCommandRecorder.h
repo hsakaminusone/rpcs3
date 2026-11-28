@@ -38,10 +38,10 @@ namespace mtl
 	// may still run (A1/R1).
 	struct frame_slot
 	{
-		static constexpr u32 buffer_capacity = 8;
-
 		MTL4::CommandAllocator* allocator = nullptr;
-		std::array<MTL4::CommandBuffer*, buffer_capacity> buffers{};
+		// A1: the pool grows on demand.  A fixed pool would make a title that
+		// commits more than its size wait for the GPU in the middle of a frame.
+		std::vector<MTL4::CommandBuffer*> buffers;
 		// The object the next buffer uses.  Every entry below it has been
 		// allocated at least once; a reset reuses them from zero.
 		u32 buffer_index = 0;
@@ -415,6 +415,17 @@ namespace mtl
 		u32 m_table_generation = 0;
 		MTL4::CommandEncoder* m_encoder = nullptr;
 		MTL4::ComputeCommandEncoder* m_compute_encoder = nullptr;
+
+		// R3: the encoder-end barrier is the correctness backstop.  The debug
+		// switch keeps the blanket ALL->ALL form for A/B runs; with it off, the
+		// producer side narrows to the stages the encoder actually wrote, which is
+		// still conservative on the consumer side.
+		bool m_conservative_barriers = true;
+		MTL::Stages m_encoder_writes = MTL::StageAll;
+
+		// R7: the pass carries a debug group when the diagnostics overlay is on, so
+		// a GPU capture or the Xcode pass viewer names the RSX pass.
+		bool m_debug_group_open = false;
 
 		// EXCISE-BEGIN encoder-provenance-state
 		// TODO(excise): level 1; see encoder_stamp().  The stamp counts every

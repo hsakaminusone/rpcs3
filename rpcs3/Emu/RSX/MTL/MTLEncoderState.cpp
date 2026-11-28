@@ -4,6 +4,7 @@
 
 #include "Emu/RSX/Core/RSXContext.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
+#include "Emu/system_config.h"
 
 #include <tuple>
 
@@ -90,8 +91,12 @@ namespace mtl
 		// (VKPipelineCompiler.cpp:118-125).  The captured bounds stay in the state,
 		// unread until that epilogue lands.
 
-		// The RSX has no depth-bias clamp term (LLD-raster §3.4).
-		encoder->setDepthBias(state.depth_bias, state.depth_slope_scale, 0.0f);
+		// The RSX has no depth-bias clamp term (LLD-raster §3.4).  A depth-stencil
+		// target is stored as Depth32Float, whose bias unit is one ulp at the
+		// primitive's maximum depth rather than D24's constant step, so a title that
+		// z-fights can scale the guest factor here (D3).
+		const f32 bias_scale = g_cfg.video.metal_depth_bias_scale.get();
+		encoder->setDepthBias(state.depth_bias * bias_scale, state.depth_slope_scale * bias_scale, 0.0f);
 
 		encoder->setStencilReferenceValues(state.stencil_front, state.stencil_back);
 
