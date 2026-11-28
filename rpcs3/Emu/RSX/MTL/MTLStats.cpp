@@ -66,8 +66,12 @@ namespace mtl
 		std::error_code directory_error;
 		std::filesystem::create_directories(probe::dump_directory(), directory_error);
 
-		const std::string path = fmt::format("%smetal-frame-%llu.gputrace",
-			probe::dump_directory(), static_cast<unsigned long long>(frame));
+		// Built as a path, not as a prefix: dump_directory() has no trailing
+		// separator, so the old `%smetal-frame-` wrote the trace beside the dump
+		// directory instead of inside it.
+		const std::filesystem::path trace_path = std::filesystem::path(probe::dump_directory()) /
+		                                         fmt::format("metal-frame-%llu.gputrace", static_cast<unsigned long long>(frame));
+		const std::string path = trace_path.string();
 		NS::String* path_string = NS::String::string(path.c_str(), NS::UTF8StringEncoding);
 		NS::URL* url = NS::URL::fileURLWithPath(path_string);
 		descriptor->setOutputURL(url);

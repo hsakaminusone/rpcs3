@@ -1883,7 +1883,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			m_drawable = nullptr;
 		}
 
-		m_slot = (m_slot + 1) % frame_slot_count;
+		// The rotation length is the setting, not the ring's capacity (see
+		// active_frame_slot_count); the per-slot rings stay sized to the maximum.
+		m_slot = (m_slot + 1) % active_frame_slot_count();
 
 		// EXCISE-BEGIN encoder-provenance-submit
 		note_encoder_event(encoder_event::submit, nullptr, __builtin_return_address(0));

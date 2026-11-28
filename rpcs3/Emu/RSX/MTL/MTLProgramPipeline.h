@@ -46,6 +46,66 @@ namespace mtl
 		failed
 	};
 
+	// The library half of a program: the MTL::Library, the compile state machine
+	// and the mutex that guards them.  It is reference counted on its own, so an
+	// asynchronous completion handler can hold it without a pointer into a
+	// shader_program the cache may drop or replace (C28).  A handler that outlives
+	// its program therefore still delivers into valid memory, and the library it
+	// delivers is released by the slot's destructor.
+	class library_slot
+	{
+	public:
+		library_slot() = default;
+		~library_slot();
+		library_slot(const library_slot&) = delete;
+		library_slot& operator=(const library_slot&) = delete;
+
+		MTL::Library* library() const noexcept
+		{
+			return m_library;
+		}
+		const char* error_text() const noexcept
+		{
+			return m_library_error_text;
+		}
+		library_state state() const noexcept
+		{
+			return m_library_state.load(std::memory_order_acquire);
+		}
+
+		// Start a compile.  Zero when one is already in flight or the library is
+		// settled; otherwise the generation the delivery must carry.
+		u64 begin(usz msl_bytes);
+
+		// Deliver the result of the compile started by begin().  Called by the
+		// Metal completion handler, and synchronously by the preload path.
+		void finish(MTL::Library* library, NS::Error* error, u64 generation);
+
+		// Attach the compiler task that owns the in-flight compile, so the slot can
+		// release it when the compile settles.
+		void attach(MTL4::CompilerTask* task);
+
+		// Release the task of a finished compile.  Safe to call repeatedly.
+		void release_finished_task();
+
+		// Clear a latched failure so the next attempt recompiles (C27).
+		void reset_latch();
+
+		// Block until the compile leaves `compiling`.  Returns the state it reached;
+		// `compiling` means the wait timed out.
+		library_state wait(std::chrono::milliseconds timeout);
+
+	private:
+		MTL::Library* m_library = nullptr;
+		MTL4::CompilerTask* m_task = nullptr;
+		std::mutex m_mutex;
+		std::condition_variable m_cv;
+		std::atomic<library_state> m_library_state{library_state::absent};
+		std::atomic<u64> m_library_generation{0};
+		usz m_msl_bytes = 0;
+		char m_library_error_text[256]{};
+	};
+
 	// One compiled guest shader: the SPIR-V, the MSL and the MTL::Library that
 	// owns the entry.  The library is per program id, not per pipeline, because
 	// SPIRV-Cross is not free (HLD-05 §3.6).  The library is created lazily, when
@@ -73,7 +133,10 @@ namespace mtl
 		const char* library_error() const noexcept;
 
 		// The async library state machine.  begin is called under the registry
-		// mutex; finish is called by the Metal completion handler.
+		// mutex; finish is called by the Metal completion handler.  Each forwards
+		// to the slot, which the handler holds for its own lifetime (C28).
+		const std::shared_ptr<library_slot>& library_control() const noexcept { return m_library_slot; }
+
 		u64 begin_library_compile() const;
 		void finish_library_compile(MTL::Library* library, NS::Error* error, u64 generation) const;
 		void attach_library_task(MTL4::CompilerTask* task) const;
@@ -91,19 +154,11 @@ namespace mtl
 
 	private:
 		// Mutable: build_pipeline receives the program by const reference
-		// (ProgramStateCache.h:438-444) and the library is created there.
-		mutable MTL::Library* m_library = nullptr;
-		mutable MTL4::CompilerTask* m_library_task = nullptr;
-
-		// Several preload workers reach one program through different pipelines,
-		// so the creation above must happen once (HLD-07 §4.3).  The mutex is not
-		// held across the compiler call: the async handler and a synchronous waiter
-		// both need it.
-		mutable std::mutex m_library_mutex;
-		mutable std::condition_variable m_library_cv;
-		mutable std::atomic<library_state> m_library_state{library_state::absent};
-		mutable std::atomic<u64> m_library_generation{0};
-		mutable char m_library_error_text[256]{};
+		// (ProgramStateCache.h:438-444) and the library is created there.  Several
+		// preload workers reach one program through different pipelines, so the
+		// creation must happen once (HLD-07 §4.3); the slot's own mutex serializes
+		// it and is not held across the compiler call.
+		mutable std::shared_ptr<library_slot> m_library_slot = std::make_shared<library_slot>();
 	};
 
 	// The vertex program also carries the constant relocation table that the
@@ -205,10 +260,11 @@ namespace mtl
 		// session that compiles slowly still rotates on the time bound.
 		u32 published_total() const;
 
-		// Queue one compiler call on the link worker and return immediately.  The
+		// Queue one compiler call on the link pool and return immediately.  The
 		// interpreter uses this so a first-use miss never blocks the RSX thread
-		// (C17).  The call is serialized with the real-pipeline links by the one
-		// worker, so no second mutex is needed (C26).
+		// (C17).  The queue is the only ordering between interpreter links and
+		// real-pipeline links; the pool's workers call the compiler directly, which
+		// relies on the device's concurrent-compilation support (C26/C30).
 		bool enqueue_compile(std::function<void()>&& compile);
 		bool permanently_failed(u32 vertex_id, u32 fragment_id,
 			const pipeline_properties& properties) const;

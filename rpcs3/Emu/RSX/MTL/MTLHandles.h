@@ -152,9 +152,19 @@ namespace mtl
 
 		void assign(MTL::Buffer* value) { adopt(value); }
 
+		// A borrowed import is owned by the resource manager, not by this object
+		// (the guest window, or a per-block import that a later mapping
+		// notification drops).  The handle retains it anyway: the surface cache can
+		// hold a buffer object across a block replacement, and a raw pointer it does
+		// not own would dangle (R1-window).  ~handle defers the matching release.
 		void borrow(MTL::Buffer* value, u32 address, u32 length)
 		{
-			adopt(value, false);
+			if (value)
+			{
+				value->retain();
+			}
+
+			adopt(value, true);
 			base_address = address;
 			range_length = length;
 		}

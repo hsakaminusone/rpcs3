@@ -43,6 +43,12 @@ namespace mtl
 		}
 	}
 
+	u32 active_frame_slot_count()
+	{
+		const u32 configured = g_cfg.video.metal_frames_in_flight.get();
+		return configured >= 2 && configured <= frame_slot_count ? configured : frame_slot_count;
+	}
+
 	std::string code_generation_key()
 	{
 		const u32 math = msl_math_mode_id();

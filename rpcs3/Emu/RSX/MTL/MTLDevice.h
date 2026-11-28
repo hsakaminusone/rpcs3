@@ -23,7 +23,13 @@ namespace mtl
 {
 	// The drawable ring bounds the frame slots (HLD-03 §4.9; HLD-04 §3.2).  The
 	// recorder, the resource residency and the per-draw ABI rings all size to it.
+	// This is the maximum; the live count is active_frame_slot_count().
 	constexpr u32 frame_slot_count = 3;
+
+	// How many of the slots rotate.  The per-slot rings are sized to the maximum
+	// either way, so lowering it costs a slot of memory and saves a frame of
+	// latency (the "Metal Frames In Flight" setting).
+	u32 active_frame_slot_count();
 
 	struct features
 	{

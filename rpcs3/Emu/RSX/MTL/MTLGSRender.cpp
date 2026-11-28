@@ -8547,6 +8547,38 @@ namespace mtl
 		++diagnostic_present_index;
 #endif
 
+		// §8.6: the device's memory budget is checked periodically, before any pass
+		// of this flip opens, so a reclaim never has to restart an encoder.  The
+		// severity is the device's own comparison of currentAllocatedSize() against
+		// the configured budget or its recommendation (MTLDevice.cpp); moderate
+		// pressure drops objects nothing holds, severe pressure also runs the
+		// shared section sweep.  The throttle keeps the two driver queries off the
+		// per-flip path.
+		if ((m_present_frame_count % 30) == 0)
+		{
+			const auto severity = m_device->memory_load_severity();
+
+			if (severity > rsx::problem_severity::low)
+			{
+				mtl::stats::get().memory_pressure_events.fetch_add(1, std::memory_order_relaxed);
+
+				m_frame_resources->textures.handle_memory_pressure(severity);
+
+				if (severity >= rsx::problem_severity::severe)
+				{
+					// The shared sweep marks every eligible section dirty and drops its
+					// host copy; the next draw that samples one uploads it again.  No
+					// texture is bound at a flip, so there is no exclusion list.
+					if (m_frame_resources->textures.evict_unused({}))
+					{
+						mtl::stats::get().section_evictions.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+
+				m_frame_resources->cache.handle_memory_pressure(m_frame_resources->recorder, severity);
+			}
+		}
+
 		// The resolution scale is a live setting.  A change clones the resident
 		// surfaces at the next flip, before the output pass reads them
 		// (VKPresent.cpp:1000-1020).
@@ -9128,7 +9160,8 @@ namespace mtl
 				m_stats_log_deadline = now + std::chrono::seconds(1);
 				mtl::stats& counters = mtl::stats::get();
 				rsx_log.notice("Metal 4 stats: renders %llu, computes %llu, commits %llu, waits %llu (%llu us), restarts %llu, "
-					"ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B, readback %llu B, allocated %llu B",
+							   "ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B, readback %llu B, "
+							   "pressure %llu evictions %llu, allocated %llu B",
 					static_cast<unsigned long long>(counters.render_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.compute_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.commits.load(std::memory_order_relaxed)),
@@ -9142,6 +9175,8 @@ namespace mtl
 					static_cast<unsigned long long>(counters.latched_failures.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.upload_bytes.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.readback_bytes.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.memory_pressure_events.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.section_evictions.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(m_device->dev()->currentAllocatedSize()));
 			}
 		}

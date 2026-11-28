@@ -296,6 +296,10 @@ namespace rsx
 		// thread while the RSX thread installs or drops the handler.
 		std::mutex m_guest_mapping_mutex;
 		std::function<void(u32, u32)> m_guest_memory_mapped;
+		// True while a handler is installed.  Every guest mapping checks it, so a
+		// backend that installs nothing (every backend but Metal today) pays one
+		// atomic load instead of a lock and a closure copy on the mapping thread.
+		std::atomic<bool> m_guest_mapping_handler_installed{false};
 		bool serialized = false;
 
 		int debug_level = CELL_GCM_DEBUG_LEVEL0;

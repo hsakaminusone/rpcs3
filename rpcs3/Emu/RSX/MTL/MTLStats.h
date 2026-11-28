@@ -32,6 +32,8 @@ namespace mtl
 		std::atomic<u64> latched_failures{0};
 		std::atomic<u64> upload_bytes{0};
 		std::atomic<u64> readback_bytes{0};
+		std::atomic<u64> memory_pressure_events{0};
+		std::atomic<u64> section_evictions{0};
 
 		static stats& get()
 		{
@@ -41,9 +43,10 @@ namespace mtl
 
 		void reset()
 		{
-			for (std::atomic<u64>* counter : { &render_encoders, &compute_encoders, &commits, &gpu_waits,
-				&wait_microseconds, &pass_restarts, &draws_skipped, &ring_drops, &draws_skipped_compiling,
-				&interpreter_draws, &interpreter_refusals, &latched_failures, &upload_bytes, &readback_bytes })
+			for (std::atomic<u64>* counter : {&render_encoders, &compute_encoders, &commits, &gpu_waits,
+					 &wait_microseconds, &pass_restarts, &draws_skipped, &ring_drops, &draws_skipped_compiling,
+					 &interpreter_draws, &interpreter_refusals, &latched_failures, &upload_bytes, &readback_bytes,
+					 &memory_pressure_events, &section_evictions})
 			{
 				counter->store(0, std::memory_order_relaxed);
 			}
