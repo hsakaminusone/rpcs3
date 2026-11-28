@@ -2578,10 +2578,11 @@ namespace mtl
 	u32 diagnostic_pixel_probes = 0;
 	bool diagnostic_pixel_rects_read = false;
 
-	// TODO(excise): level 5; the per-frame black total.  A single frame can move
-	// the defect between patches, so the tally (not one patch's count) is what a
-	// frame is compared on.  It is logged with the feedback witness below.
-	u32 diagnostic_black_count = 0;
+	// The per-frame black tally and the feedback witness live in MTLCapture.cpp,
+	// because the flip resets them and the draw path fills them.  What follows are
+	// its accessors, not copies: every use site keeps its name and writes the one
+	// variable.
+	u32& diagnostic_black_count = mtl::capture::black_count();
 
 	// TODO(excise): level 5; the feedback witness.  A unit that samples a bound
 	// render target is the only place Metal can differ from GL and Vulkan: GL
@@ -2591,20 +2592,12 @@ namespace mtl
 	// the last few (unit, address, path) triples.  A run after the fix must show
 	// live 0 for the post chain; a live count that is still nonzero names the
 	// unit the copy did not reach.
-	struct diagnostic_feedback_binding
-	{
-		MTL::Texture* image = nullptr;
-		u32 unit = 0;
-		u32 address = 0;
-		u32 target = 0;
-		u32 draw = 0;
-		bool copy = false;
-	};
+	using diagnostic_feedback_binding = mtl::capture::feedback_binding;
 
-	u32 diagnostic_feedback_live = 0;
-	u32 diagnostic_feedback_copy = 0;
-	diagnostic_feedback_binding diagnostic_feedback_bindings[8] = {};
-	u32 diagnostic_feedback_binding_count = 0;
+	u32& diagnostic_feedback_live = mtl::capture::feedback_live();
+	u32& diagnostic_feedback_copy = mtl::capture::feedback_copy();
+	mtl::capture::feedback_binding_table& diagnostic_feedback_bindings = mtl::capture::feedback_bindings();
+	u32& diagnostic_feedback_binding_count = mtl::capture::feedback_binding_count();
 
 	// TODO(excise): level 5; the rolling pixel tape (MTL_PROBE_TAPE).  Each frame
 	// owns one present stream and up to eight feedback streams.  A stream's
