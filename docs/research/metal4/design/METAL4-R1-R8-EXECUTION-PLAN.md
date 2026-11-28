@@ -45,8 +45,10 @@ spin — no feedback round trip is on the RSX thread's path.
    `m_device_lost` path stays as it is.
 2. **Readback waits.** `flush_for_readback` and `await_value` are value based;
    audit that every remaining `await_slot` call site names a value.
-3. **Error propagation.** A commit error sets the lost flag and must also bump
-   the timeline so waiters never block on a value that will never signal.
+3. **Error propagation.** Done for the wait path: `mark_device_lost` sets the
+   flag that makes `await_value` report failure at once instead of spinning out
+   the timeout on a value the timeline can never reach.  A commit error that
+   sets the flag therefore unblocks begin_frame, readback and shutdown.
 
 Risk: a slot that never reports must still be recyclable.  The bound in
 `await_slot` already handles it; with the event the bound applies to
@@ -81,12 +83,12 @@ Risk: a slot that never reports must still be recyclable.  The bound in
    the passes own: the FSR pipelines, the overlay pipelines, the resolve
    pipelines and the swap library.  `MTLDevice.cpp` already releases them by
    hand in `shutdown()`; the wrapper makes that list impossible to forget.
-3. **Per-slot argument tables for FSR and overlays.** Today one table per pass is
-   rewritten every frame (`MTLUpscaler.cpp`, `MTLOverlays.cpp`).  It is safe
-   only while tables are captured at encode time.  Give each pass
-   `std::array<table, frame_slot_count>` and index by `recorder.slot()`, exactly
-   as the draw path does.  No lifetime change, no dependency on the present
-   thread.
+3. **Per-slot argument tables for FSR and overlays.** FSR is done: the pass owns
+   `std::array<ArgumentTable*, frame_slot_count>` for EASU and RCAS and indexes
+   by `recorder.slot()` (`MTLUpscaler.h/.cpp`), so a table rewritten by the next
+   frame cannot change what an in-flight commit reads.  The overlay tables
+   (`MTLOverlays.cpp`) still need the same treatment; `overlay_pass::encode` has
+   no slot argument yet and its callers must pass one.
 4. **CPU-write check.** `cpu_write_check(obj)` in a debug build: a
    `replaceRegion`/`contents()` write on an object whose stamp the timeline has
    already passed is a use-after-submit and should assert with the object's
@@ -140,9 +142,10 @@ generator-versioned key, and the refcounted library slot.
    `map<shader_key, unspecialised>` + `map<(shader_key, spec_key), state*>`.
    This needs Apple's flexible pipeline support to pay off; without it the split
    still removes duplicate compiles of the same MSL.
-2. **Pool validation.** Log `maximumConcurrentCompilationTaskCount`, the pool
-   size and the per-worker compile counts once at level 2, so a run says whether
-   the concurrency assumption held.
+2. **Pool validation.** Done: `pipeline_jobs::set_worker_count` logs the pool
+   size against the requested count once per growth, so a run says whether the
+   device recommendation existed and whether the pool is the limiter.
+   Per-worker compile counts are still absent.
 3. **AOT export.** A debug action that writes the archive's `metal-tt` script
    for a session.  The serializer is already attached; this is an export path,
    not a new subsystem.
