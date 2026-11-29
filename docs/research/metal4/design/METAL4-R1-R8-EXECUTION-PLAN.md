@@ -244,14 +244,24 @@ no longer carries the readback code; the declaration left
    path (posts) and the sync path (drains).
 4. `MTLSync.cpp` — labels, semaphores, `sync_label`, `release_GCM_label`, local
    tasks, `write_barrier`, access violations.
+5. `MTLDraw.cpp` — `end_draw`, `emit_geometry` and the 68 helper definitions
+   they alone use (the draw command visitor, the state dump, the census, the
+   pipeline-state hashes, the provenance and frozen-constant instruments, the
+   patch/pixel probes and the window budgets).  The frame lifecycle reaches the
+   budgets through four exports: `diagnostic_frame_opened`,
+   `diagnostic_reset_frame_state`, `diagnostic_census_report` and
+   `mtl::capture::reset_window_budgets`.
+6. `MTLWindowDiagnostics.h` — the sampled-image ledger, its dump budget, the
+   feedback witness accessors and `sampled_guest_range`, inline because the
+   draw path fills them and the frame lifecycle resets them.
 
-`MTLGSRender.cpp`: 9524 -> 7574 lines.
+`MTLGSRender.cpp`: 9524 -> 2029 lines.
 
 **Remaining.**
 
-1. `MTLDrawPrepare.cpp` / `MTLDrawEmit.cpp` — the prepare half of `end_draw` and
-   the guest reads of `emit_geometry` (R3 step 2), then the encoding.  This is
-   the one item that is not a pure move: the two halves share the draw clause's
+1. The division *inside* `MTLDraw.cpp` — the prepare half of `end_draw` and the
+   guest reads of `emit_geometry` (R3 step 2), then the encoding.  This is the
+   one item that is not a pure move: the two halves share the draw clause's
    state through locals and the helper cluster is used by both, so a draw-state
    struct has to exist first.  It changes when a guest read happens, so it is
    verified by `pass_restarts` in a run, not by a diff.
