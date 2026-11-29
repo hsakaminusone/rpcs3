@@ -185,7 +185,16 @@ namespace mtl
 	{
 		samples = std::max<u8>(samples, 1);
 
-		if (m_scratch_depth && m_scratch_width == m_width && m_scratch_height == m_height &&
+		// §8.4: the backend's own scratch image is private to the pass, so its
+		// allocation is padded to a whole tile (8 texels each way) and nothing
+		// observes the padding: no guest or cache range names this image, and the
+		// attachment region a pass writes is the viewport, not the texture size.
+		// The padded extent is also the reuse key, so a one-texel change in the
+		// guest's framebuffer does not reallocate it.
+		const u16 alloc_width = utils::align<u16>(std::max<u16>(m_width, 1), 8);
+		const u16 alloc_height = utils::align<u16>(std::max<u16>(m_height, 1), 8);
+
+		if (m_scratch_depth && m_scratch_width == alloc_width && m_scratch_height == alloc_height &&
 			m_scratch_samples == samples)
 		{
 			return;
@@ -204,8 +213,8 @@ namespace mtl
 		// TextureType2D descriptor with sampleCount > 1 at creation (T10).
 		descriptor->setTextureType(samples > 1 ? MTL::TextureType2DMultisample : MTL::TextureType2D);
 		descriptor->setPixelFormat(MTL::PixelFormatDepth32Float);
-		descriptor->setWidth(std::max<u16>(m_width, 1));
-		descriptor->setHeight(std::max<u16>(m_height, 1));
+		descriptor->setWidth(alloc_width);
+		descriptor->setHeight(alloc_height);
 		descriptor->setSampleCount(samples);
 		descriptor->setMipmapLevelCount(1);
 		descriptor->setArrayLength(1);
@@ -223,8 +232,8 @@ namespace mtl
 			return;
 		}
 
-		m_scratch_width = m_width;
-		m_scratch_height = m_height;
+		m_scratch_width = alloc_width;
+		m_scratch_height = alloc_height;
 		m_scratch_samples = samples;
 	}
 
