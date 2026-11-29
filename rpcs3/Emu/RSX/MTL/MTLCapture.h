@@ -66,6 +66,33 @@ namespace mtl::capture
 	// The last frame the current window covers; 0 when no window is armed.
 	u64& last_frame();
 
+	// Arm a capture window.  A window can be opened from the draw path (a
+	// content, cubemap or video bind) or from the capture key in the flip, so the
+	// policy that limits how many windows a run spends, spaces them apart and
+	// extends one on a repeat press lives here, not in either caller.  Returns
+	// true when a window is open after the call (armed, or extended).
+	bool arm_window(const char* reason, bool manual = false);
+
+	// True when a window was armed but its rings have not been dumped yet.  The
+	// dump has to run in the flip, before the current frame's snapshot, so the
+	// frames before the trigger are still the history it writes; the flag carries
+	// the arming across that gap.
+	bool& dump_pending();
+
+	// The per-window probe and dump budgets belong to the draw path (every site
+	// that reads them is in MTLGSRender.cpp), but a window can be armed from the
+	// flip, so arming has to clear them from here.  MTLGSRender.cpp defines this;
+	// there is one copy of the counters.
+	void reset_window_budgets();
+
+	// The present-gap watchdog.  A frame that never presents is the one failure
+	// the RSX thread cannot report, because it is blocked inside the present, so
+	// a side thread stamps the gap and the last state.  It is part of the capture
+	// unit because it reads the same window state the flip writes.
+	void watchdog_start();
+	void watchdog_finish();
+	void watchdog_stamp();
+
 	// True between arming and the frame that closes the window.  It is carried
 	// across the gap between arming and the flip, so a window armed from the draw
 	// path still dumps the rings of the frames before the trigger.

@@ -1,6 +1,7 @@
 # Metal 4 review — applicability and implementation
 
-**Status:** live implementation log, current through `fbe984fc0`. Companion to
+**Status:** live implementation log, current through the 2026-11-29 R8 pass
+(uncommitted at the time of writing). Companion to
 `docs/research/review/METAL4-BACKEND-REVIEW.md` (v1, 2026-11-27).
 **Tree:** `metal4-dev`, rebased onto `upstream/master` `0ca5eb0ef`
 (2026-11-25), base of this work `ddee3c969`.
@@ -336,12 +337,19 @@ reading the code, not by memory.  What actually remains:
   shared GLSL body lacks.
 - **F6/R3** the remaining prepare phase — vertex and constant staging still
   happens in `emit_geometry` because the layout is only analysed there.
-- **R6/R8** the present half and the file split — `present_frame` reads the
-  capture/dump subsystem, so that subsystem moves first.  Four units are out;
-  `MTLGSRender.cpp:2607-2769` (the tape block) is the remainder.  Status in §5c.
+- **R8** the draw split — the present unit and the sync unit are out, and the
+  capture cluster is one owner.  What remains is the `end_draw` prepare /
+  `emit_geometry` split, which is R3 step 2 (a behaviour change, not a move).
+  Status in §5c.
 - **§8.4** upload ring, Memoryless MSAA, 8-pixel rounding; **§8.6** LRU
   eviction; **§8.8** MetalFX; **§8.9** async transfer; **§8.10** passthrough
   DMA.
+- **Release gate debt** — the units split in the R8 passes keep their
+  diagnostic *definitions* behind `#if MTL_DEBUG_LOGS`, but the declarations in
+  `MTLCapture.h`, `MTLDiagnosticState.h`, `MTLFrameCapture.h` and the two
+  histories in `MTLStats.cpp` still name `diagnostic_*`/`probe::` tokens, so
+  `.metal4-release-scrub.py apply` is not clean.  Making the tree releasable is
+  a separate pass over the declarations, not part of the review's findings.
 - **§11** validation runs, **R9** upstream PRs.
 
 ---
@@ -414,7 +422,7 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | H3 | partial | design docs exist under `docs/research/metal4/` |
 | H4 | done | dial, mapping, surface and texture tests plus the format round-trip table (`rpcs3/tests/test_rsx_metal4_format_roundtrip.cpp`) |
 | R6 | done | `present_frame` commits the scene and queues a `mtl::present_request`; the present worker acquires, composes and presents on its own recorder and heap.  The flip waits for its own composition, not for a drawable: see §5c |
-| R8 | in progress | extracted: `MTLFrameResources.h`, `MTLDiagnosticState.h` (state only), `MTLFrameCapture.h/.cpp` (readback), `MTLCapture.h/.cpp` (window, witness, tape, frame targets).  Left: `MTLSync.cpp`, then the present and draw translation units, which the capture cluster still blocks |
+| R8 | in progress | extracted: `MTLFrameResources.h`, `MTLDiagnosticState.h` (state only), `MTLFrameCapture.h/.cpp` (readback), `MTLCapture.h/.cpp` (window, arming, watchdog, witness, tape, frame targets), `MTLPresentFrame.cpp` (the flip and its composition), `MTLFlushQueue.h` (the shared deferred flush queue) and `MTLSync.cpp` (labels, semaphores, local tasks, faults, write barrier).  `MTLGSRender.cpp` is 7574 lines, down from 9524.  Left: the draw prepare/emit split (`end_draw` prepare half and the guest reads of `emit_geometry`), which is R3 step 2 and a logic-carrying restructure, not a move |
 | §10 | done (config only) | settings added and read; frames-in-flight is live through `active_frame_slot_count()`; only invariance has a Qt widget |
 | §8.6 | done | budget = setting or `recommendedMaxWorkingSetSize`, `memory_load_severity()`, a throttled per-flip reclaim (sections at severe, held objects at moderate) and `currentAllocatedSize` in the stats line |
 | R1 timeline | done (ZCULL included) | slot idleness and waits are on the shared event, and the ZCULL gate now accepts `signaled_value() >= end_value`; the feedback count stays as a fallback |
@@ -465,6 +473,7 @@ resolved, reclassified, or left open with the reason.
 | `8cc334f88` | §10: the Qt widgets for the ten `metal_*` settings | `-fsyntax-only` (Qt not built here) |
 | `1b7d35f39` | F6: the clause is begun before the prepare resolves the index span and the fragment ucode | `-fsyntax-only` |
 | `fbe984fc0` | F6: the vertex copy's guest ranges resolved before `open_pass`; host-page-aligned sections only use the lock strategy | `-fsyntax-only` |
+| (this pass) | R8: the capture window, arming and watchdog into `MTLCapture.cpp`; the flip into `MTLPresentFrame.cpp`; the flush queue into `MTLFlushQueue.h`; the sync path into `MTLSync.cpp` | `-fsyntax-only`: `MTLCapture.cpp`, `MTLPresentFrame.cpp`, `MTLSync.cpp`, `MTLGSRender.cpp`, `MTLFrameCapture.cpp` |
 
 ### Why the capture state moves by reference
 
@@ -489,20 +498,57 @@ The presenter's own acquire thread (P1) is what keeps `nextDrawable` off the RSX
 thread; R6 removes the last two things the flip did with the drawable — the
 acquire and the output pass — from that thread.
 
+### Landed after the R6 split (2026-11-29)
+
+1. **`MTLCapture.cpp` — the capture cluster.**  The arming policy
+   (`arm_window`: the five-window limit, the 1200-frame gap, the press-extends
+   rule), the pending-dump flag, the window's `last_frame`/`armed`/`snapshot_end`
+   and the present-gap watchdog (thread, start/finish, stamp) are now in the
+   capture unit.  The draw path and the flip both call into it, so neither owns
+   a copy.  The per-window probe and dump budgets stay with the draw path
+   (every reader is there); the arming clears them through
+   `mtl::capture::reset_window_budgets()`, which `MTLGSRender.cpp` defines — one
+   owner, one entry.
+2. **`MTLPresentFrame.cpp` — the flip.**  `get_present_source`, the
+   freeze-present arm, `present_frame`, `submit_present_request`,
+   `present_worker`, `present_acquire`, `present_submit`, `present_drain`,
+   `present_compose` and `post_present` moved verbatim (1359 lines).  The unit
+   carries no state: it reads the capture unit through accessors, exactly as
+   the draw path does.
+3. **`MTLFlushQueue.h` — the shared flush queue.**  `MTLGSRender::flush_queue`
+   was defined in the draw unit while the sync path drained it.  The type now
+   has its own header, so both units see one definition and the draw unit no
+   longer has to be included for the sync code to compile.
+4. **`MTLSync.cpp` — the guest's side of the GPU state.**  `on_semaphore_acquire_wait`,
+   `sync_label`, `release_GCM_label`, `on_local_task`, `write_barrier` and
+   `on_access_violation` moved verbatim.
+
+`MTLGSRender.cpp` is 7574 lines, down from 9524.  Every moved function is
+syntax-checked in its new unit, and each is defined in exactly one TU (checked
+by name across the directory).  The moved block keeps the release-excision
+shape it had in the draw unit: the window arming, the pending flag, the
+watchdog, the freeze-present arm, `active()` and the whole pixel tape sit under
+`#if MTL_DEBUG_LOGS`, so `apply` deletes them with their call sites.
+`.metal4-release-scrub.py check` reports 32 residuals, all in declarations and
+comments of units split in earlier passes (`MTLFrameCapture.*`,
+`MTLDiagnosticState.h`, `MTLStats.cpp`, `MTLCapture.h`) — there are none in the
+two new translation units.  The headers need their diagnostic declarations
+marked before a release build can pass the gate; that is separate from R8 and
+is recorded in §5.
+
 ### Pending in R8
 
-1. `MTLGSRender.cpp:2607-2769`: `diagnostic_tape_slot`, `_slot_for`, `_reserve`,
-   `_copy` and `_flush`.  One block: the ring depth, the 512 MB / 448 MB budgets,
-   the max-dimension rule and the flush's readback are one policy.  Moving `copy`
-   without `slot_for`/`reserve` splits the allocator across two units.
-2. `diagnostic_frame_targets[12]` and `diagnostic_target_tally`
-   (`MTLGSRender.cpp:738`) — read by the same dumps, moves with the tape.
-3. `MTLSync.cpp` and the `MTLPresentFrame.cpp` move — `get_present_source`,
-   `present_frame`, `post_present` moved verbatim.  The present TU is blocked on
-   the capture cluster the flip still calls (`diagnostic_try_arm_capture`,
-   `diagnostic_reset_window_state`/`_frame_state`, `diagnostic_image_dump_allowed`,
-   `freeze_present_source` and the watchdog); those move into `MTLCapture.cpp`
-   next, and the present TU follows with no new seams.
+1. `MTLDrawPrepare.cpp` / `MTLDrawEmit.cpp`: the prepare half of `end_draw` and
+   the guest reads of `emit_geometry`.  This is not a move: the two halves share
+   the draw clause's state through locals, and the helper cluster
+   (`draw_command_visitor`, `vertex_input_state`, the strip/list writers, the
+   diagnostics budgets) is used by both, so the split needs a draw-state struct
+   first.  That is R3 step 2, and it changes behaviour (a guest read that
+   currently happens inside the pass happens before it), so it cannot be done
+   as a byte-identical move.
+2. The remaining in-pass CPU work is the vertex/constant ring fill; F6 already
+   resolves and invalidates every enabled vertex array's own span before the
+   pass opens, so the read is safe and only the restart cost remains.
 
 ### Deviations from the review doc
 
@@ -533,7 +579,8 @@ acquire and the output pass — from that thread.
 | 2026-11-28 | R8 units: capture readback, window, witness, tape freeze (`14ed1ce7c`, `a7d006f43`, `af490004a`, `13ef532a8`) | not built (same instruction) | `-fsyntax-only`: `MTLFrameCapture.cpp`, `MTLCapture.cpp`, `MTLGSRender.cpp` |
 | 2026-11-28 | R6: `present_request` + `present_compose` split (`abe65c3d1`) | full build, arm64: clean | `-fsyntax-only` |
 | 2026-11-28 | R6: the present thread, `present_resources`, the presenter mutex, the composition wait (`f6ec238bc`) | not built | `-fsyntax-only`: `MTLGSRender.cpp`, `MTLCommandRecorder.cpp`, `MTLPresenter.cpp`, `MTLUpscaler.cpp`, `MTLFrameCapture.cpp` |
-| 2026-11-29 | §10: the Qt widgets (`8cc334f88`); F6: the draw clause begun before the prepare (`1b7d35f39`); F6: vertex ranges resolved before the pass and the host-page rule (`fbe984fc0`); C18: the refusal breakdown in the overlay | not built (instruction: no builds) | `-fsyntax-only`: `MTLGSRender.cpp`, `texture_cache.cpp` |
+| 2026-11-29 | 10: the Qt widgets (`8cc334f88`); F6: the draw clause begun before the prepare (`1b7d35f39`); F6: vertex ranges resolved before the pass and the host-page rule (`fbe984fc0`); C18: the refusal breakdown in the overlay | not built (instruction: no builds) | `-fsyntax-only`: `MTLGSRender.cpp`, `texture_cache.cpp` |
+| 2026-11-29 | R8: capture window/arming/watchdog into `MTLCapture.cpp`; the flip into `MTLPresentFrame.cpp`; `MTLFlushQueue.h`; the sync path into `MTLSync.cpp` | not built (instruction: no builds) | `-fsyntax-only`: `MTLCapture.cpp`, `MTLPresentFrame.cpp`, `MTLSync.cpp`, `MTLGSRender.cpp`, `MTLFrameCapture.cpp`; one definition per moved symbol |
 
 ### Notes from this pass
 
