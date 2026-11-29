@@ -8444,6 +8444,36 @@ namespace mtl
 			}
 		}
 
+		// C18: the reasons the interpreter stood aside, per reason, while the
+		// overlay is on.  The single total says the interpreter is being skipped;
+		// the breakdown says whether the title is held back by a texture state the
+		// ubershader does not model or by something cheap to add next.
+		if (g_cfg.video.metal_diagnostics && m_frame_resources)
+		{
+			const auto refusals = m_frame_resources->interpreter.refusal_counts();
+			u64 refused = 0;
+
+			for (const u64 count : refusals)
+			{
+				refused += count;
+			}
+
+			if (refused)
+			{
+				static u64 diagnostic_refusal_total = 0;
+
+				if (refused != diagnostic_refusal_total)
+				{
+					diagnostic_refusal_total = refused;
+					rsx_log.notice("Metal 4 interpreter: refused vertex textures %llu, fragment control %llu, "
+						"texture state %llu, no output %llu, alpha never %llu",
+						static_cast<unsigned long long>(refusals[0]), static_cast<unsigned long long>(refusals[1]),
+						static_cast<unsigned long long>(refusals[2]), static_cast<unsigned long long>(refusals[3]),
+						static_cast<unsigned long long>(refusals[4]));
+				}
+			}
+		}
+
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 1; the watchdog's clock.  It advances after the
 		// present, so a stall inside the acquire or the submit is the gap it sees.
