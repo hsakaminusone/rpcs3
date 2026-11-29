@@ -3918,6 +3918,12 @@ namespace mtl
 		frame_resources& frame = *m_frame_resources;
 		auto& draw_call = m_ctx->register_state->current_draw_clause;
 
+		// end_draw owns the draw clause's state machine for this frame: every
+		// range-relative query below (the F6 pre-invalidation, the probe
+		// diagnostics and emit_geometry) needs the clause begun first.  begin()
+		// only resets the iterators; next()/end() still walk the ranges as before.
+		draw_call.begin();
+
 		// The recorder can have ended the encoder since the previous draw: an
 		// upload, a resolve, a readback, a present, or a slot re-entry.  The cached
 		// pointer is only valid while it still names the recorder's encoder.
@@ -5052,8 +5058,6 @@ namespace mtl
 			frame.instancing_lookup = 0;
 			frame.instancing_constants = 0;
 		}
-
-		draw_call.begin();
 
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 3; the overlay shortlist.  A draw of at most six
