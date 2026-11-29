@@ -3975,9 +3975,159 @@ namespace mtl
 
 			// The texture uploads are not part of this set: the core resolves them
 			// through resolve_sampler_state() before this call, so their guest reads
-			// already happen with no pass open.  The remaining in-pass CPU reads are
-			// the vertex and constant copies of emit_geometry, which need the draw
-			// clause's layout and are the next step of the R3 prepare split.
+			// already happen with no pass open.  The constants are host copies the
+			// register decoder maintains (`NV47/HW/context.h:18`), so they are not
+			// guest reads either.  The vertex copy is.
+			//
+			// write_vertex_data_to_memory() copies each interleaved block out of
+			// guest memory with the DMA manager, on this thread, while the pass is
+			// open.  The blocks are built from the arrays, so every byte the copy can
+			// read lies in one enabled array's own span.  Resolve those spans now;
+			// walking the clause here only advances the range iterator and reads the
+			// index slices the copy will read anyway, so no pipeline state is
+			// applied and the emit loop still starts where it did.
+			{
+				const u32 vertex_index_bias = m_ctx->register_state->vertex_data_base_index();
+				const auto& command = RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state);
+				const bool indexed = std::holds_alternative<rsx::draw_indexed_array_command>(command);
+
+				u64 last_index = 0;
+				bool bounded = true;
+
+				if (indexed)
+				{
+					// The largest vertex index the clause names.  The restart values
+					// are not vertices: a u32 array can legitimately hold 0xFFFFFFFF
+					// (D5), but a copy at that offset is outside the guest window, so
+					// that clause is left to the restart repair instead of invalidated
+					// against a 4 GB span.
+					const rsx::index_array_type type = m_ctx->register_state->index_type();
+					const u32 type_size = ::get_index_type_size(type);
+
+					draw_call.begin();
+
+					do
+					{
+						const auto& slice = std::get<rsx::draw_indexed_array_command>(
+							RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state)).raw_index_buffer;
+
+						const u8* data = reinterpret_cast<const u8*>(slice.data());
+						const u32 count = static_cast<u32>(slice.size() / type_size);
+
+						if (count && !data)
+						{
+							bounded = false;
+							break;
+						}
+
+						for (u32 element = 0; element < count; ++element)
+						{
+							u32 value = 0;
+
+							if (type_size == 2)
+							{
+								u16 narrow = 0;
+								std::memcpy(&narrow, data + element * 2, 2);
+								value = narrow;
+							}
+							else
+							{
+								std::memcpy(&value, data + element * 4, 4);
+							}
+
+							if (value == umax)
+							{
+								bounded = false;
+								break;
+							}
+
+							last_index = std::max<u64>(last_index, value);
+						}
+
+						if (!bounded)
+						{
+							break;
+						}
+					}
+					while (draw_call.next());
+
+					draw_call.begin();
+				}
+				else if (draw_call.command != rsx::draw_command::inlined_array && !draw_call.is_immediate_draw)
+				{
+					// An array draw names its vertices directly, so the clause's own
+					// ranges bound the copy.
+					draw_call.begin();
+
+					do
+					{
+						const auto& range = draw_call.get_range();
+						last_index = std::max<u64>(last_index, static_cast<u64>(range.first) + range.count);
+					}
+					while (draw_call.next());
+
+					draw_call.begin();
+				}
+				else
+				{
+					// An inlined or immediate draw reads its vertices from the push
+					// buffers, which are host memory: nothing to resolve.
+					bounded = false;
+				}
+
+				if (bounded)
+				{
+					last_index += vertex_index_bias;
+
+					const u32 base_offset = m_ctx->register_state->vertex_data_base_offset();
+					u64 resolved = 0;
+
+					for (u32 index = 0; index < rsx::limits::vertex_count; ++index)
+					{
+						const auto& info = m_ctx->register_state->vertex_arrays_info[index];
+
+						if (!info.size())
+						{
+							continue;
+						}
+
+						// The shared analysis masks the offset's low 31 bits and
+						// takes the top bit as the memory location; a stride of zero
+						// is the single-vertex form, whose block stride is one
+						// attribute wide (RSXDrawCommands.cpp:107-168).
+						const u32 base_address = info.offset() & 0x7FFFFFFF;
+						const u8 location = static_cast<u8>(info.offset() >> 31);
+						const u32 stride = info.stride()
+							? info.stride()
+							: rsx::get_vertex_type_size_on_host(info.type(), info.size());
+
+						const u32 address = rsx::get_address(m_ctx,
+							rsx::get_vertex_offset_from_base(base_offset, base_address), location);
+
+						if (!address)
+						{
+							continue;
+						}
+
+						const u64 length = std::min<u64>(static_cast<u64>(stride) * last_index, 0xFFFFFFFFull);
+
+						if (!length)
+						{
+							continue;
+						}
+
+						m_frame_resources->textures.invalidate_range(m_frame_resources->recorder,
+							utils::address_range32::start_length(address, static_cast<u32>(length)),
+							rsx::invalidation_cause::read);
+
+						++resolved;
+					}
+
+					// TODO(excise): level 2; the count proves the prepare ran for a
+					// real draw, which is what separates "no fault" from "no read".
+					MTL_PROBE_TOTAL(2, "draw/vertex ranges resolved", resolved);
+				}
+			}
 		}
 
 		// The core's resolve_scissor already intersected the viewport, clamped to the
