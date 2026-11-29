@@ -342,9 +342,16 @@ reading the code, not by memory.  What actually remains:
   vertex/constant staging *before* the pass opens is the part that changes when
   a guest read happens, so it is verified by `pass_restarts` in a run and not
   by a diff.  R8 itself is closed by the file split.
-- **§8.4** upload ring, Memoryless MSAA, 8-pixel rounding; **§8.6** LRU
-  eviction; **§8.8** MetalFX; **§8.9** async transfer; **§8.10** passthrough
-  DMA.
+- **§8.4** upload ring, Memoryless MSAA, 8-pixel rounding — the 8-pixel half
+  landed for the backend's own scratch depth image
+  (`framebuffer::ensure_scratch_depth` pads the allocation to a whole tile and
+  keys reuse on the padded extent, which nothing observes).  The clone targets
+  still take the guest extent: a surface is copied and sampled by its logical
+  size, so padding it needs the logical extent kept beside the allocation in
+  `surface_storage_type` first.  The per-slot upload ring and the memoryless
+  MSAA images (which need a per-frame "nothing samples this" proof) are open.
+  **§8.6** LRU eviction; **§8.8** MetalFX; **§8.9** async transfer; **§8.10**
+  passthrough DMA.
 - **Release gate debt** — the units split in the R8 passes keep their
   diagnostic *definitions* behind `#if MTL_DEBUG_LOGS`, but the declarations in
   `MTLCapture.h`, `MTLDiagnosticState.h`, `MTLFrameCapture.h` and the two
