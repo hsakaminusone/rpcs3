@@ -337,8 +337,9 @@ reading the code, not by memory.  What actually remains:
   shared GLSL body lacks.
 - **F6/R3** the remaining prepare phase — vertex and constant staging still
   happens in `emit_geometry` because the layout is only analysed there.
-- **R8** the draw split — the present unit and the sync unit are out, and the
-  capture cluster is one owner.  What remains is the `end_draw` prepare /
+- **R8** the draw split — the draw path (`end_draw`, `emit_geometry`) is its
+  own translation unit, and the present, sync and capture units are out.  What
+  remains is the *inside* of the draw unit: the `end_draw` prepare /
   `emit_geometry` split, which is R3 step 2 (a behaviour change, not a move).
   Status in §5c.
 - **§8.4** upload ring, Memoryless MSAA, 8-pixel rounding; **§8.6** LRU
@@ -422,7 +423,7 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | H3 | partial | design docs exist under `docs/research/metal4/` |
 | H4 | done | dial, mapping, surface and texture tests plus the format round-trip table (`rpcs3/tests/test_rsx_metal4_format_roundtrip.cpp`) |
 | R6 | done | `present_frame` commits the scene and queues a `mtl::present_request`; the present worker acquires, composes and presents on its own recorder and heap.  The flip waits for its own composition, not for a drawable: see §5c |
-| R8 | in progress | extracted: `MTLFrameResources.h`, `MTLDiagnosticState.h` (state only), `MTLFrameCapture.h/.cpp` (readback), `MTLCapture.h/.cpp` (window, arming, watchdog, witness, tape, frame targets), `MTLPresentFrame.cpp` (the flip and its composition), `MTLFlushQueue.h` (the shared deferred flush queue) and `MTLSync.cpp` (labels, semaphores, local tasks, faults, write barrier).  `MTLGSRender.cpp` is 7574 lines, down from 9524.  Left: the draw prepare/emit split (`end_draw` prepare half and the guest reads of `emit_geometry`), which is R3 step 2 and a logic-carrying restructure, not a move |
+| R8 | in progress | extracted: `MTLFrameResources.h`, `MTLDiagnosticState.h` (state only), `MTLFrameCapture.h/.cpp` (readback), `MTLCapture.h/.cpp` (window, arming, watchdog, witness, tape, frame targets), `MTLPresentFrame.cpp` (the flip and its composition), `MTLFlushQueue.h` (the shared deferred flush queue), `MTLSync.cpp` (labels, semaphores, local tasks, faults, write barrier), `MTLDraw.cpp` (the draw path with the diagnostics it carries) and `MTLWindowDiagnostics.h` (the window state the draw path and the frame lifecycle share).  `MTLGSRender.cpp` is 2029 lines, down from 9524.  Left: the prepare/emit division *inside* the draw unit, which is R3 step 2 and a logic-carrying restructure, not a move |
 | §10 | done (config only) | settings added and read; frames-in-flight is live through `active_frame_slot_count()`; only invariance has a Qt widget |
 | §8.6 | done | budget = setting or `recommendedMaxWorkingSetSize`, `memory_load_severity()`, a throttled per-flip reclaim (sections at severe, held objects at moderate) and `currentAllocatedSize` in the stats line |
 | R1 timeline | done (ZCULL included) | slot idleness and waits are on the shared event, and the ZCULL gate now accepts `signaled_value() >= end_value`; the feedback count stays as a fallback |
@@ -522,30 +523,45 @@ acquire and the output pass — from that thread.
 4. **`MTLSync.cpp` — the guest's side of the GPU state.**  `on_semaphore_acquire_wait`,
    `sync_label`, `release_GCM_label`, `on_local_task`, `write_barrier` and
    `on_access_violation` moved verbatim.
+5. **`MTLDraw.cpp` — the draw path.**  `end_draw`, `emit_geometry` and the 68
+   helper definitions only the draw path uses moved verbatim: the draw command
+   visitor and its strip/list writers, the per-draw state dump, the draw census,
+   the pipeline-state hashes, the literal-provenance and frozen-constant
+   instruments, the patch and pixel probes, and the window budgets they spend.
+   The frame-lifecycle entry points into that state (`diagnostic_frame_opened`,
+   `diagnostic_reset_frame_state`, `diagnostic_census_report`,
+   `mtl::capture::reset_window_budgets`) are the only exports; the budgets have
+   one owner again, in the unit whose readers they all are.
+6. **`MTLWindowDiagnostics.h` — the window state both halves touch.**  The
+   sampled-image ledger and its dump budget, the feedback witness accessors and
+   `sampled_guest_range` are inline here, because the draw path fills them while
+   the frame lifecycle and the capture arming reset them.  The header holds no
+   code that either half could own alone; everything else moved with the draw
+   path rather than being exported.
 
-`MTLGSRender.cpp` is 7574 lines, down from 9524.  Every moved function is
+`MTLGSRender.cpp` is 2029 lines, down from 9524.  Every moved function is
 syntax-checked in its new unit, and each is defined in exactly one TU (checked
 by name across the directory).  The moved block keeps the release-excision
 shape it had in the draw unit: the window arming, the pending flag, the
 watchdog, the freeze-present arm, `active()` and the whole pixel tape sit under
 `#if MTL_DEBUG_LOGS`, so `apply` deletes them with their call sites.
-`.metal4-release-scrub.py check` reports 32 residuals, all in declarations and
+`.metal4-release-scrub.py check` reports 33 residuals, all in declarations and
 comments of units split in earlier passes (`MTLFrameCapture.*`,
-`MTLDiagnosticState.h`, `MTLStats.cpp`, `MTLCapture.h`) — there are none in the
-two new translation units.  The headers need their diagnostic declarations
+`MTLDiagnosticState.h`, `MTLStats.cpp`, `MTLCapture.h`, `MTLPresentFrame.cpp`)
+— there are none in `MTLDraw.cpp` or `MTLWindowDiagnostics.h`.  The headers need their diagnostic declarations
 marked before a release build can pass the gate; that is separate from R8 and
 is recorded in §5.
 
 ### Pending in R8
 
-1. `MTLDrawPrepare.cpp` / `MTLDrawEmit.cpp`: the prepare half of `end_draw` and
-   the guest reads of `emit_geometry`.  This is not a move: the two halves share
-   the draw clause's state through locals, and the helper cluster
-   (`draw_command_visitor`, `vertex_input_state`, the strip/list writers, the
-   diagnostics budgets) is used by both, so the split needs a draw-state struct
-   first.  That is R3 step 2, and it changes behaviour (a guest read that
-   currently happens inside the pass happens before it), so it cannot be done
-   as a byte-identical move.
+1. The inside of `MTLDraw.cpp`: the prepare half of `end_draw` and the guest
+   reads of `emit_geometry`.  The file split landed, but this one is not a move:
+   the two halves share the draw clause's state through locals, and the helper
+   cluster (`draw_command_visitor`, `vertex_input_state`, the strip/list
+   writers, the diagnostics budgets) is used by both, so the split needs a
+   draw-state struct first.  That is R3 step 2, and it changes behaviour (a
+   guest read that currently happens inside the pass happens before it), so it
+   cannot be done as a byte-identical move.
 2. The remaining in-pass CPU work is the vertex/constant ring fill; F6 already
    resolves and invalidates every enabled vertex array's own span before the
    pass opens, so the read is safe and only the restart cost remains.
