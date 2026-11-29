@@ -2934,6 +2934,142 @@
                    </widget>
                   </item>
                   <item>
+                   <widget class="QGroupBox" name="metalMathModeGroup">
+                    <property name="title">
+                     <string>Metal Shader Math Mode</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalMathModeGroup_layout">
+                     <item>
+                      <widget class="QComboBox" name="metalMathMode"/>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalInterpreterGroup">
+                    <property name="title">
+                     <string>Metal Interpreter</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalInterpreterGroup_layout">
+                     <item>
+                      <widget class="QComboBox" name="metalInterpreterMode"/>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalPipelineGroup">
+                    <property name="title">
+                     <string>Metal Pipeline Archive</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalPipelineGroup_layout">
+                     <item>
+                      <widget class="QCheckBox" name="metalPipelineArchive">
+                       <property name="text">
+                        <string>Store Compiled Pipelines</string>
+                       </property>
+                      </widget>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalBarriersGroup">
+                    <property name="title">
+                     <string>Metal Barriers</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalBarriersGroup_layout">
+                     <item>
+                      <widget class="QCheckBox" name="metalConservativeBarriers">
+                       <property name="text">
+                        <string>Conservative Barriers</string>
+                       </property>
+                      </widget>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalPresentGroup">
+                    <property name="title">
+                     <string>Metal Present</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalPresentGroup_layout">
+                     <item>
+                      <widget class="QCheckBox" name="metalPresentThread">
+                       <property name="text">
+                        <string>Present On Its Own Thread</string>
+                       </property>
+                      </widget>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalFramesInFlightGroup">
+                    <property name="title">
+                     <string>Metal Frames In Flight</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalFramesInFlightGroup_layout">
+                     <item>
+                      <widget class="QSpinBox" name="metalFramesInFlight"/>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalMemoryBudgetGroup">
+                    <property name="title">
+                     <string>Metal Memory Budget</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalMemoryBudgetGroup_layout">
+                     <item>
+                      <widget class="QSpinBox" name="metalMemoryBudget"/>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalDepthBiasGroup">
+                    <property name="title">
+                     <string>Metal Depth Bias Scale</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalDepthBiasGroup_layout">
+                     <item>
+                      <widget class="QDoubleSpinBox" name="metalDepthBiasScale"/>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalDiagnosticsGroup">
+                    <property name="title">
+                     <string>Metal Diagnostics</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalDiagnosticsGroup_layout">
+                     <item>
+                      <widget class="QCheckBox" name="metalDiagnostics">
+                       <property name="text">
+                        <string>Show Overlay And Stats</string>
+                       </property>
+                      </widget>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalCaptureGroup">
+                    <property name="title">
+                     <string>Metal GPU Capture Frame</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalCaptureGroup_layout">
+                     <item>
+                      <widget class="QSpinBox" name="metalCaptureFrame"/>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
                    <widget class="QCheckBox" name="disableVertexCache">
                     <property name="text">
                      <string>Disable Vertex Cache</string>

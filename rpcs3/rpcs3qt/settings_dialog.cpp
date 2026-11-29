@@ -1504,9 +1504,33 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 
 	EnhanceCheckBox(emu_settings_type::DisableMSLFastMath, ui->disableMslFastMath, tooltips.settings.disable_msl_fast_math);
 	EnhanceCheckBox(emu_settings_type::MetalInvariance, ui->metalInvariance, tooltips.settings.metal_invariance);
+	EnhanceComboBox(emu_settings_type::MetalMathMode, ui->metalMathMode, tooltips.settings.metal_math_mode);
+	EnhanceComboBox(emu_settings_type::MetalInterpreterMode, ui->metalInterpreterMode, tooltips.settings.metal_interpreter_mode);
+	EnhanceCheckBox(emu_settings_type::MetalPipelineArchive, ui->metalPipelineArchive, tooltips.settings.metal_pipeline_archive);
+	EnhanceCheckBox(emu_settings_type::MetalDiagnostics, ui->metalDiagnostics, tooltips.settings.metal_diagnostics);
+	EnhanceCheckBox(emu_settings_type::MetalPresentThread, ui->metalPresentThread, tooltips.settings.metal_present_thread);
+	EnhanceCheckBox(emu_settings_type::MetalConservativeBarriers, ui->metalConservativeBarriers, tooltips.settings.metal_conservative_barriers);
+	m_emu_settings->EnhanceSpinBox(ui->metalFramesInFlight, emu_settings_type::MetalFramesInFlight);
+	SubscribeTooltip(ui->metalFramesInFlight, tooltips.settings.metal_frames_in_flight);
+	m_emu_settings->EnhanceSpinBox(ui->metalMemoryBudget, emu_settings_type::MetalMemoryBudget, {}, tr(" MB"));
+	SubscribeTooltip(ui->metalMemoryBudget, tooltips.settings.metal_memory_budget);
+	m_emu_settings->EnhanceSpinBox(ui->metalCaptureFrame, emu_settings_type::MetalCaptureFrame);
+	SubscribeTooltip(ui->metalCaptureFrame, tooltips.settings.metal_capture_frame);
+	m_emu_settings->EnhanceDoubleSpinBox(ui->metalDepthBiasScale, emu_settings_type::MetalDepthBiasScale);
+	SubscribeTooltip(ui->metalDepthBiasScale, tooltips.settings.metal_depth_bias_scale);
 #ifndef __APPLE__
 	ui->disableMslFastMath->setVisible(false);
 	ui->metalInvariance->setVisible(false);
+	ui->metalMathModeGroup->setVisible(false);
+	ui->metalInterpreterGroup->setVisible(false);
+	ui->metalPipelineGroup->setVisible(false);
+	ui->metalBarriersGroup->setVisible(false);
+	ui->metalPresentGroup->setVisible(false);
+	ui->metalFramesInFlightGroup->setVisible(false);
+	ui->metalMemoryBudgetGroup->setVisible(false);
+	ui->metalDepthBiasGroup->setVisible(false);
+	ui->metalDiagnosticsGroup->setVisible(false);
+	ui->metalCaptureGroup->setVisible(false);
 #endif
 
 	EnhanceCheckBox(emu_settings_type::DisableAsyncHostMM, ui->disableAsyncHostMM, tooltips.settings.disable_async_host_mm);
