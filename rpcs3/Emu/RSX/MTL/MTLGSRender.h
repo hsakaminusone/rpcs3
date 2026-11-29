@@ -155,6 +155,9 @@ namespace mtl
 		// is the one place the RSX thread waits on the present thread.
 		u64 m_present_queued = 0;
 		std::atomic<u64> m_present_completed{0};
+		// F4: flips dropped because the present side was behind past the bound.
+		// A flip that never blocks the RSX thread is worth a stale display frame.
+		std::atomic<u64> m_present_dropped{0};
 
 
 		// Write the bound surfaces into the context's layout identity and tell the

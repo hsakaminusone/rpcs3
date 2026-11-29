@@ -378,7 +378,6 @@ namespace mtl
 		m_shared.init(m_device, MTL::StorageModeShared, shared_block_size);
 		m_private.init(m_device, MTL::StorageModePrivate, private_block_size);
 		m_residency.init(m_device, dev.queue());
-		m_deferred.resize(frame_count);
 
 		// Every heap the pools create is published to the persistent set, so heap
 		// residency covers each sub-allocation for its whole life (HLD-02 §2.6 I5).
@@ -807,39 +806,6 @@ namespace mtl
 		// begin_frame calls this before on_frame_begin, so m_slot_serial still
 		// names the frame the slot has just finished.
 		m_slot_completed[index] = m_slot_serial[index];
-
-		if (m_deferred.empty())
-		{
-			return;
-		}
-
-		// The slot that just went idle is the one the frame that just completed
-		// used, so the objects deferred during that frame are safe to release
-		// (HLD-02 I7).  The frames on later slots may still be in flight.
-		release_list(m_deferred[index]);
-	}
-
-	void resource_manager::quarantine(u32 index)
-	{
-		if (m_deferred.empty())
-		{
-			return;
-		}
-
-		std::vector<MTL::Allocation*>& list = m_deferred[index];
-
-		if (list.empty())
-		{
-			return;
-		}
-
-		m_quarantine.insert(m_quarantine.end(), list.begin(), list.end());
-		list.clear();
-	}
-
-	void resource_manager::drain_quarantine()
-	{
-		release_list(m_quarantine);
 	}
 
 	void resource_manager::check_residency(MTL::Heap* heap)
@@ -875,23 +841,19 @@ namespace mtl
 			return;
 		}
 
-		// R2: the commit value is exact where the slot is not.  The recording
-		// commit can still reference the object, and every earlier commit has a
-		// smaller value, so "timeline reached this value" is the first safe moment
-		// (one queue, monotone values).
+		// The recording commit can still reference the object, and every earlier
+		// commit has a smaller value, so "the timeline reached this value" is the
+		// first safe moment (one queue, monotone values).
 		if (m_open_commit_value)
 		{
 			m_pending_releases.push_back({ m_open_commit_value, allocation });
 			return;
 		}
 
-		if (m_deferred.empty())
-		{
-			allocation->release();
-			return;
-		}
-
-		m_deferred[m_frame_slot % static_cast<u32>(m_deferred.size())].push_back(allocation);
+		// No commit is open, so no recorded buffer was ever given this object.  The
+		// old rule deferred it to the next slot rotation; that was a workaround for
+		// a missing stamp, not a lifetime requirement.
+		retire(allocation);
 	}
 
 	void resource_manager::collect_releases(u64 signaled_value)
@@ -911,15 +873,7 @@ namespace mtl
 
 			if (entry.value <= signaled_value)
 			{
-				if (const auto found = m_spans.find(entry.allocation); found != m_spans.end())
-				{
-					const allocation_span& span = found->second;
-					span.pool->free(span.block, span.offset, span.size);
-					m_spans.erase(found);
-				}
-
-				m_residency.remove(entry.allocation);
-				entry.allocation->release();
+				retire(entry.allocation);
 				continue;
 			}
 
@@ -938,10 +892,6 @@ namespace mtl
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "resource/gc");
-		for (std::vector<MTL::Allocation*>& list : m_deferred)
-		{
-			release_list(list);
-		}
 
 		// A dedicated heap whose only span was freed above is retired here, at a
 		// point where nothing in flight can still reach it (L7).
@@ -949,25 +899,20 @@ namespace mtl
 		m_private.garbage_collect();
 	}
 
-	void resource_manager::release_list(std::vector<MTL::Allocation*>& list)
+	void resource_manager::retire(MTL::Allocation* allocation)
 	{
-		for (MTL::Allocation* allocation : list)
+		if (const auto found = m_spans.find(allocation); found != m_spans.end())
 		{
-			if (const auto found = m_spans.find(allocation); found != m_spans.end())
-			{
-				const allocation_span& span = found->second;
-				span.pool->free(span.block, span.offset, span.size);
-				m_spans.erase(found);
-			}
-
-			// The object is about to be released, so the set must stop naming it;
-			// otherwise a later allocation that reuses its span is covered by a stale
-			// entry (DEVIATIONS-SYNC.md, SY5).
-			m_residency.remove(allocation);
-			allocation->release();
+			const allocation_span& span = found->second;
+			span.pool->free(span.block, span.offset, span.size);
+			m_spans.erase(found);
 		}
 
-		list.clear();
+		// The object is about to be released, so the set must stop naming it;
+		// otherwise a later allocation that reuses its span is covered by a stale
+		// entry (DEVIATIONS-SYNC.md, SY5).
+		m_residency.remove(allocation);
+		allocation->release();
 	}
 }
 

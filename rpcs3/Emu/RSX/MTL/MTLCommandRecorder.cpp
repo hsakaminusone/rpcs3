@@ -1704,7 +1704,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			if (ring_idle())
 			{
 				m_resources->garbage_collect();
-				m_resources->drain_quarantine();
 			}
 		}
 
