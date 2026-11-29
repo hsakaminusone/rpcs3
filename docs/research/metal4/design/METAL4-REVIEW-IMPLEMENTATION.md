@@ -1,6 +1,6 @@
 # Metal 4 review — applicability and implementation
 
-**Status:** live implementation log, current through `13ef532a8`. Companion to
+**Status:** live implementation log, current through `fbe984fc0`. Companion to
 `docs/research/review/METAL4-BACKEND-REVIEW.md` (v1, 2026-11-27).
 **Tree:** `metal4-dev`, rebased onto `upstream/master` `0ca5eb0ef`
 (2026-11-25), base of this work `ddee3c969`.
@@ -383,7 +383,7 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | C13 | done | `MTLGSRender.cpp:8412-8429` overlapping flush + invalidate; format bitcast |
 | C11 | done | `MTLSamplerState.cpp` and `MTLBlit.cpp:134` `setSupportArgumentBuffers(true)` |
 | C9 | done | `note_draw_dropped` counts both, overlay + stats line |
-| F6 | partial | index span + fragment ucode pre-invalidated before the pass opens; the vertex/constant ring fills in `emit_geometry` still read guest memory in-pass and need the R3 prepare split |
+| F6 | done | index span and fragment ucode resolved before the pass (`MTLGSRender.cpp:3936-3975`); the vertex arrays' own spans resolved for the largest index the clause names (`:3976-4100`); constants are host copies the register decoder maintains, not guest reads; a section that does not cover whole host pages uses the hash strategy instead of locking its neighbour's page (`texture_cache.cpp:20-42`); restarts are in the stats line |
 | R1 | done | `notify_guest_mapping` all page sizes, block imports, `guest_buffer_for` |
 | F2/F3/F5 | shared fork | unchanged by this work (tracked upstream) |
 | F4 | partial | the drawable is fetched on the acquire thread, so the RSX thread no longer waits on `nextDrawable`; the output pass still runs there (R6); readback waits are A1-tracked |
@@ -394,7 +394,7 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | T8 | done | `MTLTextureCache.cpp:1236` sRGB view + `GAMMA_CTRL_MASK` clear |
 | T9 | done | `MTLSamplerState.cpp:280-284` keeps the LOD range |
 | C6 | done | `layout_conflict()` in `samples_open_pass` |
-| C18 | partial, by decision | alpha kill + refusal counters; shadow compare and vertex textures refused with a counter each.  The interpreter body is shared with GL/VK (`MTLShaderInterpreter.cpp:699,:726`), so supporting them changes two backends and needs a title capture — see §5c |
+| C18 | partial | alpha kill implemented by the shared body; the five refusal reasons are counted and now printed per reason while the overlay is on (`MTLGSRender.cpp:8447`).  Shadow compare and vertex textures still refuse: both are changes to the shared ubershader (`Program/GLSLInterpreter/*.glsl`) that GL and VK also compile, plus a depth-compare sampler in the argument table, and neither can be validated without a title capture — see §5c |
 | C22 | pending | rebase is a branch operation |
 | C25 | done | `rsx::mm_flush()` at submit (`MTLCommandRecorder.cpp:1842`) |
 | D2 | done (variant-free) | the epilogue writes `gl_SampleMask[0]` from `mtl_rasteriser_state.z` (`MTLFragmentProgram.cpp:660`), fed at `MTLGSRender.cpp:6483`; the review's function-constant variant is not used, so HSR is given up on every draw |
@@ -413,8 +413,8 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | H1 | done | CRLF restored; plain and `--ignore-cr-at-eol` diffs agree |
 | H3 | partial | design docs exist under `docs/research/metal4/` |
 | H4 | done | dial, mapping, surface and texture tests plus the format round-trip table (`rpcs3/tests/test_rsx_metal4_format_roundtrip.cpp`) |
-| R6 | partial | drawable fetch is threaded (P1 closed); the output pass and `present()` still run on the RSX thread.  Blocked on R8's present translation unit, not on design: see §5c |
-| R8 | in progress | extracted: `MTLFrameResources.h`, `MTLDiagnosticState.h` (state only), `MTLFrameCapture.h/.cpp` (readback), `MTLCapture.h/.cpp` (window, witness, tape freeze).  Left: the tape block, `MTLPresentFrame.cpp`, then the draw prepare/emit split |
+| R6 | done | `present_frame` commits the scene and queues a `mtl::present_request`; the present worker acquires, composes and presents on its own recorder and heap.  The flip waits for its own composition, not for a drawable: see §5c |
+| R8 | in progress | extracted: `MTLFrameResources.h`, `MTLDiagnosticState.h` (state only), `MTLFrameCapture.h/.cpp` (readback), `MTLCapture.h/.cpp` (window, witness, tape, frame targets).  Left: `MTLSync.cpp`, then the present and draw translation units, which the capture cluster still blocks |
 | §10 | done (config only) | settings added and read; frames-in-flight is live through `active_frame_slot_count()`; only invariance has a Qt widget |
 | §8.6 | done | budget = setting or `recommendedMaxWorkingSetSize`, `memory_load_severity()`, a throttled per-flip reclaim (sections at severe, held objects at moderate) and `currentAllocatedSize` in the stats line |
 | R1 timeline | done (ZCULL included) | slot idleness and waits are on the shared event, and the ZCULL gate now accepts `signaled_value() >= end_value`; the feedback count stays as a fallback |
@@ -461,6 +461,10 @@ resolved, reclassified, or left open with the reason.
 | `983154103` | R8: the whole pixel tape (slot table, allocator, budgets, `diagnostic_tape_copy`/`_flush`) | `MTLCapture.cpp`, `MTLGSRender.cpp` |
 | `559307fe9` | R8: `frame_targets()`/`frame_target_count()`, `freeze_present_armed()`/`freeze_present_hold_frames()` | same |
 | `abe65c3d1` | R6: the flip split into `mtl::present_request` + `present_compose` | full build |
+| `f6ec238bc` | R6: the present thread, `present_resources`, the presenter mutex, the depth-2 queue and its drain | `-fsyntax-only` |
+| `8cc334f88` | §10: the Qt widgets for the ten `metal_*` settings | `-fsyntax-only` (Qt not built here) |
+| `1b7d35f39` | F6: the clause is begun before the prepare resolves the index span and the fragment ucode | `-fsyntax-only` |
+| `fbe984fc0` | F6: the vertex copy's guest ranges resolved before `open_pass`; host-page-aligned sections only use the lock strategy | `-fsyntax-only` |
 
 ### Why the capture state moves by reference
 
@@ -510,8 +514,8 @@ acquire and the output pass — from that thread.
 | C10 | discard behind an enable bit | unconditional discard with `[0,1]` bounds when the guest test is off | one pipeline shape instead of two |
 | C18 | implement shadow compare and vertex textures | refusal + per-reason counter | the interpreter body is shared with GL/VK; adding `depth2d` and a vertex fetch path changes two backends and cannot be validated here |
 | F6 | move the whole prepare phase | index span and fragment ucode pre-invalidated; vertex/constant fills stay in `emit_geometry` | they are the R3 prepare split, which needs the R8 draw units first |
-| R6 | present thread with a depth-2 queue, `nextDrawable` off the RSX thread | present thread with a depth-2 queue and its own recorder/heap/output ring (`present_resources`), behind `Metal Present Thread` (default on); the flip still waits for its own composition before retiring the frame | the overlay manager and the texture cache are RSX-thread state that the composition reads, so overlapping frames would race on them; the wait is on the composition and not on a drawable, and the blocking `nextDrawable` is already the presenter's own acquire thread (P1) |
-| §10 | Qt widgets for every `metal_*` setting | config-file settings only; invariance has a widget | each widget needs an `emu_settings_type` entry, a `.ui` row and a tooltip, none verifiable here |
+| R6 | present thread with a depth-2 queue, `nextDrawable` off the RSX thread | present thread with a depth-2 queue and its own recorder/heap/output ring (`present_resources`); the flip still waits for its own composition before retiring the frame | the overlay manager and the texture cache are RSX-thread state that the composition reads, so overlapping frames would race on them; the wait is on the composition and not on a drawable, and the blocking `nextDrawable` is already the presenter's own acquire thread (P1) |
+| §10 | Qt widgets for every `metal_*` setting | ten widgets in the GPU advanced page, each with a tooltip and hidden off Apple; the legacy fast-math box is kept | — |
 | R3 | narrow barrier scope as the default | conservative barriers default on, narrow scope opt-in | the narrow producer scope is unvalidated |
 
 ---
@@ -528,7 +532,8 @@ acquire and the output pass — from that thread.
 | 2026-11-28 | R1/R2 retirement on the completion timeline, ZCULL gate, per-slot FSR tables, device-loss fast fail (`1901a6367`, `e5e16f8b6`) | not built (same instruction) | `-fsyntax-only`: `MTLCommandRecorder`, `MTLResourceManager`, `MTLZCULL`, `MTLUpscaler`, `MTLProgramPipeline` |
 | 2026-11-28 | R8 units: capture readback, window, witness, tape freeze (`14ed1ce7c`, `a7d006f43`, `af490004a`, `13ef532a8`) | not built (same instruction) | `-fsyntax-only`: `MTLFrameCapture.cpp`, `MTLCapture.cpp`, `MTLGSRender.cpp` |
 | 2026-11-28 | R6: `present_request` + `present_compose` split (`abe65c3d1`) | full build, arm64: clean | `-fsyntax-only` |
-| 2026-11-28 | R6: the present thread, `present_resources`, the presenter mutex, the composition wait (uncommitted at the time of writing) | not built | `-fsyntax-only`: `MTLGSRender.cpp`, `MTLCommandRecorder.cpp`, `MTLPresenter.cpp`, `MTLUpscaler.cpp`, `MTLFrameCapture.cpp` |
+| 2026-11-28 | R6: the present thread, `present_resources`, the presenter mutex, the composition wait (`f6ec238bc`) | not built | `-fsyntax-only`: `MTLGSRender.cpp`, `MTLCommandRecorder.cpp`, `MTLPresenter.cpp`, `MTLUpscaler.cpp`, `MTLFrameCapture.cpp` |
+| 2026-11-29 | §10: the Qt widgets (`8cc334f88`); F6: the draw clause begun before the prepare (`1b7d35f39`); F6: vertex ranges resolved before the pass and the host-page rule (`fbe984fc0`); C18: the refusal breakdown in the overlay | not built (instruction: no builds) | `-fsyntax-only`: `MTLGSRender.cpp`, `texture_cache.cpp` |
 
 ### Notes from this pass
 
