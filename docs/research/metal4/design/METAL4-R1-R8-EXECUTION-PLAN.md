@@ -244,27 +244,30 @@ no longer carries the readback code; the declaration left
    path (posts) and the sync path (drains).
 4. `MTLSync.cpp` — labels, semaphores, `sync_label`, `release_GCM_label`, local
    tasks, `write_barrier`, access violations.
-5. `MTLDraw.cpp` — `end_draw`, `emit_geometry` and the 68 helper definitions
-   they alone use (the draw command visitor, the state dump, the census, the
-   pipeline-state hashes, the provenance and frozen-constant instruments, the
-   patch/pixel probes and the window budgets).  The frame lifecycle reaches the
-   budgets through four exports: `diagnostic_frame_opened`,
-   `diagnostic_reset_frame_state`, `diagnostic_census_report` and
-   `mtl::capture::reset_window_budgets`.
+5. `MTLDrawPrepare.cpp` — `end_draw` and the 39 helpers only it uses (the
+   pipeline-state hashes, the draw census, the patch/pixel probes, the per-draw
+   state dump, the only-draw and skip-fragment probes) plus the frame-lifecycle
+   entry points `diagnostic_frame_opened`, `diagnostic_reset_frame_state`,
+   `diagnostic_census_report` and `mtl::capture::reset_window_budgets`.
+   `MTLDrawEmit.cpp` — `emit_geometry` and the 24 helpers only it uses (the
+   draw command visitor and the strip/list writers, `vertex_input_state`, the
+   literal-provenance and frozen-constant instruments, the world-draw counters).
+   The halves share no helper; the three window counters both touch are inline
+   in `MTLWindowDiagnostics.h`.
 6. `MTLWindowDiagnostics.h` — the sampled-image ledger, its dump budget, the
    feedback witness accessors and `sampled_guest_range`, inline because the
    draw path fills them and the frame lifecycle resets them.
 
 `MTLGSRender.cpp`: 9524 -> 2029 lines.
 
-**Remaining.**
-
-1. The division *inside* `MTLDraw.cpp` — the prepare half of `end_draw` and the
-   guest reads of `emit_geometry` (R3 step 2), then the encoding.  This is the
-   one item that is not a pure move: the two halves share the draw clause's
-   state through locals and the helper cluster is used by both, so a draw-state
-   struct has to exist first.  It changes when a guest read happens, so it is
-   verified by `pass_restarts` in a run, not by a diff.
+**R8 is closed by the file split.**  The reordering that makes
+`MTLDrawPrepare.cpp` the prepare *phase* — moving the vertex/constant staging
+out of the emit half — is R3 step 2.  It is not a move: `emit_geometry`
+resolves `vertex_state` through `execute_pipeline_dependencies`, which updates
+CPU state and encodes GPU work in subdraw order, so hoisting the staging needs
+that call split first.  Every guest range is already pre-invalidated in
+`end_draw` (F6), so today's reads cannot fault; the gain is overlap, and
+`pass_restarts` is the measure in a run.
 
 ---
 

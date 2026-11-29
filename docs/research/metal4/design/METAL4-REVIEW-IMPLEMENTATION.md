@@ -337,11 +337,11 @@ reading the code, not by memory.  What actually remains:
   shared GLSL body lacks.
 - **F6/R3** the remaining prepare phase — vertex and constant staging still
   happens in `emit_geometry` because the layout is only analysed there.
-- **R8** the draw split — the draw path (`end_draw`, `emit_geometry`) is its
-  own translation unit, and the present, sync and capture units are out.  What
-  remains is the *inside* of the draw unit: the `end_draw` prepare /
-  `emit_geometry` split, which is R3 step 2 (a behaviour change, not a move).
-  Status in §5c.
+- **R3 step 2** the prepare/emit reordering — `MTLDrawPrepare.cpp` and
+  `MTLDrawEmit.cpp` exist and hold the two halves unchanged; moving the
+  vertex/constant staging *before* the pass opens is the part that changes when
+  a guest read happens, so it is verified by `pass_restarts` in a run and not
+  by a diff.  R8 itself is closed by the file split.
 - **§8.4** upload ring, Memoryless MSAA, 8-pixel rounding; **§8.6** LRU
   eviction; **§8.8** MetalFX; **§8.9** async transfer; **§8.10** passthrough
   DMA.
@@ -395,7 +395,7 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | F6 | done | index span and fragment ucode resolved before the pass (`MTLGSRender.cpp:3936-3975`); the vertex arrays' own spans resolved for the largest index the clause names (`:3976-4100`); constants are host copies the register decoder maintains, not guest reads; a section that does not cover whole host pages uses the hash strategy instead of locking its neighbour's page (`texture_cache.cpp:20-42`); restarts are in the stats line |
 | R1 | done | `notify_guest_mapping` all page sizes, block imports, `guest_buffer_for` |
 | F2/F3/F5 | shared fork | unchanged by this work (tracked upstream) |
-| F4 | partial | the drawable is fetched on the acquire thread, so the RSX thread no longer waits on `nextDrawable`; the output pass still runs there (R6); readback waits are A1-tracked |
+| F4 | done | all four waits of the review are off the RSX thread's critical path: `nextDrawable` is the presenter's acquire thread (P1), the output pass and the present run on the present thread (R6), readbacks and labels await only their own commit (A1), and the present-queue back pressure is bounded at 500 ms — past it the oldest queued flip is dropped and counted rather than blocking the flip.  What remains is `begin_frame`'s wait for its own slot, which the frame ring cannot avoid |
 | L4 | done | main-thread writes, balanced retain/release, and the published size is now read: a drawable whose texture does not match the applied size is skipped instead of presented at the old extent |
 | L6 | done | `MTLDevice.cpp:126` releases device, queue, compiler, serializer, archive |
 | L7 | done | empty-heap retirement `MTLResourceManager.cpp:252` |
@@ -423,11 +423,11 @@ Each row was re-read in the current tree.  `file:line` is the evidence.
 | H3 | partial | design docs exist under `docs/research/metal4/` |
 | H4 | done | dial, mapping, surface and texture tests plus the format round-trip table (`rpcs3/tests/test_rsx_metal4_format_roundtrip.cpp`) |
 | R6 | done | `present_frame` commits the scene and queues a `mtl::present_request`; the present worker acquires, composes and presents on its own recorder and heap.  The flip waits for its own composition, not for a drawable: see §5c |
-| R8 | in progress | extracted: `MTLFrameResources.h`, `MTLDiagnosticState.h` (state only), `MTLFrameCapture.h/.cpp` (readback), `MTLCapture.h/.cpp` (window, arming, watchdog, witness, tape, frame targets), `MTLPresentFrame.cpp` (the flip and its composition), `MTLFlushQueue.h` (the shared deferred flush queue), `MTLSync.cpp` (labels, semaphores, local tasks, faults, write barrier), `MTLDraw.cpp` (the draw path with the diagnostics it carries) and `MTLWindowDiagnostics.h` (the window state the draw path and the frame lifecycle share).  `MTLGSRender.cpp` is 2029 lines, down from 9524.  Left: the prepare/emit division *inside* the draw unit, which is R3 step 2 and a logic-carrying restructure, not a move |
+| R8 | done | the four units the review names exist: `MTLDrawPrepare.cpp` (the prepare phase of `end_draw` and its helpers), `MTLDrawEmit.cpp` (encoding the draws and subranges of `emit_geometry`), `MTLPresentFrame.cpp` and `MTLSync.cpp`, plus `MTLFrameResources.h`, `MTLDiagnosticState.h`, `MTLFrameCapture.h/.cpp`, `MTLCapture.h/.cpp`, `MTLFlushQueue.h` and `MTLWindowDiagnostics.h`.  `MTLGSRender.cpp` is 2029 lines, down from 9524.  The reordering that turns the prepare half into R3's prepare is R3 step 2 and stays open there |
 | §10 | done (config only) | settings added and read; frames-in-flight is live through `active_frame_slot_count()`; only invariance has a Qt widget |
 | §8.6 | done | budget = setting or `recommendedMaxWorkingSetSize`, `memory_load_severity()`, a throttled per-flip reclaim (sections at severe, held objects at moderate) and `currentAllocatedSize` in the stats line |
 | R1 timeline | done (ZCULL included) | slot idleness and waits are on the shared event, and the ZCULL gate now accepts `signaled_value() >= end_value`; the feedback count stays as a fallback |
-| R2 lifetime | foundation | releases are stamped with the open commit value and collected when the timeline passes it, with the recording-slot list kept for pre-first-commit objects |
+| R2 lifetime | done | one rule: a release is stamped with the value of the commit that is recording and freed when the completion timeline passes it.  The slot lists are gone (`m_deferred`, `quarantine`, `drain_quarantine`); an object retired while no commit is open cannot be named by one already recorded, so it is freed at once |
 | R1-window lifetime | done | borrowed imports are retained by the buffer handle and dropped imports are deferred, not released in place; cached label pages leave with a replaced block; the per-page label import prefers a block import created after the remap |
 | C27 classifier | done | transient markers decide soft/hard (a plain `error: ` no longer latches), backoff is 50/100/200 ms |
 | vm mapping hook | done | one atomic load when no handler is installed; install/clear is ordered against the mapping thread |
@@ -532,6 +532,14 @@ acquire and the output pass — from that thread.
    `diagnostic_reset_frame_state`, `diagnostic_census_report`,
    `mtl::capture::reset_window_budgets`) are the only exports; the budgets have
    one owner again, in the unit whose readers they all are.
+   That unit is now split the way the review's R8 asks: `MTLDrawPrepare.cpp`
+   holds `end_draw` with the 39 helpers only it uses (the pipeline key, the
+   census, the patch/pixel probes, the state dump) and `MTLDrawEmit.cpp` holds
+   `emit_geometry` with the 24 helpers only it uses (the draw command visitor,
+   the strip/list writers, the provenance and frozen-constant instruments).
+   The two halves share no helper; the three window counters both touch
+   (`diagnostic_capture_index_dumps`, `diagnostic_capture_vertex_dumps` and the
+   frame-target table) moved to `MTLWindowDiagnostics.h`.
 6. **`MTLWindowDiagnostics.h` — the window state both halves touch.**  The
    sampled-image ledger and its dump budget, the feedback witness accessors and
    `sampled_guest_range` are inline here, because the draw path fills them while
@@ -541,27 +549,34 @@ acquire and the output pass — from that thread.
 
 `MTLGSRender.cpp` is 2029 lines, down from 9524.  Every moved function is
 syntax-checked in its new unit, and each is defined in exactly one TU (checked
-by name across the directory).  The moved block keeps the release-excision
+by name across the directory).  The same pass closed two behavioural items:
+`resource_manager` retires on the commit value alone (R2 — the slot lists,
+`quarantine` and `drain_quarantine` are gone, and an object retired with no
+commit open is freed at once), and the present queue's back pressure is bounded
+(F4 — 500 ms, then the oldest queued flip is dropped and counted, so the flip
+can no longer wait on the display indefinitely).  The moved block keeps the release-excision
 shape it had in the draw unit: the window arming, the pending flag, the
 watchdog, the freeze-present arm, `active()` and the whole pixel tape sit under
 `#if MTL_DEBUG_LOGS`, so `apply` deletes them with their call sites.
 `.metal4-release-scrub.py check` reports 33 residuals, all in declarations and
 comments of units split in earlier passes (`MTLFrameCapture.*`,
 `MTLDiagnosticState.h`, `MTLStats.cpp`, `MTLCapture.h`, `MTLPresentFrame.cpp`)
-— there are none in `MTLDraw.cpp` or `MTLWindowDiagnostics.h`.  The headers need their diagnostic declarations
+— there are none in `MTLDrawPrepare.cpp`, `MTLDrawEmit.cpp` or
+`MTLWindowDiagnostics.h`.  The headers need their diagnostic declarations
 marked before a release build can pass the gate; that is separate from R8 and
 is recorded in §5.
 
-### Pending in R8
+### Pending after R8
 
-1. The inside of `MTLDraw.cpp`: the prepare half of `end_draw` and the guest
-   reads of `emit_geometry`.  The file split landed, but this one is not a move:
-   the two halves share the draw clause's state through locals, and the helper
-   cluster (`draw_command_visitor`, `vertex_input_state`, the strip/list
-   writers, the diagnostics budgets) is used by both, so the split needs a
-   draw-state struct first.  That is R3 step 2, and it changes behaviour (a
-   guest read that currently happens inside the pass happens before it), so it
-   cannot be done as a byte-identical move.
+1. **R3 step 2 — the prepare/emit reordering.**  The files are split; what is
+   left is moving the vertex/constant staging out of `MTLDrawEmit.cpp` and into
+   `MTLDrawPrepare.cpp`, so no guest read happens while an encoder is open.  It
+   is not a move: `emit_geometry` resolves `vertex_state` through
+   `execute_pipeline_dependencies`, which both updates CPU state and encodes GPU
+   work in subdraw order, so hoisting the staging without reordering that work
+   needs the dependency update split into its two halves.  Every guest range is
+   already pre-invalidated in `end_draw` (F6), so a read cannot fault today; the
+   remaining gain is overlap, and `pass_restarts` is the measure.
 2. The remaining in-pass CPU work is the vertex/constant ring fill; F6 already
    resolves and invalidates every enabled vertex array's own span before the
    pass opens, so the read is safe and only the restart cost remains.

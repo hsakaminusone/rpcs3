@@ -184,24 +184,18 @@ namespace mtl
 		u32 frame_slot() const { return m_frame_slot; }
 		bool is_frame_complete(u64 serial, u32 slot) const;
 
-		// A slot whose commit never reported its feedback still owns a deferred
-		// list, and the GPU may still read those objects.  Move the list aside and
-		// release it only when the ring is idle, which is the first moment nothing
-		// can reference it (DEVIATIONS-SYNC.md, SY2).
-		void quarantine(u32 index);
-		void drain_quarantine();
-
 		// Deferred release (HLD-02 I7).  A Metal 4 command buffer holds no strong
 		// reference, so an object must survive until every commit that can reference
-		// it has signalled.  With a commit value published (R2), the release is
-		// stamped with the value of the commit that is recording and freed when the
-		// completion timeline reaches it.  Before the recorder publishes one, the
-		// release falls back to the recording frame slot, which is the older rule.
+		// it has signalled.  The release is stamped with the value of the commit
+		// that is recording and freed when the completion timeline reaches it (R2).
+		// There is no slot list and no second rule: an object retired while no
+		// commit is open cannot be named by one that was already recorded, so it is
+		// freed at once.
 		void defer_release(MTL::Allocation* allocation);
 
-		// The value the commit that is recording will signal (R2).  Zero until the
-		// recorder has committed once, which keeps the slot fallback for objects
-		// created before the first commit.
+		// The value the commit that is recording will signal (R2).  Zero means the
+		// recorder has not opened a frame, so nothing in flight can reference an
+		// object created now.
 		void set_open_commit_value(u64 value) { m_open_commit_value = value; }
 
 		// Release every queued object whose stamp the completion timeline has
@@ -222,7 +216,9 @@ namespace mtl
 		};
 
 		void track(MTL::Allocation* allocation, heap_pool& pool, u32 block, u64 offset, u64 size);
-		void release_list(std::vector<MTL::Allocation*>& list);
+		// Return the span to its pool, drop the residency entry and release the
+		// object.  The one place a diagnostic or retired allocation leaves.
+		void retire(MTL::Allocation* allocation);
 		void check_residency(MTL::Heap* heap);
 
 		MTL::Device* m_device = nullptr;
@@ -257,9 +253,6 @@ namespace mtl
 		// allocation path but depends only on these two values.
 		std::map<std::pair<u64, u64>, MTL::SizeAndAlign> m_buffer_size_align;
 		std::unordered_map<MTL::Allocation*, allocation_span> m_spans;
-		// The slot fallback for a release queued before the first commit.
-		std::vector<std::vector<MTL::Allocation*>> m_deferred;
-		std::vector<MTL::Allocation*> m_quarantine;
 
 		// R2: the commit-value queue.  Each entry names the completion value the
 		// object was last visible to, and is freed once the timeline reaches it.

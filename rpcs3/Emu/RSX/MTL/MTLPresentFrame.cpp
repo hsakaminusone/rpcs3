@@ -1180,9 +1180,32 @@ namespace mtl
 		// The queue is the back pressure: two requests, one composing and one
 		// waiting.  A full queue means the present side is behind, and the RSX
 		// thread waits here rather than on the display.
+		//
+		// F4: the wait is bounded.  A present side that stops draining (a hidden
+		// layer, a stalled drawable, a lost device) must not hold the RSX thread
+		// for the rest of the run, so past the bound the oldest queued request is
+		// dropped and the newest composition wins.  The dropped flip is a display
+		// frame the user does not see; the emulated frame itself was already
+		// delivered and its buffer accounting is unchanged.
 		{
+			constexpr auto present_back_pressure_timeout = std::chrono::milliseconds(500);
 			std::unique_lock lock(m_present_mutex);
-			m_present_space.wait(lock, [this] { return m_present_quit || m_present_queue.size() < 2; });
+
+			if (!m_present_space.wait_for(lock, present_back_pressure_timeout,
+				[this] { return m_present_quit || m_present_queue.size() < 2; }))
+			{
+				m_present_queue.pop_front();
+				const u64 dropped = m_present_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+
+				// One notice per run: a present side that is this far behind is a
+				// finding, and one line per dropped flip would be a log storm.
+				if (dropped == 1)
+				{
+					MTL_NOTE(2, "Metal 4: present side is %llu ms behind; the oldest queued flip is dropped",
+						static_cast<unsigned long long>(present_back_pressure_timeout.count()));
+				}
+			}
+
 			m_present_queue.push_back(std::make_unique<mtl::present_request>(std::move(request)));
 			++m_present_queued;
 		}

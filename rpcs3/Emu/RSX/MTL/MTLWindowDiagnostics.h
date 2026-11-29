@@ -15,6 +15,8 @@
 
 #include <algorithm>
 
+#if MTL_DEBUG_LOGS
+
 namespace mtl
 {
 	// The guest bytes an RSX texture can sample.  The footprint is the texture's
@@ -72,6 +74,14 @@ namespace mtl
 
 	inline const void* diagnostic_capture_images[diagnostic_capture_image_limit] = {};
 	inline u32 diagnostic_capture_image_count = 0;
+
+	// TODO(excise): level 5; the captured subdraws whose index array and vertex
+	// stream were dumped.  A window covers whole frames, so these budgets stop
+	// one frame from spending the window on its background.  The prepare half
+	// spends the index budget, the emit half the vertex one, and the capture
+	// arming clears both, so the counters live here.
+	inline u32 diagnostic_capture_index_dumps = 0;
+	inline u32 diagnostic_capture_vertex_dumps = 0;
 	inline u32 diagnostic_window_dump_frames = 0;
 	inline u32 diagnostic_frame_dump_images = 0;
 	inline u32 diagnostic_run_dump_images = 0;
@@ -123,6 +133,16 @@ namespace mtl
 		diagnostic_run_dump_images++;
 	}
 
+	// TODO(excise): level 5; the colour targets a frame writes, with the draw
+	// and world-draw counts per target.  A world that keys to a different target
+	// or format than the lit geometry is a per-target defect, and this tally is
+	// the frame-level form of the per-draw `world draw` line.  The table lives in
+	// MTLCapture.cpp: the flip resets it, the prepare half counts draws in it and
+	// the emit half adds the world draws, so it is shared state, not a copy.
+	using diagnostic_target_tally = mtl::capture::target_tally;
+	inline mtl::capture::frame_target_table& diagnostic_frame_targets = mtl::capture::frame_targets();
+	inline u32& diagnostic_frame_target_count = mtl::capture::frame_target_count();
+
 	// TODO(excise): level 5; the feedback witness.  The tally and the binding
 	// table live in MTLCapture.cpp, because the flip resets them and the draw
 	// path fills them.  These are its accessors, not copies: every use site
@@ -139,5 +159,7 @@ namespace mtl
 	void diagnostic_reset_frame_state();
 	void diagnostic_census_report();
 }
+
+#endif // MTL_DEBUG_LOGS
 
 #endif // RSX_ENABLE_METAL4
