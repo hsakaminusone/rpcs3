@@ -1056,6 +1056,21 @@ QString emu_settings::GetLocalizedSetting(const QString& original, emu_settings_
 		case video_renderer::metal: return tr("Metal (experimental)", "Video renderer");
 		}
 		break;
+	case emu_settings_type::MetalMathMode:
+		switch (static_cast<metal_math_mode>(index))
+		{
+		case metal_math_mode::relaxed: return tr("Relaxed + Guards", "Metal shader math mode");
+		case metal_math_mode::fast: return tr("Fast", "Metal shader math mode");
+		case metal_math_mode::safe: return tr("Safe", "Metal shader math mode");
+		}
+		break;
+	case emu_settings_type::MetalInterpreterMode:
+		switch (static_cast<metal_interpreter_mode>(index))
+		{
+		case metal_interpreter_mode::hybrid: return tr("Hybrid (non-blocking)", "Metal interpreter mode");
+		case metal_interpreter_mode::off: return tr("Off", "Metal interpreter mode");
+		}
+		break;
 	case emu_settings_type::ShaderMode:
 		switch (static_cast<shader_mode>(index))
 		{
