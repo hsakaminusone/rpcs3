@@ -15,6 +15,30 @@ namespace rsx
 
 	namespace helpers = rsx::texture_cache_helpers;
 
+	namespace
+	{
+		// F6: whether a guest range covers whole host pages.  Locking a section
+		// that does not takes the neighbouring guest data in the same host page
+		// with it, which on Apple's 16 KB pages is the common case for a 4 KB
+		// guest texture unit: the neighbour's access faults on a page the section
+		// holds, and the flush that follows ends whatever pass is open.  Such a
+		// section is verified by hash at bind time instead, which is the strategy
+		// a sub-page section already uses (section_protection_strategy::hash).
+		bool covers_host_pages(const address_range32& range)
+		{
+			if (!range.valid())
+			{
+				return false;
+			}
+
+			const u64 page = static_cast<u64>(utils::get_page_size());
+			const u64 start = range.start;
+			const u64 end = static_cast<u64>(range.end) + 1;
+
+			return (start % page) == 0 && (end % page) == 0;
+		}
+	}
+
 	void buffered_section::init_lockable_range(const address_range32& range)
 	{
 		locked_range = range.to_page_range();
@@ -37,7 +61,7 @@ namespace rsx
 
 		init_lockable_range(cpu_range);
 
-		if (memory_range.length() < min_lockable_data_size)
+		if (memory_range.length() < min_lockable_data_size || !covers_host_pages(memory_range))
 		{
 			protection_strat = section_protection_strategy::hash;
 			mem_hash = 0;
