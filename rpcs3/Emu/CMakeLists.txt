@@ -731,6 +731,8 @@ if(TARGET 3rdparty_metal)
         RSX/MTL/MTLGSRender.cpp
         RSX/MTL/MTLFrameCapture.cpp
         RSX/MTL/MTLCapture.cpp
+        RSX/MTL/MTLPresentFrame.cpp
+        RSX/MTL/MTLSync.cpp
         RSX/MTL/MTLShader.cpp
         RSX/MTL/MTLProgramPipeline.cpp
         RSX/MTL/MTLVertexProgram.cpp

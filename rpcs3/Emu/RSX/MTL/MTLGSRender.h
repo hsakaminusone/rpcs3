@@ -97,13 +97,14 @@ namespace mtl
 	private:
 		// The resource layer, the command recorder, the surface store, the pass the
 		// attachments belong to, the built-in fill, the presenter and the draw path.
-		// Defined in the .cpp.
+		// Defined in MTLFrameResources.h.
 		struct frame_resources;
 		struct present_resources;
 
 		// The deferred flush queue.  It is not part of the frame resources, because
-		// a request outlives the frame that is open when it arrives.  Defined in
-		// the .cpp, so the header stays free of the RSX texture-cache headers.
+		// a request outlives the frame that is open when it arrives, and it is
+		// touched by the draw path (posts) and the sync path (drains), so its
+		// definition lives in MTLFlushQueue.h.
 		struct flush_queue;
 
 		// Open the frame's command buffer on the next ring slot.  Called once per
@@ -130,6 +131,7 @@ namespace mtl
 		// the composition and presents it.  The queue holds two requests, one being
 		// composed and one waiting, so the RSX thread blocks only when both are
 		// taken.  With `metal_present_thread` off the request is composed inline.
+		// The present half itself is defined in MTLPresentFrame.cpp.
 		void present_worker();
 		void present_drain();
 

@@ -22,7 +22,8 @@ namespace mtl
 	inline u32 diagnostic_current_draw = 0;
 	inline u32 diagnostic_global_draw_id = 0;
 
-	// The present-gap watchdog's last stamped state.
+	// The present-gap watchdog's clock and last stamped state.
+	inline std::atomic<u64> diagnostic_watchdog_last_flip{0};
 	inline std::atomic<bool> diagnostic_watchdog_gap{false};
 	inline std::atomic<u32> diagnostic_watchdog_present{0};
 	inline std::atomic<u32> diagnostic_watchdog_frame{0};

@@ -8,9 +8,14 @@
 #include "MTLDiagnosticState.h"
 #include "MTLInstrumentation.h"
 #include "MTLResourceManager.h"
+#include "Emu/RSX/Program/ProgramStateCache.h"
 #include "util/asm.hpp"
+#include "util/logs.hpp"
 
+#include <chrono>
+#include <cstdio>
 #include <filesystem>
+#include <thread>
 
 namespace mtl::capture
 {
@@ -29,10 +34,71 @@ namespace mtl::capture
 		u32 g_feedback_binding_count = 0;
 		feedback_binding_table g_feedback_bindings{};
 
+#if MTL_DEBUG_LOGS
 		bool g_tape_frozen = false;
+#endif // MTL_DEBUG_LOGS
 
 		frame_target_table g_frame_targets{};
 		u32 g_frame_target_count = 0;
+
+#if MTL_DEBUG_LOGS
+		// The arming flag's companion: set where a window is opened, cleared by the
+		// flip that dumps the rings.  The gap between the two is what lets a window
+		// armed in the draw path still write the frames before the trigger.
+		bool g_dump_pending = false;
+
+		// One window per scene class, not one window per run.  The car and its
+		// reflection unit only exist once a scene has a car, so a wall-clock window
+		// that fires on the title screen would spend the run's only window before
+		// the car is drawn.  The gap stops a window from chaining inside one screen
+		// while still allowing car select, the race start and a later race frame to
+		// be captured separately.
+		constexpr u32 window_limit = 5;
+		constexpr u64 window_gap_frames = 1200;
+		u32 g_windows = 0;
+		u64 g_gap_until = 0;
+
+		// The present-gap watchdog's thread.  The counters it reports are shared
+		// state in MTLDiagnosticState.h, stamped by the flip.
+		std::thread g_watchdog;
+		atomic_t<bool> g_watchdog_stop{false};
+
+		void watchdog_main()
+		{
+			while (!g_watchdog_stop)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
+				const u64 last = mtl::diagnostic_watchdog_last_flip.load();
+				const u64 now = probe::now_ns();
+
+				if (!last || now <= last)
+				{
+					continue;
+				}
+
+				const u64 gap = now - last;
+
+				if (gap < 1'000'000'000ull)
+				{
+					continue;
+				}
+
+				// Report once per gap, at five seconds: a long shader link or a slow
+				// load is not a hang, and repeating the line every quarter second
+				// would bury the rest of the log.
+				if (gap >= 5'000'000'000ull && !mtl::diagnostic_watchdog_gap.exchange(true))
+				{
+					rsx_log.error("Metal 4: watchdog, no present for %.3f s, present %u, frame %u, slot %u, draw %u",
+						static_cast<f64>(gap) / 1e9,
+						mtl::diagnostic_watchdog_present.load(),
+						mtl::diagnostic_watchdog_frame.load(),
+						mtl::diagnostic_watchdog_slot.load(),
+						mtl::diagnostic_watchdog_draw.load());
+				}
+			}
+		}
+#endif // MTL_DEBUG_LOGS
 	}
 
 	frame_target_table& frame_targets()
@@ -45,6 +111,7 @@ namespace mtl::capture
 		return g_frame_target_count;
 	}
 
+#if MTL_DEBUG_LOGS
 	bool freeze_present_armed()
 	{
 		static const bool armed = probe::variant("freeze-present") ||
@@ -63,11 +130,49 @@ namespace mtl::capture
 
 		return value;
 	}
+#endif // MTL_DEBUG_LOGS
 
+#if MTL_DEBUG_LOGS
 	bool& tape_frozen()
 	{
 		return g_tape_frozen;
 	}
+
+#if MTL_DEBUG_LOGS
+	bool& dump_pending()
+	{
+		return g_dump_pending;
+	}
+
+	void watchdog_start()
+	{
+		if (g_watchdog.joinable())
+		{
+			return;
+		}
+
+		g_watchdog_stop = false;
+		mtl::diagnostic_watchdog_gap = false;
+		mtl::diagnostic_watchdog_last_flip = probe::now_ns();
+		g_watchdog = std::thread(watchdog_main);
+	}
+
+	void watchdog_finish()
+	{
+		if (!g_watchdog.joinable())
+		{
+			return;
+		}
+
+		g_watchdog_stop = true;
+		g_watchdog.join();
+	}
+
+	void watchdog_stamp()
+	{
+		mtl::diagnostic_watchdog_last_flip = probe::now_ns();
+	}
+#endif // MTL_DEBUG_LOGS
 
 	void tape_freeze()
 	{
@@ -80,6 +185,7 @@ namespace mtl::capture
 		MTL_NOTE(2, "Metal 4: pixel tape frozen at frame %llu, depth %u",
 			static_cast<unsigned long long>(mtl::diagnostic_frame_index), probe::tape_depth());
 	}
+#endif // MTL_DEBUG_LOGS
 
 	u32& black_count()
 	{
@@ -121,11 +227,75 @@ namespace mtl::capture
 		return g_snapshot_end;
 	}
 
+#if MTL_DEBUG_LOGS
 	bool active()
 	{
 		return probe::at_least(5) && mtl::diagnostic_frame_index <= g_last_frame;
 	}
+#endif // MTL_DEBUG_LOGS
 
+#if MTL_DEBUG_LOGS
+	// Every F12 press is a manual sample.  The first press opens the window; a
+	// press while it is open *extends* it to `press + capture_frame_count`
+	// instead of starting a second dump, so a burst of presses produces one
+	// continuous capture with a marker per press and no duplicated snapshot.
+	bool arm_window(const char* reason, bool manual)
+	{
+		if (!probe::at_least(5))
+		{
+			return false;
+		}
+
+		if (!manual && ((g_windows >= window_limit) ||
+			(mtl::diagnostic_frame_index <= g_last_frame) ||
+			(mtl::diagnostic_frame_index < g_gap_until)))
+		{
+			return false;
+		}
+
+		const u64 first_frame = mtl::diagnostic_frame_index + (manual ? 1u : 0u);
+		const u64 last_frame = first_frame + probe::capture_frame_count() - 1;
+
+		if (g_armed)
+		{
+			// A press inside the window is the user pointing again.  Extend the
+			// window, give this press its own sampled-image budget, and leave the
+			// ring history alone: it is already being written frame by frame.
+			if (last_frame > g_last_frame)
+			{
+				g_last_frame = last_frame;
+			}
+
+			reset_window_budgets();
+			g_snapshot_end = mtl::diagnostic_present_index + probe::capture_frame_count();
+
+			MTL_NOTE(2, "Metal 4: probe capture press %s at frame %llu, extended to %llu, %.3f s",
+				reason, static_cast<unsigned long long>(mtl::diagnostic_frame_index),
+				static_cast<unsigned long long>(g_last_frame), probe::elapsed_seconds());
+			return true;
+		}
+
+		g_last_frame = last_frame;
+		g_gap_until = g_last_frame + window_gap_frames;
+		g_armed = true;
+		g_dump_pending = true;
+		++g_windows;
+		rsx::diagnostic_capture_window() = true;
+		reset_window_budgets();
+		tape_freeze();
+		g_snapshot_end = mtl::diagnostic_present_index + probe::capture_frame_count();
+
+		MTL_NOTE(2, "Metal 4: probe capture %u armed by %s at frame %llu, window %llu..%llu, %.3f s",
+			g_windows, reason,
+			static_cast<unsigned long long>(mtl::diagnostic_frame_index),
+			static_cast<unsigned long long>(first_frame),
+			static_cast<unsigned long long>(g_last_frame),
+			probe::elapsed_seconds());
+		return true;
+	}
+#endif // MTL_DEBUG_LOGS
+
+#if MTL_DEBUG_LOGS
 	// The rolling pixel tape (MTL_PROBE_TAPE) and the flush that reads it back.
 	// It lives here with the window because the freeze above and the flush below
 	// are two halves of one ring: a capture key stops the writes, the flip drains
@@ -704,6 +874,7 @@ namespace mtl::capture
 			diagnostic_tape_dumps, static_cast<unsigned long long>(diagnostic_tape_bytes),
 			static_cast<unsigned long long>(diagnostic_tape_allocated));
 	}
+#endif // MTL_DEBUG_LOGS
 }
 
 #endif // RSX_ENABLE_METAL4

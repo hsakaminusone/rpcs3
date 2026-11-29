@@ -231,21 +231,30 @@ registered in `rpcs3/Emu/CMakeLists.txt`.  `MTLGSRender.cpp` lost 213 lines and
 no longer carries the readback code; the declaration left
 `MTLDiagnosticState.h`, which is state only again.
 
-**Remaining, in the order the plan needs them.**
+**Landed since (2026-11-29).**
 
-1. `MTLCapture.cpp` — the capture/probe cluster still file-local to
-   `MTLGSRender.cpp`: `diagnostic_capture_active`, `diagnostic_try_arm_capture`,
-   `diagnostic_tape_copy`, `diagnostic_tape_freeze`, `diagnostic_frame_targets`,
-   `diagnostic_black_count` and the feedback witness.  Present needs all of them,
-   which is why the present TU is still blocked (see R6).
-2. `MTLPresentFrame.cpp` — present (R6 step 2).
-3. `MTLDrawPrepare.cpp` — the prepare half of `end_draw` and the guest reads of
-   `emit_geometry` (R3 step 2).
-4. `MTLDrawEmit.cpp` — encoding the draw and the subranges.
-5. `MTLSync.cpp` — labels, semaphores, `sync_label`, local tasks, access
-   violations.
+1. `MTLCapture.cpp` — the arming policy (`arm_window`), the pending-dump flag,
+   the window's `last_frame`/`armed`/`snapshot_end` and the present-gap watchdog.
+   The per-window probe budgets stay in the draw unit; arming clears them
+   through `reset_window_budgets()`, defined there, so there is still one copy
+   of every counter.
+2. `MTLPresentFrame.cpp` — `get_present_source`, the freeze-present arm, the
+   flip, the present thread and its drain, the composition and `post_present`.
+3. `MTLFlushQueue.h` — the deferred flush queue's definition, shared by the draw
+   path (posts) and the sync path (drains).
+4. `MTLSync.cpp` — labels, semaphores, `sync_label`, `release_GCM_label`, local
+   tasks, `write_barrier`, access violations.
 
-Each is one commit with no logic change, so `git log -L` survives.
+`MTLGSRender.cpp`: 9524 -> 7574 lines.
+
+**Remaining.**
+
+1. `MTLDrawPrepare.cpp` / `MTLDrawEmit.cpp` — the prepare half of `end_draw` and
+   the guest reads of `emit_geometry` (R3 step 2), then the encoding.  This is
+   the one item that is not a pure move: the two halves share the draw clause's
+   state through locals and the helper cluster is used by both, so a draw-state
+   struct has to exist first.  It changes when a guest read happens, so it is
+   verified by `pass_restarts` in a run, not by a diff.
 
 ---
 

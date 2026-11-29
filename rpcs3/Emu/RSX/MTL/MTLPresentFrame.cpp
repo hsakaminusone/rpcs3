@@ -1,0 +1,1437 @@
+// R8: the flip.  The present side was the last block of MTLGSRender.cpp; it is
+// its own unit because a flip is one thing: resolve the guest display buffer,
+// hand a composition request to the present thread, and retire the frame.  The
+// capture window, the tape and the witness it reads live in MTLCapture.cpp, so
+// this file has no state of its own.
+#include "MTLDevice.h"
+
+#include "MTLGSRender.h"
+
+#include "MTLBarrier.h"
+#include "MTLCapture.h"
+#include "MTLDiagnosticState.h"
+#include "MTLFrameCapture.h"
+#include "MTLFrameResources.h"
+#include "MTLPresent.h"
+#include "MTLProgramPipeline.h"
+#include "MTLStats.h"
+#include "MTLSurfaceCache.h"
+#include "MTLTextureCache.h"
+
+#include "Emu/RSX/Core/RSXProducerOrigin.h"
+#include "Emu/RSX/GSFrameBase.h"
+#include "Emu/RSX/NV47/HW/context_accessors.define.h"
+#include "Emu/RSX/Overlays/overlay_debug_overlay.h"
+#include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
+#include "Emu/system_config.h"
+#include "util/logs.hpp"
+#include "util/video_provider.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <mutex>
+#include <string>
+
+// The two media-capture triggers are owned by the Qt side and the shared report
+// path (RSXThread.cpp:43, VKPresent.cpp:16).
+extern atomic_t<bool> g_user_asked_for_screenshot;
+extern atomic_t<recording_mode> g_recording_mode;
+
+#ifdef RSX_ENABLE_METAL4
+
+namespace mtl
+{
+	// The capture unit owns the window, the tape and the witness; the flip calls
+	// them by their unqualified names, as the draw path does, so this unit is the
+	// old block moved and not a rewrite.
+	using namespace mtl::capture;
+
+#if MTL_DEBUG_LOGS
+	namespace
+	{
+		bool diagnostic_capture_active()
+		{
+			return mtl::capture::active();
+		}
+
+		bool& diagnostic_capture_armed = mtl::capture::armed();
+		u64& diagnostic_snapshot_extend_present = mtl::capture::snapshot_end();
+		u32& diagnostic_black_count = mtl::capture::black_count();
+		u32& diagnostic_feedback_live = mtl::capture::feedback_live();
+		u32& diagnostic_feedback_copy = mtl::capture::feedback_copy();
+		u32& diagnostic_feedback_binding_count = mtl::capture::feedback_binding_count();
+		mtl::capture::frame_target_table& diagnostic_frame_targets = mtl::capture::frame_targets();
+		u32& diagnostic_frame_target_count = mtl::capture::frame_target_count();
+	}
+#endif // MTL_DEBUG_LOGS
+
+	// The freeze-present arm is the flip's own probe: it latches the source the
+	// compose would sample, so it moves with the flip.
+	namespace
+	{
+		// EXCISE-BEGIN freeze-present
+		// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-present[=<frames>].  A capture
+		// window latches the present source into a private texture and the compose and
+		// upscaler then draw that copy for the next <frames> presents (default 120, two
+		// seconds at 60 Hz).  The world keeps rendering; only what reaches the screen is
+		// held.  If the screen still alternates while the source is constant, the
+		// defect is in the output chain (H6); if it becomes a steady image, the world
+		// source is what alternates.  The automatic present/upscaled dumps are skipped
+		// while the arm is on, because they would show the live source and contradict
+		// the screen the run is judging.
+		present_source freeze_present_source(resource_manager& resources, command_recorder& recorder,
+			const present_source& source, bool capture_opened)
+		{
+			static MTL::Texture* s_held = nullptr;
+			static u32 s_width = 0;
+			static u32 s_height = 0;
+			static MTL::PixelFormat s_format = MTL::PixelFormat::PixelFormatInvalid;
+			static u32 s_remaining = 0;
+			static u64 s_latches = 0;
+
+			if (!source.image || !source.width || !source.height)
+			{
+				return source;
+			}
+
+			if (!s_remaining && !capture_opened)
+			{
+				return source;
+			}
+
+			if (!s_held || s_width != source.width || s_height != source.height ||
+				s_format != source.image->pixelFormat())
+			{
+				if (s_held)
+				{
+					resources.defer_release(s_held);
+					s_held = nullptr;
+				}
+
+				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
+				descriptor->setTextureType(MTL::TextureType2D);
+				descriptor->setPixelFormat(source.image->pixelFormat());
+				descriptor->setWidth(source.width);
+				descriptor->setHeight(source.height);
+				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+				s_held = resources.new_texture(descriptor, MTL::StorageModePrivate);
+				descriptor->release();
+
+				if (!s_held)
+				{
+					s_remaining = 0;
+					return source;
+				}
+
+				resources.make_persistent(s_held);
+				s_width = source.width;
+				s_height = source.height;
+				s_format = source.image->pixelFormat();
+			}
+
+			if (!s_remaining)
+			{
+				// Latch this frame's source; the hold begins with the identical copy.
+				MTL4::ComputeCommandEncoder* encoder = recorder.open_compute();
+
+				if (!encoder)
+				{
+					return source;
+				}
+
+				emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+				encoder->copyFromTexture(source.image, 0, 0, MTL::Origin::Make(0, 0, 0),
+					MTL::Size::Make(source.width, source.height, 1),
+					s_held, 0, 0, MTL::Origin::Make(0, 0, 0));
+				recorder.close_encoder();
+
+				s_remaining = freeze_present_hold_frames();
+				++s_latches;
+
+				MTL_NOTE(5, "Metal 4: freeze present latch %llu, frame %llu, %ux%u fmt 0x%x, holding %u presents",
+					static_cast<unsigned long long>(s_latches),
+					static_cast<unsigned long long>(diagnostic_frame_index),
+					source.width, source.height, static_cast<u32>(s_format), s_remaining);
+			}
+			else
+			{
+				--s_remaining;
+			}
+
+			present_source held = source;
+			held.image = s_held;
+			return held;
+		}
+		// EXCISE-END freeze-present
+	}
+
+	// Resolve the image that carries the RSX output.  A surface at the display
+	// address wins, then a texture the cache already holds, then a copy of the guest
+	// bytes.  `width` and `height` come back as the image's own extent.
+	void MTLGSRender::get_present_source(u32 address, u32& width, u32& height, u32 pitch, u32 format, u8 eye,
+		MTL::Texture*& image)
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "present/source");
+		auto& resources = *m_frame_resources;
+
+		// The display format is a GCM texture format throughout: the AV configuration
+		// reports it that way (rsx_utils.cpp:151), the image lookup and the pixel
+		// format below take it that way, and the Vulkan present path hands it to this
+		// same overload (VKPresent.cpp:314).  The surface-colour overload rejects it
+		// ("Invalid color format 0x85" for CELL_GCM_TEXTURE_A8R8G8B8) and the throw
+		// ends the RSX thread.
+		const u32 format_bpp = rsx::get_format_block_size_in_bytes(format);
+
+		// The format the display expects for this buffer.  The surface and cache
+		// paths below can resolve an image that was rendered in a different format
+		// ("some devs are creative", VKPresent.cpp:404-430); the correction brings
+		// it to this one before the compose samples it.
+		const MTL::PixelFormat expected_format = mtl::get_texture_format(format, resources.resources.supports_bc_texture_compression());
+		const u32 pixel_size = get_pixel_size(expected_format);
+
+		// The guest bytes are what the display interprets, so the correction is a
+		// bitcast: the same bytes read under the declared pixel format, not a
+		// channel conversion.  Vulkan does the same (VKPresent.cpp:412-421).  A
+		// pair with different texel sizes cannot be bitcast, and is left alone.
+		const auto enforce_display_format = [&](MTL::Texture*& tex)
+		{
+			if (!tex || tex->pixelFormat() == expected_format)
+			{
+				return;
+			}
+
+			const u32 source_size = get_pixel_size(tex->pixelFormat());
+
+			if (!source_size || source_size != pixel_size)
+			{
+				// One report per run: a format pair the display cannot bitcast is a
+				// guest/driver condition, not a per-frame event.
+				static bool bitcast_refused_reported = false;
+
+				if (!bitcast_refused_reported)
+				{
+					bitcast_refused_reported = true;
+					rsx_log.error("Metal 4: display format 0x%x cannot be bitcast from the present source (source %u bytes, expected %u)",
+						format, source_size, pixel_size);
+				}
+
+				return;
+			}
+
+			const u32 convert_width = static_cast<u32>(tex->width());
+			const u32 convert_height = static_cast<u32>(tex->height());
+			MTL::Texture*& convert = m_flip_convert[eye];
+
+			if (!convert || convert->width() != convert_width || convert->height() != convert_height ||
+				convert->pixelFormat() != expected_format)
+			{
+				if (convert)
+				{
+					resources.resources.defer_release(convert);
+					convert = nullptr;
+				}
+
+				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
+				descriptor->setTextureType(MTL::TextureType2D);
+				descriptor->setPixelFormat(expected_format);
+				descriptor->setWidth(convert_width);
+				descriptor->setHeight(convert_height);
+				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+				convert = resources.resources.new_texture(descriptor, MTL::StorageModePrivate);
+				descriptor->release();
+
+				if (!convert)
+				{
+					return;
+				}
+
+				resources.resources.make_persistent(convert);
+			}
+
+			// A texture-to-texture copy would need two pixel formats Metal treats as
+			// compatible, which an arbitrary pair is not.  The bytes go through a
+			// buffer instead, which is a plain memory copy on both sides.
+			const u32 row_pitch = utils::align<u32>(convert_width * pixel_size, 256);
+			MTL::Buffer* staging = resources.resources.new_buffer(
+				static_cast<u64>(row_pitch) * convert_height, MTL::StorageModeShared);
+
+			if (!staging)
+			{
+				return;
+			}
+
+			MTL4::ComputeCommandEncoder* encoder = resources.recorder.open_compute();
+
+			if (!encoder)
+			{
+				resources.resources.defer_release(staging);
+				return;
+			}
+
+			// The source was written by this frame's encoders, so the read takes the
+			// queue form of the edge (HLD-03 §2.1 item 6).
+			emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+
+			encoder->copyFromTexture(tex, 0, 0, MTL::Origin::Make(0, 0, 0),
+				MTL::Size::Make(convert_width, convert_height, 1),
+				staging, 0, row_pitch, row_pitch * convert_height);
+			encoder->copyFromBuffer(staging, 0, row_pitch, row_pitch * convert_height,
+				MTL::Size::Make(convert_width, convert_height, 1),
+				convert, 0, 0, MTL::Origin::Make(0, 0, 0));
+
+			resources.recorder.close_encoder();
+			resources.resources.defer_release(staging);
+
+			tex = convert;
+		};
+
+		const auto overlap_info = resources.cache.get_merged_texture_memory_region(
+			resources.recorder, address, width, height, pitch, format_bpp, rsx::surface_access::transfer_read);
+
+		// The guest can alias a colour range and a depth range.  The overlap list is
+		// ordered by recency, so its last entry may be a depth target that merely
+		// shares the address; presenting it would show depth bits through the
+		// display-format path.  A present reads colour only, so take the newest
+		// section that is not a depth target.  VK takes back() unconditionally
+		// (VKPresent.cpp:329), but its present is known-good on this title, so the
+		// guard stays on the Metal side.
+		const auto section_it = std::find_if(overlap_info.rbegin(), overlap_info.rend(),
+			[](const auto& section) { return section.surface && !section.surface->is_depth_surface(); });
+
+		if (section_it != overlap_info.rend())
+		{
+			const auto& section = *section_it;
+			surface* target = section.surface;
+
+			if (section.base_address >= address)
+			{
+				const u32 surface_width = target->get_surface_width<rsx::surface_metrics::samples>();
+				const u32 surface_height = target->get_surface_height<rsx::surface_metrics::samples>();
+				bool viable = false;
+
+				if (section.base_address == address)
+				{
+					// The surface either fills the buffer or crops into it.
+					viable = (surface_width >= width && surface_height >= height);
+				}
+				else
+				{
+					// The surface sits inside the buffer, so the buffer carries a
+					// border and the insets must be symmetric (GLPresent.cpp:82).
+					const u32 inset_offset = section.base_address - address;
+					const u32 inset_y = inset_offset / pitch;
+					const u32 inset_x = (inset_offset % pitch) / format_bpp;
+
+					viable = ((surface_width + inset_x + inset_x) == width &&
+						(surface_height + inset_y + inset_y) == height);
+				}
+
+				if (viable)
+				{
+					// A transfer access resolves a multisampled surface, so the
+					// present always reads one sample per pixel
+					// (VKRenderTargets.cpp:839).
+					target->memory_barrier(resources.recorder, rsx::surface_access::transfer_read);
+
+					if (texture* output = target->get_surface(rsx::surface_access::transfer_read))
+					{
+						image = output->value();
+
+						// TODO(excise): level 3; per-event trace line.
+						MTL_NOTE(3, "Metal 4: present source from the surface, address 0x%x, %ux%u", address, width, height);
+
+						// A multisampled surface resolves to its sample mosaic, which
+						// holds samples_x*samples_y texels per guest pixel.  The
+						// display wants the averaged pixel, so the present folds the
+						// mosaic into a pixel-sized image (T3).
+						if (target->samples() > 1 && target->resolve_surface)
+						{
+							MTL::Texture*& average = m_present_resolve[eye];
+							const u32 average_w = target->width();
+							const u32 average_h = target->height();
+
+							if (!average || average->width() != average_w || average->height() != average_h ||
+								average->pixelFormat() != image->pixelFormat())
+							{
+								if (average)
+								{
+									resources.resources.defer_release(average);
+									average = nullptr;
+								}
+
+								MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
+								descriptor->setTextureType(MTL::TextureType2D);
+								descriptor->setPixelFormat(image->pixelFormat());
+								descriptor->setWidth(average_w);
+								descriptor->setHeight(average_h);
+								descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
+								average = resources.resources.new_texture(descriptor, MTL::StorageModePrivate);
+								descriptor->release();
+
+								if (average)
+								{
+									resources.resources.make_persistent(average);
+								}
+							}
+
+							if (average)
+							{
+								resources.recorder.average_mosaic(image, average);
+								image = average;
+							}
+						}
+
+						std::tie(width, height) = rsx::apply_resolution_scale<true>(
+							RSX(m_ctx)->resolution_scaling_config, std::min(surface_width, width), std::min(surface_height, height));
+						enforce_display_format(image);
+						return;
+					}
+				}
+			}
+		}
+		else if (auto* cached = resources.textures.find_texture_from_dimensions<true>(address, format);
+			cached && cached->get_raw_texture() && cached->get_raw_texture()->width() >= width &&
+			cached->get_raw_texture()->height() >= height)
+		{
+			// The frame was drawn offscreen or in software and blitted to display.
+			image = cached->get_raw_texture()->value();
+			enforce_display_format(image);
+
+			// TODO(excise): level 3; per-event trace line.
+			MTL_NOTE(3, "Metal 4: present source from the texture cache, address 0x%x", address);
+			return;
+		}
+
+		// TODO(excise): level 3; per-event trace line.
+		MTL_NOTE(3, "Metal 4: flip image was not in the cache, uploading the surface from the CPU (address 0x%x, format 0x%x)", address, format);
+
+		if (!pixel_size || !address || !pitch)
+		{
+			return;
+		}
+
+		// The CPU read below bypasses the cache, so any section that still holds
+		// the real pixels has to reach guest memory first.  Without this the read
+		// sees the bytes from before the last GPU write, which presents as a
+		// whole-image black or grey frame (C13; VKPresent.cpp:366-388).
+		{
+			const auto read_range = utils::address_range32::start_length(address, pitch * height);
+			constexpr u32 lookup_mask =
+				rsx::texture_upload_context::blit_engine_dst |
+				rsx::texture_upload_context::framebuffer_storage;
+			const auto overlapping = resources.textures.find_texture_from_range<true>(read_range, 0, lookup_mask);
+			bool flushed = false;
+
+			for (auto* section : overlapping)
+			{
+				if (!section->is_synchronized())
+				{
+					section->copy_texture(resources.recorder, true);
+					flushed = true;
+				}
+			}
+
+			if (flushed)
+			{
+				resources.recorder.flush_for_readback();
+			}
+
+			resources.textures.invalidate_range(resources.recorder, read_range, rsx::invalidation_cause::read);
+		}
+
+		const u32 row_bytes = width * pixel_size;
+		const u64 length = static_cast<u64>(row_bytes) * height;
+
+		MTL::Texture*& scratch = m_flip_scratch[eye];
+
+		if (!scratch || scratch->width() != width || scratch->height() != height || scratch->pixelFormat() != expected_format)
+		{
+			if (scratch)
+			{
+				m_frame_resources->resources.defer_release(scratch);
+				scratch = nullptr;
+			}
+
+			MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
+			descriptor->setTextureType(MTL::TextureType2D);
+			descriptor->setPixelFormat(expected_format);
+			descriptor->setWidth(width);
+			descriptor->setHeight(height);
+			descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+			scratch = m_frame_resources->resources.new_texture(descriptor, MTL::StorageModePrivate);
+			descriptor->release();
+
+			if (!scratch)
+			{
+				return;
+			}
+
+			m_frame_resources->resources.make_persistent(scratch);
+		}
+
+		// The guest pitch may not be the host row length, so the staging copy
+		// repacks each row (GLPresent.cpp:127).
+		MTL::Buffer* staging = m_frame_resources->resources.new_buffer(utils::align(length, 0x1000), MTL::StorageModeShared);
+
+		if (!staging)
+		{
+			return;
+		}
+
+		// Read through the unprotected mirror, the same view the guest window
+		// import exposes to the GPU (vm::get_super_ptr).
+		const u8* guest = vm::get_super_ptr<const u8>(address);
+		u8* host = static_cast<u8*>(staging->contents());
+
+		if (!guest || !host)
+		{
+			m_frame_resources->resources.defer_release(staging);
+			return;
+		}
+
+		const u32 copy_bytes = std::min(row_bytes, pitch);
+
+		for (u32 row = 0; row < height; ++row)
+		{
+			const u64 offset = static_cast<u64>(row) * row_bytes;
+			std::memcpy(host + offset, guest + (static_cast<u64>(row) * pitch), copy_bytes);
+
+			if (copy_bytes < row_bytes)
+			{
+				// A guest pitch shorter than the host row leaves a tail that the
+				// staging buffer never receives; it is carried to the display, so
+				// it is cleared rather than left as whatever the heap held.
+				std::memset(host + offset + copy_bytes, 0, row_bytes - copy_bytes);
+			}
+		}
+
+		MTL4::ComputeCommandEncoder* encoder = m_frame_resources->recorder.open_compute();
+
+		if (!encoder)
+		{
+			m_frame_resources->resources.defer_release(staging);
+			return;
+		}
+
+		encoder->copyFromBuffer(staging, 0, row_bytes, row_bytes * height, MTL::Size::Make(width, height, 1),
+			scratch, 0, 0, MTL::Origin::Make(0, 0, 0));
+
+		m_frame_resources->recorder.close_encoder();
+		m_frame_resources->resources.defer_release(staging);
+
+		image = scratch;
+	}
+
+	// C7.  The RSX output is the surface at the flip address.  It is composed into
+	// the drawable by the output tier and presented through the one submit path the
+	// recorder owns (HLD-03 §4.9, HLD-06 §2.4).
+	bool MTLGSRender::present_frame(const rsx::display_flip_info_t& info)
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "present/flip");
+
+		// A flip always owns a frame.  The guest can flip with no draw since the
+		// last flip, and the output pass still needs a command buffer, so the frame
+		// opens here when it is not already open (VKPresent.cpp:471-493).  A flip
+		// never returns with no present, because that is a frozen image
+		// (GLPresent.cpp:518-519, VKPresent.cpp:983-988).
+		if (!m_frame_resources || !m_device || m_device->lost_flag())
+		{
+			// TODO(excise): level 1; running total.
+			MTL_PERF_COUNT(1, "present/flip/no frame resources", 1);
+			return false;
+		}
+
+		open_frame();
+
+		m_profiler.start();
+
+		// R7: the capture window is one presented frame, so the trace starts before
+		// the first encoder is recorded and stops after the submit.
+		++m_present_frame_count;
+		mtl::capture_begin_frame(m_present_frame_count, m_device->dev(), m_device->queue());
+
+		// §8.6: the device's memory budget is checked periodically, before any pass
+		// of this flip opens, so a reclaim never has to restart an encoder.  The
+		// severity is the device's own comparison of currentAllocatedSize() against
+		// the configured budget or its recommendation (MTLDevice.cpp); moderate
+		// pressure drops objects nothing holds, severe pressure also runs the
+		// shared section sweep.  The throttle keeps the two driver queries off the
+		// per-flip path.
+		if ((m_present_frame_count % 30) == 0)
+		{
+			const auto severity = m_device->memory_load_severity();
+
+			if (severity > rsx::problem_severity::low)
+			{
+				mtl::stats::get().memory_pressure_events.fetch_add(1, std::memory_order_relaxed);
+
+				m_frame_resources->textures.handle_memory_pressure(severity);
+
+				if (severity >= rsx::problem_severity::severe)
+				{
+					// The shared sweep marks every eligible section dirty and drops its
+					// host copy; the next draw that samples one uploads it again.  No
+					// texture is bound at a flip, so there is no exclusion list.
+					if (m_frame_resources->textures.evict_unused({}))
+					{
+						mtl::stats::get().section_evictions.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+
+				m_frame_resources->cache.handle_memory_pressure(m_frame_resources->recorder, severity);
+			}
+		}
+
+		// The resolution scale is a live setting.  A change clones the resident
+		// surfaces at the next flip, before the output pass reads them
+		// (VKPresent.cpp:1000-1020).
+		const rsx::surface_scaling_config_t active_scaling_config =
+		{
+			.scale_percent = static_cast<u16>(g_cfg.video.resolution_scale_percent),
+			.min_scalable_dimension = static_cast<u16>(g_cfg.video.min_scalable_dimension),
+		};
+
+		if (active_scaling_config != RSX(m_ctx)->resolution_scaling_config)
+		{
+			// A scale change is the most allocation-heavy point of a run, so the
+			// caches give memory back first and last (VKPresent.cpp:1013-1041).
+			// Metal has no queue flush to push the returns through: the frees are
+			// deferred to slot completion by the resource manager, so the request
+			// is all this path can make.
+			const auto reclaim = [this]()
+			{
+				const auto severity = m_device->memory_load_severity();
+
+				if (severity > rsx::problem_severity::low)
+				{
+					m_frame_resources->cache.handle_memory_pressure(m_frame_resources->recorder, severity);
+				}
+			};
+
+			reclaim();
+			m_frame_resources->cache.sync_scaling_config(m_frame_resources->recorder, active_scaling_config);
+			RSX(m_ctx)->resolution_scaling_config = active_scaling_config;
+			reclaim();
+		}
+
+		auto& resources = *m_frame_resources;
+		const u32 slot = resources.recorder.slot();
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 1; the state the watchdog stamps while the RSX
+		// thread is blocked inside this flip.  A hang is otherwise a silent log.
+		diagnostic_watchdog_present = diagnostic_present_index;
+		diagnostic_watchdog_frame = static_cast<u32>(diagnostic_frame_index);
+		diagnostic_watchdog_slot = slot;
+		diagnostic_watchdog_draw = diagnostic_global_draw_id;
+
+		// A gap that the watchdog reported is over.  The frames before it are
+		// still the newest history entries, because the blocked flip never took
+		// its snapshot, so the hang's inputs are the ones the dump writes.
+		if (diagnostic_watchdog_gap.exchange(false))
+		{
+			rsx_log.notice("Metal 4: watchdog recovery, present %u, frame %u", diagnostic_present_index, diagnostic_watchdog_frame.load());
+		}
+#endif
+
+		// TODO(excise): level 2; the flip stream and its correlation key.  The flip
+		// index below is the frame correlation id: it joins the flip, the acquire and
+		// the display stamp of one frame.
+		if (info.skip_frame)
+		{
+			MTL_PROBE_LATCH(2, "present/flip skipped");
+		}
+		else
+		{
+			MTL_PROBE_LATCH(2, "present/flip delivered");
+		}
+		MTL_PROBE_HISTOGRAM(2, "present flip buffer", static_cast<u32>(info.buffer), "display buffer index");
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 3; the first flips of the run.
+		static u32 diagnostic_flips = 0;
+
+		if (diagnostic_flips < 16)
+		{
+			MTL_NOTE(3, "Metal 4: flip %u, buffer %u, skip %u",
+				diagnostic_flips, static_cast<u32>(info.buffer), info.skip_frame ? 1u : 0u);
+		}
+
+		diagnostic_flips++;
+#endif // MTL_DEBUG_LOGS
+
+		// The recorder waited for this slot when the frame opened, so a capture that
+		// slot recorded its previous time round is readable now (HLD-06 §2.7).
+		{
+			// TODO(excise): level 1; block timer.
+			MTL_PERF_SCOPE(1, "present/flip/deliver");
+			resources.output.deliver(slot, *m_frame);
+		}
+
+		const auto& avconfig = g_fxo->get<rsx::avconf>();
+
+		u32 buffer_width = 0;
+		u32 buffer_height = 0;
+		u32 buffer_pitch = 0;
+		u32 av_format = CELL_GCM_TEXTURE_A8R8G8B8;
+		MTL::Texture* image = nullptr;
+		MTL::Texture* image2 = nullptr;
+
+		// A skipped frame is dropped, not presented late, and the display buffer's
+		// declared extent decides whether a present is attempted
+		// (GLPresent.cpp:164, :173-201).
+		if (!info.skip_frame && info.buffer < m_ctx->display_buffers_count)
+		{
+			buffer_width = m_ctx->display_buffers[info.buffer].width;
+			buffer_height = m_ctx->display_buffers[info.buffer].height;
+			buffer_pitch = m_ctx->display_buffers[info.buffer].pitch;
+
+			if (!buffer_width)
+			{
+				buffer_width = avconfig.resolution_x;
+				buffer_height = avconfig.resolution_y;
+			}
+
+			if (avconfig.state)
+			{
+				av_format = avconfig.get_compatible_gcm_format();
+
+				if (!buffer_pitch)
+				{
+					buffer_pitch = buffer_width * avconfig.get_bpp();
+				}
+
+				const size2u video_frame_size = avconfig.video_frame_size();
+				buffer_width = std::min(buffer_width, video_frame_size.width);
+				buffer_height = std::min(buffer_height, video_frame_size.height);
+			}
+			else if (!buffer_pitch)
+			{
+				buffer_pitch = buffer_width * 4;
+			}
+
+			// The stereo second eye is resolved from the same guest rectangle the
+			// first eye started from, and get_present_source converts the extent to
+			// the host space in place, so the guest values are recorded first
+			// (VKPresent.cpp:584-585).
+			const u32 guest_width = buffer_width;
+			const u32 guest_height = buffer_height;
+
+			if (buffer_width && buffer_height)
+			{
+				// The source is the surface at the display buffer's guest address,
+				// not the display-buffer index (VKPresent.cpp:551).
+				const u32 address = rsx::get_address(m_ctx, m_ctx->display_buffers[info.buffer].offset, CELL_GCM_LOCATION_LOCAL);
+
+				get_present_source(address, buffer_width, buffer_height, buffer_pitch, av_format, 0, image);
+
+				// EXCISE-BEGIN present-census
+				// TODO(excise): level 3; every five seconds the presented stream, its
+				// last source and one bounded thumbnail.  This is the instrument that
+				// names what the game shows after the video hole (card / movie / menu),
+				// which no log or dump of the 20261112-200536 run answered.
+				{
+					static u64 diagnostic_census_last_ns = 0;
+					static u32 diagnostic_census_presents = 0;
+					static u32 diagnostic_census_draws = 0;
+					static u32 diagnostic_census_dumps = 0;
+
+					if (!diagnostic_census_last_ns)
+					{
+						diagnostic_census_last_ns = probe::now_ns();
+						diagnostic_census_draws = diagnostic_current_draw;
+					}
+
+					++diagnostic_census_presents;
+					const u64 now = probe::now_ns();
+
+					if (now - diagnostic_census_last_ns >= 5'000'000'000ull)
+					{
+						const u32 draws = diagnostic_current_draw >= diagnostic_census_draws
+							? diagnostic_current_draw - diagnostic_census_draws
+							: diagnostic_current_draw;
+
+						MTL_NOTE(3, "Metal 4: present census presents %u draws %u last address 0x%x %ux%u image %s",
+							diagnostic_census_presents, draws, address, buffer_width, buffer_height,
+							image ? "resolved" : "none");
+
+						if (image && diagnostic_census_dumps < 48)
+						{
+							dump_host_image(resources.recorder, resources.resources, image, "census",
+								static_cast<u32>(now / 1'000'000'000ull), address);
+							++diagnostic_census_dumps;
+						}
+
+						diagnostic_census_last_ns = now;
+						diagnostic_census_presents = 0;
+						diagnostic_census_draws = diagnostic_current_draw;
+					}
+				}
+				// EXCISE-END present-census
+
+				// EXCISE-BEGIN present-trace
+				static u32 diagnostic_presents = 0;
+				// TODO(excise): level 5; the present-source dump budget, per run.
+				// A bare run reaches 5-6 presents at this cap; the sparse and
+				// capture-window branches would otherwise dump every present.
+				constexpr u32 diagnostic_present_dump_budget = 2048;
+				static u32 diagnostic_present_dumps = 0;
+				// EXCISE-END present-trace
+
+				// TODO(excise): level 2; the present branch.  The source resolves here
+				// or it does not, and the two outcomes are different defects.
+				if (image)
+				{
+					MTL_PROBE_LATCH(2, "present/source resolved");
+				}
+				else
+				{
+					MTL_PROBE_LATCH(2, "present/source missing");
+				}
+				// TODO(excise): level 2; the output format of the present.
+				MTL_PROBE_HISTOGRAM(2, "present format", static_cast<u32>(av_format), "rsx av format");
+
+				// TODO(excise): level 3; the first presents of the run.
+				if (diagnostic_presents < 12)
+				{
+					MTL_NOTE(3, "Metal 4: present %u, display index %u, address 0x%x, %ux%u, pitch %u, image %s",
+						diagnostic_presents, info.buffer, address, buffer_width, buffer_height, buffer_pitch,
+						image ? "resolved" : "none");
+				}
+
+				// TODO(excise): level 3; the present counter.
+				diagnostic_presents++;
+
+#if MTL_DEBUG_LOGS
+				// TODO(excise): level 5; the rolling tape's presented frame.  The
+				// copy is recorded, not read, so it does not stall the present; F12
+				// freezes the ring and one readback at that present writes it.
+				if (probe::tape_depth())
+				{
+					diagnostic_tape_copy(resources.recorder, resources.resources, image,
+						address, diagnostic_current_draw, 0, diagnostic_frame_index,
+						0, true, false);
+				}
+
+				// TODO(excise): level 5; the per-frame witness, present in the log
+				// before the key press.  A `live` count for a bound-target sample is
+				// the unsafe Metal binding; `copy` is the fixed path.  The per-draw
+				// `feedback witness` line above names each binding; this line is the
+				// frame's tally and is not bound by the generic site cap, so it still
+				// prints when the race is reached.
+				if (probe::at_least(5) && (diagnostic_feedback_live || diagnostic_feedback_copy))
+				{
+					MTL_NOTE_WITNESS(5, "Metal 4: frame witness %llu present %u draw %u, feedback live %u copy %u, black %u",
+						static_cast<unsigned long long>(diagnostic_frame_index), diagnostic_present_index,
+						diagnostic_current_draw, diagnostic_feedback_live, diagnostic_feedback_copy,
+						diagnostic_black_count);
+				}
+
+				// The witness and the black tally are per frame, so the count starts
+				// over at the present that ends this frame.
+				diagnostic_black_count = 0;
+				diagnostic_feedback_live = 0;
+				diagnostic_feedback_copy = 0;
+				diagnostic_feedback_binding_count = 0;
+#endif // MTL_DEBUG_LOGS
+
+#if MTL_DEBUG_LOGS
+				// TODO(excise): level 5; every presented frame of a capture window.
+				// The window is the user's manual sample, and the per-frame present
+				// image is what makes the dump a timeline instead of a single still.
+				const bool window_present = diagnostic_capture_active();
+
+				if (image && window_present && diagnostic_present_dumps < diagnostic_present_dump_budget &&
+					!freeze_present_armed())
+				{
+					dump_host_image(resources.recorder, resources.resources, image, "present", diagnostic_present_index, address);
+					++diagnostic_present_dumps;
+				}
+
+				// TODO(excise): level 5; the frame's targets, with their draw and
+				// world-draw counts and the source the present path samples.  This
+				// is the join between the per-draw `world draw` lines and the
+				// presented image: same target, different target, or a format that
+				// only the world family writes.
+				if (window_present)
+				{
+					char tally[384];
+					usz tally_used = std::snprintf(tally, sizeof(tally), "Metal 4: frame targets frame %llu source 0x%x",
+						static_cast<unsigned long long>(diagnostic_frame_index), address);
+
+					for (u32 index = 0; index < diagnostic_frame_target_count && tally_used < sizeof(tally) - 40; ++index)
+					{
+						tally_used += std::snprintf(tally + tally_used, sizeof(tally) - tally_used,
+							" 0x%x/f0x%x/%u/%u",
+							diagnostic_frame_targets[index].address, diagnostic_frame_targets[index].format,
+							diagnostic_frame_targets[index].draws, diagnostic_frame_targets[index].world);
+					}
+
+					MTL_NOTE(5, "%s", tally);
+				}
+#endif // MTL_DEBUG_LOGS
+
+				if (!image)
+				{
+					buffer_width = 0;
+					buffer_height = 0;
+				}
+			}
+
+			if (image && avconfig.stereo_enabled) [[unlikely]]
+			{
+				// The second eye sits below the first, separated by the RSX blanking
+				// interval (VKPresent.cpp:565).
+				const auto [unused, min_expected_height] = rsx::apply_resolution_scale<true>(
+					RSX(m_ctx)->resolution_scaling_config, RSX_SURFACE_DIMENSION_IGNORED, static_cast<u32>(m_ctx->display_buffers[info.buffer].height) + 30);
+
+				if (image->height() < min_expected_height)
+				{
+					const u32 image_offset = (m_ctx->display_buffers[info.buffer].height + 30) * buffer_pitch + m_ctx->display_buffers[info.buffer].offset;
+
+					// The second eye is its own guest rectangle, so it is resolved
+					// from the guest extent and the result replaces the source extent
+					// only when it resolved (VKPresent.cpp:586-591).
+					u32 eye_width = guest_width;
+					u32 eye_height = guest_height;
+					get_present_source(rsx::get_address(m_ctx, image_offset, CELL_GCM_LOCATION_LOCAL), eye_width, eye_height, buffer_pitch, av_format, 1, image2);
+
+					if (image2)
+					{
+						buffer_width = eye_width;
+						buffer_height = eye_height;
+					}
+				}
+				else
+				{
+					// The first eye already contains both eyes with the blanking
+					// interval between them, so the reported height covers one eye and
+					// the insets are cropped away (VKPresent.cpp:593-599).
+					const auto [unused2, scaled_buffer_height] = rsx::apply_resolution_scale<true>(
+						RSX(m_ctx)->resolution_scaling_config, RSX_SURFACE_DIMENSION_IGNORED, guest_height);
+					buffer_height = std::min<u32>(static_cast<u32>(image->height()) - min_expected_height, scaled_buffer_height);
+				}
+			}
+		}
+
+		present_source source{ image, image2, buffer_width, buffer_height };
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-present[=<frames>].  A
+		// capture window latches the current source and the output chain then draws
+		// that copy for <frames> presents.  The live source keeps rendering; only
+		// what reaches the screen is held.  The `screenshot` dump above and the
+		// `present` dump are skipped while the arm is on so the archive does not
+		// show a live frame the user was not looking at.
+		if (freeze_present_armed())
+		{
+			source = freeze_present_source(resources.resources, resources.recorder, source, diagnostic_capture_active());
+		}
+#endif
+
+		// The capture reads the source before the output path scales it
+		// (VKPresent.cpp:684).  Only a capture the user asked for happens in a
+		// run that is not tracing; the periodic one is instrumentation.
+#if MTL_DEBUG_LOGS
+		// A bounded periodic capture runs beside the user's request, so a session
+		// with no key press still yields frames to compare (anti-flood rule).
+		const bool screenshot_requested = g_user_asked_for_screenshot.exchange(false);
+		const bool user_asked_for_screenshot = screenshot_requested;
+
+		// TODO(excise): level 5; the user's key press is the detector for a
+		// transient defect.  The frame they photographed is already encoded, so
+		// the window starts at the next frame; a defect that lasts longer than one
+		// frame is then captured with its own unit state and sampled images, which
+		// a clock-armed window would only reach by luck.
+		if (screenshot_requested)
+		{
+			mtl::capture::arm_window("screenshot", true);
+
+			// EXCISE-BEGIN fp-producer-ledger
+			// TODO(excise): level 5; F12 also harvests the producer ledger for
+			// four seconds and schedules the static-vs-runtime origin report.
+			rsx::producer_ledger::arm(0);
+			rsx::producer_origin::scan_async();
+			// EXCISE-END fp-producer-ledger
+		}
+#else
+		const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false);
+#endif
+		const bool user_is_recording = (g_recording_mode != recording_mode::stopped && m_frame->can_consume_frame());
+
+		if (source.image && (user_asked_for_screenshot || user_is_recording))
+		{
+			// TODO(excise): level 1; block timer.
+			MTL_PERF_SCOPE(1, "present/flip/capture");
+			resources.output.request_capture(resources.recorder, resources.constants, source, user_asked_for_screenshot,
+				g_cfg.video.record_with_overlays.get(), RSX(m_ctx)->overlay_manager());
+		}
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 5; the surface the user's capture read.  The
+		// periodic present dump does not reach the photographed frame, so without
+		// this the screenshot can only be compared with a later, clean frame.
+		// The dump runs after the capture is encoded, so it cannot perturb it.
+		if (screenshot_requested && source.image)
+		{
+			const u32 shot = diagnostic_present_index;
+			MTL_NOTE(5, "Metal 4: screenshot surface %u, %ux%u", shot,
+				static_cast<u32>(source.image->width()), static_cast<u32>(source.image->height()));
+			dump_host_image(resources.recorder, resources.resources, source.image, "shot", shot, 0);
+
+			// The ring dump itself runs once, in the common pending path below,
+			// so a screenshot and an automatic trigger share the same ordering:
+			// the history before the current snapshot, then the forward burst.
+		}
+
+		// TODO(excise): level 5; the frozen tape.  The readback runs after the
+		// screenshot dump so both see the same submitted stream; the slots before
+		// the press are the frames the user was actually looking at.
+		diagnostic_tape_flush(resources.recorder);
+#endif
+
+		// The CPU-reduction limits are re-evaluated on an emu flip only
+		// (VKPresent.cpp:586-589, GLPresent.cpp:253-257).
+		if (info.emu_flip)
+		{
+			RSX(m_ctx)->display_ctrl().evaluate_cpu_usage_reduction_limits();
+			{
+				std::lock_guard lock(m_presenter_mutex);
+				resources.present.update_vsync();
+			}
+		}
+
+		const u32 target_width = static_cast<u32>(std::max(0, m_frame->client_width()));
+		const u32 target_height = static_cast<u32>(std::max(0, m_frame->client_height()));
+
+		// R6: the drawable, the output pass and the present are the present thread's
+		// work.  The flip hands it one request and returns, so nothing here waits on
+		// the display or on the queue.
+		//
+		// The scene is its own submission now: the present side opens a second
+		// command buffer for the drawable, and it is ordered behind this one by
+		// queue order, so this one has to be committed before the request is
+		// queued.  A frame with no pass never opened its command buffer, and a
+		// submit of nothing is not a commit the queue can order behind.
+		if (m_frame_open)
+		{
+			resources.recorder.submit();
+			m_frame_open = false;
+		}
+
+		mtl::present_request request{};
+		request.source = source;
+#if MTL_DEBUG_LOGS
+		request.present_index = diagnostic_present_index;
+		request.frame_index = diagnostic_frame_index;
+#endif
+		request.info = info;
+		request.target_width = target_width;
+		request.target_height = target_height;
+		const bool result = submit_present_request(std::move(request));
+
+		mtl::capture_end_frame(m_present_frame_count);
+
+		// R7: the diagnostics overlay's source, once per second at notice level.  A
+		// run without the setting pays one clock read per frame and nothing else.
+		if (g_cfg.video.metal_diagnostics)
+		{
+			const auto now = std::chrono::steady_clock::now();
+
+			if (now >= m_stats_log_deadline)
+			{
+				m_stats_log_deadline = now + std::chrono::seconds(1);
+				mtl::stats& counters = mtl::stats::get();
+				rsx_log.notice("Metal 4 stats: renders %llu, computes %llu, commits %llu, waits %llu (%llu us), restarts %llu, "
+							   "ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B, readback %llu B, "
+							   "pressure %llu evictions %llu, allocated %llu B",
+					static_cast<unsigned long long>(counters.render_encoders.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.compute_encoders.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.commits.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.gpu_waits.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.wait_microseconds.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.pass_restarts.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.ring_drops.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.draws_skipped_compiling.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.interpreter_draws.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.interpreter_refusals.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.latched_failures.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.upload_bytes.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.readback_bytes.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.memory_pressure_events.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.section_evictions.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(m_device->dev()->currentAllocatedSize()));
+			}
+		}
+
+		// C18: the reasons the interpreter stood aside, per reason, while the
+		// overlay is on.  The single total says the interpreter is being skipped;
+		// the breakdown says whether the title is held back by a texture state the
+		// ubershader does not model or by something cheap to add next.
+		if (g_cfg.video.metal_diagnostics && m_frame_resources)
+		{
+			const auto refusals = m_frame_resources->interpreter.refusal_counts();
+			u64 refused = 0;
+
+			for (const u64 count : refusals)
+			{
+				refused += count;
+			}
+
+			if (refused)
+			{
+				static u64 diagnostic_refusal_total = 0;
+
+				if (refused != diagnostic_refusal_total)
+				{
+					diagnostic_refusal_total = refused;
+					rsx_log.notice("Metal 4 interpreter: refused vertex textures %llu, fragment control %llu, "
+						"texture state %llu, no output %llu, alpha never %llu",
+						static_cast<unsigned long long>(refusals[0]), static_cast<unsigned long long>(refusals[1]),
+						static_cast<unsigned long long>(refusals[2]), static_cast<unsigned long long>(refusals[3]),
+						static_cast<unsigned long long>(refusals[4]));
+				}
+			}
+		}
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 1; the watchdog's clock.  It advances after the
+		// present, so a stall inside the acquire or the submit is the gap it sees.
+		mtl::capture::watchdog_stamp();
+#endif
+
+		// R6: the composition runs on the present thread, but the overlay manager
+		// and the texture cache are the RSX thread's, and the composition reads
+		// both.  The flip therefore waits for the frame it just handed over, which
+		// is a wait for its own composition and never for a drawable: the acquire
+		// that can block is the present thread's, and the presenter already fetches
+		// drawables ahead on its own thread.
+		if (m_present_thread.joinable())
+		{
+			std::unique_lock lock(m_present_mutex);
+			m_present_idle.wait(lock, [this] { return m_present_completed.load(std::memory_order_acquire) >= m_present_queued; });
+		}
+
+		// The overlays the frame retired lose their temporary images here, and the
+		// manager then frees them (GLPresent.cpp:283).
+		{
+			// TODO(excise): level 1; block timer.
+			MTL_PERF_SCOPE(1, "present/flip/retire");
+			resources.output.retire_overlays(RSX(m_ctx)->overlay_manager());
+
+			// The cache retires the temporary subresources and the predictor state of
+			// the frame that just ended (GLPresent.cpp:535).
+			resources.textures.on_frame_end();
+		}
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 5; the rings of the frame that just presented.  The
+		// recorder has submitted, but the heap still holds this frame's slot until
+		// the next open_frame, so the bytes the GPU read are still here.  The ring
+		// keeps twelve frames, which is what lets the next key press reach back to
+		// the frame the user was looking at; the forward burst then covers the
+		// frames that follow it.
+		//
+		// The dump starts before this frame's snapshot: the twelve entries it
+		// writes as m12..m1 are then the frames before the trigger, and
+		// `continue_dump` writes the trigger frame itself as p1.  A trigger that
+		// armed in the draw path reaches here through the pending flag.
+		if (mtl::capture::dump_pending())
+		{
+			mtl::capture::dump_pending() = false;
+			resources.constants.begin_dump(diagnostic_present_index);
+		}
+
+		if (diagnostic_capture_armed)
+		{
+			resources.constants.extend_dump(static_cast<u32>(diagnostic_snapshot_extend_present));
+		}
+
+		resources.constants.snapshot_frame(diagnostic_present_index);
+		resources.constants.continue_dump();
+#endif
+
+		m_frame_open = false;
+
+		m_ctx->stats.flip_time = m_profiler.duration();
+		// TODO(excise): level 1; frame boundary.
+		MTL_PERF_FRAME(1);
+
+		// Window bookkeeping only; the present itself happened above.  A skipped
+		// frame is dropped, not presented late (GLPresent.cpp:174-178).
+		m_frame->flip(m_context, info.skip_frame);
+
+		return result;
+	}
+
+	bool MTLGSRender::submit_present_request(mtl::present_request&& request)
+	{
+		// R6: with the present thread off, the flip composes its own drawable, as
+		// it did before the thread existed.
+		if (!m_present_thread.joinable())
+		{
+			return present_compose(request);
+		}
+
+		// The queue is the back pressure: two requests, one composing and one
+		// waiting.  A full queue means the present side is behind, and the RSX
+		// thread waits here rather than on the display.
+		{
+			std::unique_lock lock(m_present_mutex);
+			m_present_space.wait(lock, [this] { return m_present_quit || m_present_queue.size() < 2; });
+			m_present_queue.push_back(std::make_unique<mtl::present_request>(std::move(request)));
+			++m_present_queued;
+		}
+
+		m_present_ready.notify_one();
+		return true;
+	}
+
+	void MTLGSRender::present_worker()
+	{
+		std::unique_lock lock(m_present_mutex);
+
+		while (true)
+		{
+			m_present_ready.wait(lock, [this] { return m_present_quit || !m_present_queue.empty(); });
+
+			if (m_present_queue.empty())
+			{
+				// The quit was asked for and the queue is drained.
+				break;
+			}
+
+			std::unique_ptr<mtl::present_request> request = std::move(m_present_queue.front());
+			m_present_queue.pop_front();
+			m_present_space.notify_one();
+			lock.unlock();
+
+			present_compose(*request);
+
+			m_present_completed.fetch_add(1, std::memory_order_release);
+			m_present_idle.notify_all();
+			lock.lock();
+		}
+	}
+
+	bool MTLGSRender::present_acquire(command_recorder& recorder, u32 width, u32 height, MTL::Texture*& target)
+	{
+		std::lock_guard lock(m_presenter_mutex);
+		return m_frame_resources->present.acquire(recorder, width, height, target);
+	}
+
+	void MTLGSRender::present_submit(command_recorder& recorder)
+	{
+		std::lock_guard lock(m_presenter_mutex);
+		m_frame_resources->present.present(recorder);
+	}
+
+	void MTLGSRender::present_drain()
+	{
+		if (!m_present_thread.joinable())
+		{
+			return;
+		}
+
+		{
+			std::lock_guard lock(m_present_mutex);
+			m_present_quit = true;
+		}
+
+		m_present_ready.notify_all();
+		m_present_thread.join();
+
+		// The queued requests are composed before the thread leaves, so the total
+		// it finished equals the total handed over.
+		m_present_queue.clear();
+	}
+
+	bool MTLGSRender::present_compose(const mtl::present_request& request)
+	{
+		auto& resources = *m_present_resources;
+		const auto& avconfig = g_fxo->get<rsx::avconf>();
+		const present_source& source = request.source;
+		const rsx::display_flip_info_t& info = request.info;
+		const u32 target_width = request.target_width;
+		const u32 target_height = request.target_height;
+
+		// The diagnostics indices of this flip, which the composition reads
+		// instead of the RSX thread's counters.
+		[[maybe_unused]] const u64 diagnostic_present_index = request.present_index;
+		[[maybe_unused]] const u64 diagnostic_frame_index = request.frame_index;
+
+		// The scene submission is on the same queue and is already committed, so
+		// the composition below is ordered behind it by queue order alone: no
+		// timeline wait is needed here, and the present side never touches the RSX
+		// thread's recorder.  What it does need is its own ring slot open.
+		if (!resources.recorder.begin_frame())
+		{
+			return false;
+		}
+
+		// The request is the flip's snapshot: the source it resolved, the frame's
+		// statistics and the client area it measured.  Everything else below is
+		// derived here, because it belongs to the moment the drawable is acquired
+		// and not to the moment the flip was submitted.
+
+	MTL::Texture* drawable = nullptr;
+
+	// The drawable is acquired even when the present source is missing, so the
+	// window shows this flip's black clear and not the previous image
+	// (GLPresent.cpp:276-281, VKPresent.cpp:781-802).
+	if (!info.skip_frame && target_width && target_height &&
+		present_acquire(resources.recorder, target_width, target_height, drawable))
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "present/flip/compose");
+
+		// The pass writes the drawable it was handed, so the size it covers is the
+		// drawable's and not the client area the acquire asked for: a resize leaves
+		// the drawables the layer already carries at the old size until they come
+		// back round the pool, and a pass that drew past its attachment would be a
+		// validation error.  VK measures the swapchain image after the acquire for
+		// the same reason (VKPresent.cpp:658-660).
+		const u32 present_width = static_cast<u32>(drawable->width());
+		const u32 present_height = static_cast<u32>(drawable->height());
+		const areau display_area{ 0, 0, present_width, present_height };
+		const areau aspect = (g_cfg.video.stretch_to_display_area.get() || !source.width || !source.height)
+			? display_area
+			: avconfig.aspect_convert_region({ source.width, source.height }, { present_width, present_height });
+
+		// FSR enlarges the guest image to the aspect rectangle before the output
+		// pass, exactly as VK and GL run it before calibration or the blit
+		// (VKPresent.cpp:855-873, GLPresent.cpp:450-457).  It encodes compute, so
+		// it has to run before the drawable's render pass opens.
+		const present_source output_source = resources.output.upscale_source(resources.recorder,
+			resources.constants, source, aspect);
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 5; the post-chain middle.  `present-<n>` is the
+		// source before the upscaler and the F12 screenshot is the drawable after
+		// the compose; this is the image the upscaler produced.  A world that is
+		// lit in the source but dark here convicts the upscaler, one that is dark
+		// in both is the world shading, and one that is lit here but dark on
+		// screen convicts the compose.
+		if (diagnostic_capture_active() && output_source.image && output_source.image != source.image &&
+			!freeze_present_armed())
+		{
+			dump_host_image(resources.recorder, resources.resources, output_source.image,
+				"upscaled", diagnostic_present_index, 0);
+		}
+
+		// TODO(excise): level 5; the three formats of the output chain.  A
+		// world that is lit in the source but dark after the upscaler or the
+		// compose is a colour-space or range fault in the Metal output path,
+		// and the pixel format is where that starts.
+		{
+			static u32 s_format_lines = 0;
+
+			if (diagnostic_capture_active() && s_format_lines++ < 128)
+			{
+				MTL_NOTE(5, "Metal 4: present format frame %llu source %ux%u fmt 0x%x, upscaled %ux%u fmt 0x%x, drawable %ux%u fmt 0x%x",
+					static_cast<unsigned long long>(diagnostic_frame_index),
+					source.width, source.height,
+					source.image ? static_cast<u32>(source.image->pixelFormat()) : 0u,
+					output_source.width, output_source.height,
+					output_source.image ? static_cast<u32>(output_source.image->pixelFormat()) : 0u,
+					present_width, present_height, static_cast<u32>(drawable->pixelFormat()));
+			}
+		}
+#endif
+
+		MTL4::RenderPassDescriptor* pass = MTL4::RenderPassDescriptor::alloc()->init();
+		MTL::RenderPassColorAttachmentDescriptor* attachment = pass->colorAttachments()->object(0);
+		attachment->setTexture(drawable);
+		// The area outside the aspect rectangle is the letterbox, and it is black
+		// (GLPresent.cpp:279).
+		attachment->setLoadAction(MTL::LoadActionClear);
+		attachment->setStoreAction(MTL::StoreActionStore);
+		attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
+
+		if (g_cfg.video.debug_overlay)
+		{
+			// The overlay is a guest-facing view; the counters are the shared
+			// frame statistics Vulkan and OpenGL already print
+			// (VKPresent.cpp:922-985).  Metal has no cache counters of its own,
+			// so the lines it cannot answer are left out rather than invented.
+			rsx::overlays::set_debug_overlay_text(fmt::format(
+				"Internal Resolution:      %s\n"
+				"RSX Load:                 %3u%%\n"
+				"draw calls: %17u\n"
+				"submits: %20u\n"
+				"draw call setup: %12lldus\n"
+				"vertex upload time: %9lldus\n"
+				"texture upload time: %8lldus\n"
+				"draw call execution: %8lldus\n"
+				"submit and flip: %12lldus\n"
+				"ring drops: %17llu\n"
+				"draws skipped: %14llu\n"
+				"pass restarts: %14llu\n"
+				"interpreter draws: %10llu\n"
+				"Program cache lookup ellision: %u/%u",
+				info.stats.framebuffer_stats.to_string(RSX(m_ctx)->resolution_scaling_config, !m_config.supports_hw_msaa),
+				RSX(m_ctx)->get_load(), info.stats.draw_calls, info.stats.submit_count,
+				static_cast<long long>(info.stats.setup_time),
+				static_cast<long long>(info.stats.vertex_upload_time),
+				static_cast<long long>(info.stats.textures_upload_time),
+				static_cast<long long>(info.stats.draw_exec_time),
+				static_cast<long long>(info.stats.flip_time),
+				static_cast<unsigned long long>(m_ring_drops),
+				static_cast<unsigned long long>(m_draws_skipped),
+				static_cast<unsigned long long>(mtl::stats::get().pass_restarts.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(mtl::stats::get().interpreter_draws.load(std::memory_order_relaxed)),
+				info.stats.program_cache_lookups_ellided, info.stats.program_cache_lookups_total));
+		}
+
+		if (MTL4::RenderCommandEncoder* encoder = resources.recorder.open_pass(pass))
+		{
+			// The output tier samples images that the frame's earlier encoders
+			// wrote, and it is not an RSX pass, so the scheduler does not hold
+			// this edge.  The read is a later encoder, so the queue form
+			// applies (HLD-03 §2.1 item 6).
+			emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
+
+			resources.output.compose(encoder, resources.constants, drawable, output_source, aspect, display_area,
+				avconfig.gamma, !g_cfg.video.full_rgb_range_output.get(), avconfig.stereo_enabled, RSX(m_ctx)->overlay_manager());
+		}
+		else
+		{
+			// The output pass could not open, so the drawable stays empty.  It is
+			// still presented, because a drawable the queue signalled must reach
+			// the display or the layer keeps it.
+			rsx_log.error("Metal 4: the output pass could not open, so the frame presents empty");
+		}
+
+		pass->release();
+		// TODO(excise): level 1; running total.
+		MTL_PERF_COUNT(1, "present/flip/composed", 1);
+	}
+	// EXCISE-BEGIN flip-no-acquire
+	else
+	{
+		// TODO(excise): level 1; running total.
+		MTL_PERF_COUNT(1, "present/flip/no acquire", 1);
+	}
+	// EXCISE-END flip-no-acquire
+
+	// Present submits the frame and presents the drawable it holds, so a frame
+	// that acquired one always presents it and the ring advances.
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "present/flip/present");
+		present_submit(resources.recorder);
+	}
+
+		return drawable != nullptr;
+	}
+
+	void MTLGSRender::post_present()
+	{
+	}
+}
+
+#endif // RSX_ENABLE_METAL4
