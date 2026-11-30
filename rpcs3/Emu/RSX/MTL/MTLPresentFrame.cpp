@@ -1083,6 +1083,8 @@ namespace mtl
 		// queue order, so this one has to be committed before the request is
 		// queued.  A frame with no pass never opened its command buffer, and a
 		// submit of nothing is not a commit the queue can order behind.
+		const bool scene_submitted = m_frame_open;
+
 		if (m_frame_open)
 		{
 			resources.recorder.submit();
@@ -1091,6 +1093,16 @@ namespace mtl
 
 		mtl::present_request request{};
 		request.source = source;
+
+		// N40: the present side runs on its own queue, so queue order no longer
+		// orders it behind this frame's commit.  The request therefore carries the
+		// RSX timeline value the composition waits on; a frame that encoded nothing
+		// has no value to carry.
+		if (scene_submitted)
+		{
+			request.wait_event = resources.recorder.completion_event();
+			request.wait_value = resources.recorder.last_committed_value();
+		}
 #if MTL_DEBUG_LOGS
 		request.present_index = diagnostic_present_index;
 		request.frame_index = diagnostic_frame_index;
@@ -1400,10 +1412,14 @@ namespace mtl
 		[[maybe_unused]] const u64 diagnostic_present_index = request.present_index;
 		[[maybe_unused]] const u64 diagnostic_frame_index = request.frame_index;
 
-		// The scene submission is on the same queue and is already committed, so
-		// the composition below is ordered behind it by queue order alone: no
-		// timeline wait is needed here, and the present side never touches the RSX
-		// thread's recorder.  What it does need is its own ring slot open.
+		// N40: the composition may run on its own queue, where queue order alone
+		// does not order it behind the frame's commit.  Wait on the RSX timeline
+		// value the request carries before the present encoder reads the source or
+		// writes the drawable; on the shared queue the wait is already satisfied.
+		resources.recorder.wait_for_event(request.wait_event, request.wait_value);
+
+		// A frame that encoded no draw still needs an open ring slot for the
+		// drawable's clear.
 		if (!resources.recorder.begin_frame())
 		{
 			return false;

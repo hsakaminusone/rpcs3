@@ -27,7 +27,10 @@ namespace mtl
 
 		// `view` is the Qt NSView (GSFrameBase::handle).  False when the view is
 		// unusable, which is not fatal: the frame then runs without a present.
-		bool init(const device& dev, void* view);
+		// `queue` is the queue the recorder that submits this present uses.  With the
+		// present thread on it is the device's present queue (N40); otherwise it is
+		// the RSX queue, because the drawable is signalled by the RSX recorder.
+		bool init(const device& dev, void* view, MTL4::CommandQueue* queue);
 		void shutdown();
 
 		bool valid() const { return m_layer != nullptr; }

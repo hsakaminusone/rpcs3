@@ -37,15 +37,15 @@ namespace mtl
 		shutdown();
 	}
 
-	bool presenter::init(const device& dev, void* view)
+	bool presenter::init(const device& dev, void* view, MTL4::CommandQueue* queue)
 	{
-		if (!view)
+		if (!view || !queue)
 		{
 			return false;
 		}
 
 		m_device = dev.dev();
-		m_queue = dev.queue();
+		m_queue = queue;
 		m_view = view;
 
 		// The view's own CAMetalLayer is the layer the display composites, so it is

@@ -433,7 +433,12 @@ namespace mtl
 		// the frame runs without a present (C7).
 		if (GSFrameBase* frame = m_frame)
 		{
-			m_frame_resources->present.init(*m_device, frame->handle());
+			// N40: the layer's queue is the one the presenter signals the drawable on.
+			// With the present thread on that is the present queue; with it off the
+			// flip composes on the RSX recorder and the RSX queue.
+			MTL4::CommandQueue* const present_queue = g_cfg.video.metal_present_thread
+				? m_device->present_queue() : m_device->queue();
+			m_frame_resources->present.init(*m_device, frame->handle(), present_queue);
 		}
 
 		// The output tier compiles its passes once, with the device (HLD-06 §2.6).
@@ -447,12 +452,26 @@ namespace mtl
 		// composition of a drawable is encoded into this ring, on the same queue,
 		// so the RSX thread's slot is never touched by the present side.
 		m_present_resources = std::make_unique<present_resources>();
-		m_present_resources->resources.init(*m_device, active_frame_slot_count());
+		// N40: the present side's arena and residency live on its own queue, so a
+		// drawable wait on that queue cannot stall an RSX commit.  With the thread
+		// off the present composes on the RSX recorder, so it stays on the RSX
+		// queue and this ring is unused.
+		MTL4::CommandQueue* const present_queue = g_cfg.video.metal_present_thread
+			? m_device->present_queue() : m_device->queue();
+		m_present_resources->resources.init(*m_device, active_frame_slot_count(), present_queue);
 
-		if (!m_present_resources->recorder.init(*m_device, m_present_resources->resources))
+		if (!m_present_resources->recorder.init(*m_device, m_present_resources->resources, present_queue))
 		{
 			rsx_log.error("Metal 4: the present command recorder could not be initialized");
 			return false;
+		}
+
+		// N40: the composition samples the RSX surfaces, which live in the RSX
+		// arena.  The present queue therefore needs that residency set too, or a
+		// commit that reads a surface can find its heap evicted.
+		if (g_cfg.video.metal_present_thread)
+		{
+			m_frame_resources->resources.attach_residency(m_device->present_queue());
 		}
 
 		m_present_resources->constants.init(m_present_resources->resources, frame_slot_count);

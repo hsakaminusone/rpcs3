@@ -180,57 +180,79 @@ namespace mtl
 			return nullptr;
 		}
 
-		NSView* ns_view = static_cast<NSView*>(view);
+		// N42: every AppKit and CoreAnimation touch happens on the main thread.
+		// The caller is the RSX thread at init, and it needs the layer back before
+		// it can present, so this one is synchronous.  No main-thread path waits on
+		// the RSX thread at this point, which is what makes that safe; detach is
+		// asynchronous because shutdown can run while the main thread joins.
+		__block CAMetalLayer* result = nil;
+		__block bool result_owned = false;
 
-		// The layer Qt gave the window is the one the display composites, so it is the
-		// one to configure and present with.  Only a view without one gets a layer
-		// from here, and only that layer is this backend's to release.
-		CAMetalLayer* layer = find_metal_layer(ns_view);
+		const auto attach = ^{
+			NSView* ns_view = static_cast<NSView*>(view);
 
-		if (!layer)
-		{
-			layer = [[CAMetalLayer alloc] init];
-			ns_view.wantsLayer = YES;
-			ns_view.layer = layer;
-			owned = true;
-		}
+			// The layer Qt gave the window is the one the display composites, so it is the
+			// one to configure and present with.  Only a view without one gets a layer
+			// from here, and only that layer is this backend's to release.
+			CAMetalLayer* layer = find_metal_layer(ns_view);
 
-		// The adopted layer may belong to Qt, but this backend keeps it across the
-		// session, so it takes its own reference (L4).  detach_metal_layer releases it.
-		[layer retain];
+			if (!layer)
+			{
+				layer = [[CAMetalLayer alloc] init];
+				ns_view.wantsLayer = YES;
+				ns_view.layer = layer;
+				result_owned = true;
+			}
 
-		layer.device = static_cast<id<MTLDevice>>(device);
-		// The drawable is the output pass's render target and is never sampled, so
-		// the framebuffer-only fast path stays available (HLD-04 §4.1).
-		layer.framebufferOnly = YES;
-		// The guest output is opaque and fills the whole drawable, and an opaque layer
-		// is what the direct-to-display path requires (Apple, presenting metal
-		// drawables); a non-opaque layer is always composited by the window server.
-		layer.opaque = YES;
-		layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-		// One drawable per frame slot, so the ring never starves the pool; a vsynced
-		// present; and a bounded acquire, because a nil drawable is a dropped frame
-		// and not a stall on the RSX thread (HLD-06 §2.2).
-		layer.maximumDrawableCount = 3;
-		layer.displaySyncEnabled = YES;
-		layer.allowsNextDrawableTimeout = YES;
+			// The adopted layer may belong to Qt, but this backend keeps it across the
+			// session, so it takes its own reference (L4).  detach_metal_layer releases it.
+			[layer retain];
 
-		// The guest output is sRGB-encoded, so the layer carries the sRGB colour
-		// space and the display applies no conversion.  Qt sets this same colour space
-		// on its display updates, from the view's colour space, and both agree.
-		CGColorSpaceRef colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-		layer.colorspace = colorspace;
-		CGColorSpaceRelease(colorspace);
+			layer.device = static_cast<id<MTLDevice>>(device);
+			// The drawable is the output pass's render target and is never sampled, so
+			// the framebuffer-only fast path stays available (HLD-04 §4.1).
+			layer.framebufferOnly = YES;
+			// The guest output is opaque and fills the whole drawable, and an opaque layer
+			// is what the direct-to-display path requires (Apple, presenting metal
+			// drawables); a non-opaque layer is always composited by the window server.
+			layer.opaque = YES;
+			layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+			// One drawable per frame slot, so the ring never starves the pool; a vsynced
+			// present; and a bounded acquire, because a nil drawable is a dropped frame
+			// and not a stall on the RSX thread (HLD-06 §2.2).
+			layer.maximumDrawableCount = 3;
+			layer.displaySyncEnabled = YES;
+			layer.allowsNextDrawableTimeout = YES;
+
+			// The guest output is sRGB-encoded, so the layer carries the sRGB colour
+			// space and the display applies no conversion.  Qt sets this same colour space
+			// on its display updates, from the view's colour space, and both agree.
+			CGColorSpaceRef colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+			layer.colorspace = colorspace;
+			CGColorSpaceRelease(colorspace);
+
+			result = layer;
 
 #if MTL_DEBUG_LOGS
-		// TODO(excise): level 4; starts the main-thread heartbeat.
-		if (::mtl::probe::at_least(4))
-		{
-			start_main_heartbeat();
-		}
+			// TODO(excise): level 4; starts the main-thread heartbeat.
+			if (::mtl::probe::at_least(4))
+			{
+				start_main_heartbeat();
+			}
 #endif // MTL_DEBUG_LOGS
+		};
 
-		return layer;
+		if ([NSThread isMainThread])
+		{
+			attach();
+		}
+		else
+		{
+			dispatch_sync(dispatch_get_main_queue(), attach);
+		}
+
+		owned = result_owned;
+		return result;
 	}
 
 	void set_metal_layer_drawable(void* layer, u32 width, u32 height, u32 format)
@@ -333,23 +355,43 @@ namespace mtl
 			return;
 		}
 
-		// The layer Qt gave the window belongs to Qt, which tears it down with the
-		// window, so only a layer from attach_metal_layer leaves the view here.  The
-		// reference attach took is released in both cases (L4).
-		if (owned)
-		{
-			if (view)
+		// N42: the view and the layer are AppKit/CoreAnimation state, so the writes
+		// and releases happen on the main thread.  The block retains the view for
+		// its own lifetime, because shutdown may release it before the block runs.
+		// It is asynchronous: shutdown can run while the main thread is joining the
+		// RSX thread, and a synchronous hop there would deadlock.
+		NSView* retained_view = view ? [static_cast<NSView*>(view) retain] : nil;
+		CAMetalLayer* retained_layer = [static_cast<CAMetalLayer*>(layer) retain];
+
+		const auto detach = ^{
+			// The layer Qt gave the window belongs to Qt, which tears it down with the
+			// window, so only a layer from attach_metal_layer leaves the view here.  The
+			// reference attach took is released in both cases (L4).
+			if (owned)
 			{
-				static_cast<NSView*>(view).layer = nil;
+				if (retained_view)
+				{
+					retained_view.layer = nil;
+				}
+
+				// The creation reference.
+				[retained_layer release];
 			}
 
-			// The creation reference.
-			[static_cast<CAMetalLayer*>(layer) release];
-		}
+			// The reference attach_metal_layer took, for an adopted Qt layer as well.
+			// It is released outside the `owned` branch so the two cases balance.
+			[retained_layer release];
+			[retained_view release];
+		};
 
-		// The reference attach_metal_layer took, for an adopted Qt layer as well.
-		// It is released outside the `owned` branch so the two cases balance.
-		[static_cast<CAMetalLayer*>(layer) release];
+		if ([NSThread isMainThread])
+		{
+			detach();
+		}
+		else
+		{
+			dispatch_async(dispatch_get_main_queue(), detach);
+		}
 	}
 
 	void* metal_layer_residency_set(void* layer)

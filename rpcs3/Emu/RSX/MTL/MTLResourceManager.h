@@ -81,6 +81,10 @@ namespace mtl
 		void init(MTL::Device* device, MTL4::CommandQueue* queue);
 		void shutdown();
 
+		// N40: a second queue (the present side's) that reaches the same allocations
+		// needs the same set attached, or its commits can see evicted heaps.
+		void attach(MTL4::CommandQueue* queue);
+
 		void make_persistent(MTL::Allocation* allocation);
 		// Publish what make_persistent added since the last commit.  The additions
 		// are batched, and the flush runs before a command buffer is committed, so
@@ -96,6 +100,7 @@ namespace mtl
 		MTL::Device* m_device = nullptr;
 		MTL4::CommandQueue* m_queue = nullptr;
 		MTL::ResidencySet* m_persistent = nullptr;
+		std::vector<MTL4::CommandQueue*> m_extra_queues;
 		std::unordered_set<MTL::Allocation*> m_published;
 		// Removals wait for the next flush so a frame's releases are one commit,
 		// not one per allocation (L7).  The set retains what it names, so the
@@ -118,8 +123,13 @@ namespace mtl
 	class resource_manager
 	{
 	public:
-		void init(const device& dev, u32 frame_count);
+		// `queue` is the queue the resources are committed on.  The present side has
+		// its own (N40), so its residency set must be attached to that queue.
+		void init(const device& dev, u32 frame_count, MTL4::CommandQueue* queue = nullptr);
 		void shutdown();
+
+		// Attach this manager's residency set to another queue (N40).
+		void attach_residency(MTL4::CommandQueue* queue);
 
 		MTL::Buffer* new_buffer(u64 length, MTL::StorageMode storage);
 		MTL::Texture* new_texture(MTL::TextureDescriptor* descriptor, MTL::StorageMode storage);

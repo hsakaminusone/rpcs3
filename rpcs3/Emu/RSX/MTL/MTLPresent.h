@@ -47,6 +47,13 @@ namespace mtl
 		u32 target_width = 0;
 		u32 target_height = 0;
 
+		// N40: the RSX completion this composition must wait for when it runs on
+		// its own queue.  The value is the flip's last commit, so every write to
+		// `source` and its resolved surfaces is visible before the present reads
+		// them.  Null when the frame encoded nothing.
+		MTL::Event* wait_event = nullptr;
+		u64 wait_value = 0;
+
 		// The diagnostics indices of the flip.  They are captured here because the
 		// flip increments them on the RSX thread and the composition reads them on
 		// the present thread.

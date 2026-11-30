@@ -63,6 +63,25 @@ fragment float4 blit_fragment(blit_vertex_output in [[stage_in]],
 {
     return source.sample(filter, in.uv);
 }
+
+// N12: a depth image cannot be a colour attachment, so its scaled copy is a
+// depth pass.  src_uv.zw carries the source/destination extent ratio, which is
+// the nearest-neighbour coordinate step.
+struct blit_depth_output
+{
+    float depth [[depth(any)]];
+};
+
+fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> source [[texture(BLIT_SOURCE_SLOT)]],
+    constant blit_values& values [[buffer(BLIT_VALUES_SLOT)]],
+    float4 position [[position]])
+{
+    const uint2 limit = uint2(source.get_width() - 1, source.get_height() - 1);
+    const uint2 coord = min(uint2(position.xy * values.src_uv.zw), limit);
+    blit_depth_output out;
+    out.depth = source.read(coord);
+    return out;
+}
 )";
 
 		std::string build_blit_source()
@@ -118,6 +137,13 @@ fragment float4 blit_fragment(blit_vertex_output in [[stage_in]],
 		// is set anyway so nothing it inherits can reject a fragment.
 		m_depth_off = create_depth_stencil_state(m_device, depth_stencil_state{});
 
+		// N12: the scaled depth copy writes the depth attachment, so its state has
+		// the compare always and the write on.
+		depth_stencil_state depth_write;
+		depth_write.depth_compare = rsx::comparison_function::always;
+		depth_write.depth_write = true;
+		m_depth_write = create_depth_stencil_state(m_device, depth_write);
+
 		// A scaled copy must not blend in texels outside the source rectangle, so
 		// both filters clamp.  The mip filter is off: the source of a transfer is a
 		// slice of guest memory and level 0 is the whole image.
@@ -167,6 +193,19 @@ fragment float4 blit_fragment(blit_vertex_output in [[stage_in]],
 		}
 
 		m_pipelines.clear();
+
+		for (const auto& [key, state] : m_depth_pipelines)
+		{
+			state->release();
+		}
+
+		m_depth_pipelines.clear();
+
+		if (m_depth_write)
+		{
+			m_depth_write->release();
+			m_depth_write = nullptr;
+		}
 
 		if (m_nearest)
 		{
@@ -247,6 +286,108 @@ fragment float4 blit_fragment(blit_vertex_output in [[stage_in]],
 
 		m_pipelines.emplace(key, state);
 		return state;
+	}
+
+	MTL::RenderPipelineState* blit_pass::depth_pipeline(MTL::PixelFormat depth_format)
+	{
+		const u64 key = static_cast<u64>(depth_format);
+
+		if (const auto it = m_depth_pipelines.find(key); it != m_depth_pipelines.end())
+		{
+			return it->second;
+		}
+
+		MTL4::LibraryFunctionDescriptor* vertex_function = MTL4::LibraryFunctionDescriptor::alloc()->init();
+		vertex_function->setLibrary(m_library);
+		vertex_function->setName(NS::String::string("blit_vertex", NS::UTF8StringEncoding));
+
+		MTL4::LibraryFunctionDescriptor* fragment_function = MTL4::LibraryFunctionDescriptor::alloc()->init();
+		fragment_function->setLibrary(m_library);
+		fragment_function->setName(NS::String::string("blit_depth_fragment", NS::UTF8StringEncoding));
+
+		MTL4::RenderPipelineDescriptor* descriptor = MTL4::RenderPipelineDescriptor::alloc()->init();
+		descriptor->setVertexFunctionDescriptor(vertex_function);
+		descriptor->setFragmentFunctionDescriptor(fragment_function);
+		// Metal 4's render pipeline descriptor carries no attachment format: the
+		// encoder checks the pass against the pipeline, as the resolve pipelines do.
+		descriptor->setRasterSampleCount(1);
+
+		NS::Error* error = nullptr;
+		MTL::RenderPipelineState* state = m_compiler->newRenderPipelineState(descriptor, m_options, &error);
+
+		vertex_function->release();
+		fragment_function->release();
+		descriptor->release();
+
+		if (!state)
+		{
+			const char* message = (error && error->localizedDescription()) ? error->localizedDescription()->utf8String() : "unknown";
+			rsx_log.error("Metal: depth blit pipeline creation failed for format %u: %s", static_cast<u32>(depth_format), message);
+			return nullptr;
+		}
+
+		m_depth_pipelines.emplace(key, state);
+		return state;
+	}
+
+	void blit_pass::scale_depth_image(command_recorder& cmd, MTL::GPUAddress values,
+		MTL::Texture* src, MTL::Texture* dst)
+	{
+		if (!m_library || !m_depth_write || !src || !dst || !values)
+		{
+			return;
+		}
+
+		const MTL::PixelFormat format = dst->pixelFormat();
+
+		if (format == MTL::PixelFormat::PixelFormatDepth32Float_Stencil8)
+		{
+			rsx_log.error("Metal 4: scaled depth blit declined a combined depth/stencil image");
+			return;
+		}
+
+		if (src->sampleCount() != 1 || dst->sampleCount() != 1 ||
+			src->pixelFormat() != format ||
+			src->textureType() != MTL::TextureType2D || dst->textureType() != MTL::TextureType2D)
+		{
+			rsx_log.error("Metal 4: scaled depth blit declined an image pair it cannot address");
+			return;
+		}
+
+		MTL::RenderPipelineState* state = depth_pipeline(format);
+		MTL4::ArgumentTable* table = cmd.blit_table();
+
+		if (!state || !table)
+		{
+			return;
+		}
+
+		MTL4::RenderPassDescriptor* descriptor = MTL4::RenderPassDescriptor::alloc()->init();
+		descriptor->setRenderTargetWidth(dst->width());
+		descriptor->setRenderTargetHeight(dst->height());
+
+		MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
+		depth->setTexture(dst);
+		depth->setLoadAction(MTL::LoadActionDontCare);
+		depth->setStoreAction(MTL::StoreActionStore);
+
+		MTL4::RenderCommandEncoder* encoder = cmd.open_pass(descriptor);
+		descriptor->release();
+
+		if (!encoder)
+		{
+			return;
+		}
+
+		table->setTexture(src->gpuResourceID(), blit_source_slot);
+		table->setAddress(values, blit_values_slot);
+		encoder->setRenderPipelineState(state);
+		encoder->setArgumentTable(table, MTL::RenderStageVertex);
+		encoder->setArgumentTable(table, MTL::RenderStageFragment);
+		encoder->setDepthStencilState(m_depth_write);
+		encoder->setCullMode(MTL::CullModeNone);
+		encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
+		encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
 	}
 
 	void blit_pass::scale_image(command_recorder& cmd, MTL::GPUAddress values,
@@ -526,6 +667,28 @@ fragment float4 blit_fragment(blit_vertex_output in [[stage_in]],
 		}
 
 		m_pass->scale_image(cmd, values, src, dst, dst_area, interpolate, level, slice, depth_plane);
+	}
+
+	void blitter::scale_depth_image(command_recorder& cmd, MTL::Texture* src, MTL::Texture* dst) const
+	{
+		if (!m_pass || !m_constants || !src || !dst)
+		{
+			return;
+		}
+
+		// src_uv.zw is the read step: one destination texel maps to this many
+		// source texels, which is the nearest-neighbour scale for the copy.
+		const f32 step_u = static_cast<f32>(src->width()) / static_cast<f32>(std::max<u32>(static_cast<u32>(dst->width()), 1));
+		const f32 step_v = static_cast<f32>(src->height()) / static_cast<f32>(std::max<u32>(static_cast<u32>(dst->height()), 1));
+		const MTL::GPUAddress values = m_constants->alloc_blit_values(0.0f, 0.0f, step_u, step_v);
+
+		if (!values)
+		{
+			rsx_log.error("Metal 4: depth blit value ring exhausted");
+			return;
+		}
+
+		m_pass->scale_depth_image(cmd, values, src, dst);
 	}
 
 	void blitter::scale_image(command_recorder& cmd, texture* src, texture* dst,

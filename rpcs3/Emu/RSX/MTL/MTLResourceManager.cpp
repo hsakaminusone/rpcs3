@@ -287,6 +287,25 @@ namespace mtl
 		m_queue->addResidencySet(m_persistent);
 	}
 
+	void residency_manager::attach(MTL4::CommandQueue* queue)
+	{
+		if (!queue || !m_persistent || queue == m_queue)
+		{
+			return;
+		}
+
+		for (const MTL4::CommandQueue* attached : m_extra_queues)
+		{
+			if (attached == queue)
+			{
+				return;
+			}
+		}
+
+		queue->addResidencySet(m_persistent);
+		m_extra_queues.push_back(queue);
+	}
+
 	void residency_manager::shutdown()
 	{
 		if (!m_queue)
@@ -297,6 +316,12 @@ namespace mtl
 		if (m_persistent)
 		{
 			// The set goes before its allocations are released (HLD-02 I7).
+			for (MTL4::CommandQueue* queue : m_extra_queues)
+			{
+				queue->removeResidencySet(m_persistent);
+			}
+
+			m_extra_queues.clear();
 			m_queue->removeResidencySet(m_persistent);
 			m_persistent->release();
 			m_persistent = nullptr;
@@ -366,7 +391,7 @@ namespace mtl
 		return m_published.count(allocation) != 0;
 	}
 
-	void resource_manager::init(const device& dev, u32 frame_count)
+	void resource_manager::init(const device& dev, u32 frame_count, MTL4::CommandQueue* queue)
 	{
 		m_device = dev.dev();
 		// N27: the slot rotation is latched once, so a config reload cannot map
@@ -381,7 +406,7 @@ namespace mtl
 
 		m_shared.init(m_device, MTL::StorageModeShared, shared_block_size);
 		m_private.init(m_device, MTL::StorageModePrivate, private_block_size);
-		m_residency.init(m_device, dev.queue());
+		m_residency.init(m_device, queue ? queue : dev.queue());
 
 		// Every heap the pools create is published to the persistent set, so heap
 		// residency covers each sub-allocation for its whole life (HLD-02 §2.6 I5).
@@ -391,6 +416,11 @@ namespace mtl
 		// The guest window is an application-lifetime resource, and every buffer
 		// binding refers to it (HLD-02 I5).
 		m_residency.make_persistent(dev.window().buffer);
+	}
+
+	void resource_manager::attach_residency(MTL4::CommandQueue* queue)
+	{
+		m_residency.attach(queue);
 	}
 
 	void resource_manager::shutdown()
