@@ -16,18 +16,12 @@
 
 namespace mtl
 {
-	namespace
-	{
-		// The section read-back needs the frame's scaler but the shared cache calls
-		// copy_texture with only the recorder.  There is one texture cache per RSX
-		// thread, so the binder publishes the same engine here (N12).
-		thread_local blitter* g_section_blitter = nullptr;
-	}
-
 	void texture_cache::set_blitter(blit_pass* pass, constants_heap* constants)
 	{
+		// N12: the read-back is a member call, so it uses this cache's own blitter.
+		// The old thread-local pointer left a caller on another thread with no
+		// scaler and a silent crop.
 		m_blitter.bind(pass, constants);
-		g_section_blitter = &m_blitter;
 	}
 
 	// A clear writes the guest's fill word into a staging buffer and copies the
@@ -680,7 +674,7 @@ namespace mtl
 
 		if (target->width() != readback_width || target->height() != readback_height)
 		{
-			if (!is_depth_format(target->pixel_format()) && g_section_blitter)
+			if (!is_depth_format(target->pixel_format()) && cmd.get_blitter())
 			{
 				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
 					target->pixel_format(), readback_width, readback_height, false);
@@ -693,7 +687,7 @@ namespace mtl
 					readback_helper = std::make_unique<texture>(&cmd.resources());
 					readback_helper->assign(image);
 
-					g_section_blitter->scale_image(cmd, target->value(), image,
+					cmd.get_blitter()->scale_image(cmd, target->value(), image,
 						areai{0, 0, static_cast<s32>(target->width()), static_cast<s32>(target->height())},
 						areai{0, 0, static_cast<s32>(readback_width), static_cast<s32>(readback_height)},
 						true);
@@ -701,9 +695,30 @@ namespace mtl
 					target = readback_helper.get();
 				}
 			}
+			else if (cmd.get_blitter() &&
+				target->pixel_format() != MTL::PixelFormat::PixelFormatDepth32Float_Stencil8)
+			{
+				// N12: the depth image cannot be a colour attachment, so its scaled
+				// copy runs as a depth pass into a pooled image of the guest size.
+				// The combined format keeps the old refusal: that pass cannot write
+				// the stencil plane, and encoding zeros would corrupt it.
+				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
+					target->pixel_format(), readback_width, readback_height, false);
+				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+				MTL::Texture* image = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
+				descriptor->release();
+
+				if (image)
+				{
+					readback_helper = std::make_unique<texture>(&cmd.resources());
+					readback_helper->assign(image);
+					cmd.get_blitter()->scale_depth_image(cmd, target->value(), image);
+					target = readback_helper.get();
+				}
+			}
 			else
 			{
-				rsx_log.error("Metal 4: a depth read-back at a size other than the guest size is not supported");
+				rsx_log.error("Metal 4: a depth read-back at a size other than the guest size has no scaler");
 			}
 		}
 

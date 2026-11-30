@@ -103,7 +103,9 @@ namespace mtl
 		// Prepare the ring.  False when a persistent object could not be created;
 		// the caller reports the failure and the core stops the RSX thread cleanly
 		// (N52).
-		bool init(device& dev, resource_manager& resources);
+		// `queue` defaults to the device's RSX queue.  The present side passes its
+		// own queue (N40), so the drawable wait it issues never stalls RSX commits.
+		bool init(device& dev, resource_manager& resources, MTL4::CommandQueue* queue = nullptr);
 		// False when the frame ring did not drain.  The caller then leaks the
 		// backend rather than freeing objects the GPU may still read (L2).
 		bool shutdown();
@@ -140,6 +142,17 @@ namespace mtl
 		// value, which is one wait on the event rather than a feedback round trip.
 		u64 open_commit_value() const { return m_completion_sequence + 1; }
 		u64 signaled_value() const { return (m_completion_event ? m_completion_event->signaledValue() : 0); }
+
+		// N40: the timeline a consumer on another queue waits on.  The value is the
+		// last commit this recorder made, so a present on its own queue reaches the
+		// frame's writes before it reads the source or signals the drawable.
+		MTL::SharedEvent* completion_event() const { return m_completion_event; }
+		u64 last_committed_value() const { return m_completion_sequence; }
+
+		// Queue a wait for `event` to reach `value` before this queue's later
+		// commits execute.  The present side calls it at the start of a composition;
+		// a no-op event or value means there is nothing to order against.
+		void wait_for_event(MTL::Event* event, u64 value);
 
 		// Wait for every committed slot to report its feedback.  A CPU-visible
 		// memory write outside a frame uses this before it publishes the value.
@@ -407,10 +420,14 @@ namespace mtl
 			u32 pad1;
 		};
 
-		enum class resolve_kind : u32
-		{
-			resolve_color,
-			present_average,
+					enum class resolve_kind : u32
+			{
+				resolve_color,
+				present_average,
+				// N16: a single-sample colour render pass.  The packed 16-bit formats
+				// are render targets but not shader-writable textures, so their resolve
+				// cannot run as a compute kernel.
+				resolve_color_render,
 			unresolve_color,
 			resolve_depth,
 			resolve_depth_stencil,

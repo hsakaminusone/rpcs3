@@ -170,6 +170,7 @@ namespace mtl
 
 		release(m_window.buffer);
 		m_window.gpu_address = 0;
+		release(m_present_queue);
 		release(m_queue);
 		release(m_device);
 	}
@@ -282,6 +283,16 @@ namespace mtl
 		if (!m_queue)
 		{
 			die("MTL4 command queue creation failed");
+		}
+
+		// N40: a second queue for the present side.  A drawable wait is a queue-wide
+		// stall, so a present that waits on its drawable must not share the queue
+		// the RSX thread commits to.  The present side is ordered behind the frame
+		// it composes by a wait on the RSX completion event instead.
+		m_present_queue = m_device->newMTL4CommandQueue();
+		if (!m_present_queue)
+		{
+			die("MTL4 present queue creation failed");
 		}
 
 		// The L3 driver pipeline cache (HLD-07 §4.2).  The prefix carries the GPU,

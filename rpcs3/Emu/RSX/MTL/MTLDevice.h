@@ -87,6 +87,12 @@ namespace mtl
 
 		MTL::Device* dev() const { return m_device; }
 		MTL4::CommandQueue* queue() const { return m_queue; }
+
+		// N40: the present side's queue when it runs on its own thread.  A drawable
+		// wait on this queue then stalls only the present side, not the RSX
+		// thread's commits, and the present side waits on the RSX completion event
+		// for the frame it composes.
+		MTL4::CommandQueue* present_queue() const { return m_present_queue; }
 		MTL4::Compiler* compiler() const { return m_compiler; }
 		MTL4::CompilerTaskOptions* pipeline_task_options() const { return m_task_options; }
 		const features& f() const { return m_features; }
@@ -152,6 +158,7 @@ namespace mtl
 
 		MTL::Device* m_device = nullptr;
 		MTL4::CommandQueue* m_queue = nullptr;
+		MTL4::CommandQueue* m_present_queue = nullptr;
 		// The generation new work uses.  Generation zero stays current until the
 		// first rotation and is never retired, because the interpreter holds it.
 		std::vector<archive_generation> m_generations;

@@ -2,6 +2,7 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+#include "MTLFormats.h"
 #include "MTLInstrumentation.h"
 #include "MTLBarrier.h"
 #include "MTLStats.h"
@@ -40,10 +41,10 @@ namespace mtl
 	}
 #endif // MTL_DIAGNOSTICS
 
-	bool command_recorder::init(device& dev, resource_manager& resources)
+	bool command_recorder::init(device& dev, resource_manager& resources, MTL4::CommandQueue* queue)
 	{
 		m_device = dev.dev();
-		m_queue = dev.queue();
+		m_queue = queue ? queue : dev.queue();
 		m_compiler = dev.compiler();
 		m_resources = &resources;
 		m_lost = &dev.lost_flag();
@@ -629,6 +630,29 @@ fragment rsx_unresolve_color_output rsx_unresolve_color(
     return out;
 }
 
+struct rsx_resolve_color_output
+{
+    float4 color [[color(0)]];
+};
+
+// N16: the packed 16-bit colour formats are not writeable textures, so the
+// per-sample resolve into their mosaic cannot be a compute kernel.  This is the
+// same mapping as rsx_resolve_color, expressed as a colour render pass.
+fragment rsx_resolve_color_output rsx_resolve_color_render(
+    texture2d_ms<float, access::read> multisampled [[texture(0)]],
+    constant rsx_resolve_params& params [[buffer(0)]],
+    float4 position [[position]])
+{
+    const uint2 out_coord = uint2(position.xy);
+    const uint2 aa_coord = out_coord / uint2(params.grid_x, params.grid_y);
+    const uint2 sample_loc = out_coord % uint2(params.grid_x, params.grid_y);
+    const uint sample_index = sample_loc.x + sample_loc.y * params.grid_x;
+
+    rsx_resolve_color_output out;
+    out.color = multisampled.read(aa_coord, sample_index);
+    return out;
+}
+
 struct rsx_resolve_depth_output
 {
     float depth [[depth(any)]];
@@ -816,6 +840,21 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			resolve_render_pipeline(resolve_kind::unresolve_depth, format, 2);
 			resolve_render_pipeline(resolve_kind::unresolve_depth, format, 4);
 		}
+
+		// N16: the packed colour formats resolve through a render pass, because a
+		// packed texture is not shader-writable.  Prebuild their pipelines with the
+		// rest, so the first such resolve does not compile on the RSX thread.
+		const MTL::PixelFormat packed_formats[] = {
+			MTL::PixelFormat::PixelFormatB5G6R5Unorm,
+			MTL::PixelFormat::PixelFormatBGR5A1Unorm,
+			MTL::PixelFormat::PixelFormatA1BGR5Unorm,
+			MTL::PixelFormat::PixelFormatABGR4Unorm,
+		};
+
+		for (const MTL::PixelFormat format : packed_formats)
+		{
+			resolve_render_pipeline(resolve_kind::resolve_color_render, format, 1);
+		}
 	}
 
 	MTL::ComputePipelineState* command_recorder::resolve_compute_pipeline(resolve_kind kind)
@@ -844,6 +883,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		switch (kind)
 		{
+		case resolve_kind::resolve_color_render:
+			fragment_name = "rsx_resolve_color_render";
+			break;
 		case resolve_kind::unresolve_color:
 			fragment_name = "rsx_unresolve_color";
 			break;
@@ -876,7 +918,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		descriptor->setFragmentFunctionDescriptor(fragment_function);
 		descriptor->setRasterSampleCount(samples);
 
-		if (kind == resolve_kind::unresolve_color)
+		if (kind == resolve_kind::unresolve_color || kind == resolve_kind::resolve_color_render)
 		{
 			descriptor->colorAttachments()->object(0)->setPixelFormat(format);
 		}
@@ -901,7 +943,69 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	bool command_recorder::resolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic)
 	{
-		if (!multisampled || !mosaic || !m_resolve_color_state)
+		if (!multisampled || !mosaic)
+		{
+			return false;
+		}
+
+		// N16: a packed 16-bit colour texture is a render target (confirmed on this
+		// device under API validation) but not a shader-writeable texture, so the
+		// compute resolve below cannot write its mosaic.  The render pass writes the
+		// same per-sample mapping through the colour attachment.
+		if (get_packed_word_layout(mosaic->pixelFormat()) != packed_word_layout::none)
+		{
+			MTL::RenderPipelineState* state = resolve_render_pipeline(
+				resolve_kind::resolve_color_render, mosaic->pixelFormat(), 1);
+
+			if (!state)
+			{
+				return false;
+			}
+
+			MTL::Buffer* params_buffer = m_resources->new_buffer(sizeof(resolve_params), MTL::StorageModeShared);
+			if (!params_buffer)
+			{
+				rsx_log.error("Metal 4: the MSAA packed colour resolve constant buffer could not be created");
+				return false;
+			}
+
+			auto* params = static_cast<resolve_params*>(params_buffer->contents());
+			params->grid_x = std::max<u32>(static_cast<u32>(mosaic->width() / multisampled->width()), 1);
+			params->grid_y = std::max<u32>(static_cast<u32>(mosaic->height() / multisampled->height()), 1);
+			params->pad0 = 0;
+			params->pad1 = 0;
+
+			MTL4::RenderPassDescriptor* descriptor = MTL4::RenderPassDescriptor::alloc()->init();
+			descriptor->setRenderTargetWidth(mosaic->width());
+			descriptor->setRenderTargetHeight(mosaic->height());
+
+			MTL::RenderPassColorAttachmentDescriptor* color = descriptor->colorAttachments()->object(0);
+			color->setTexture(mosaic);
+			color->setLoadAction(MTL::LoadActionDontCare);
+			color->setStoreAction(MTL::StoreActionStore);
+
+			MTL4::RenderCommandEncoder* encoder = open_pass(descriptor);
+			descriptor->release();
+
+			if (!encoder)
+			{
+				m_resources->defer_release(params_buffer);
+				return false;
+			}
+
+			blit_table()->setTexture(multisampled->gpuResourceID(), 0);
+			blit_table()->setAddress(params_buffer->gpuAddress(), 0);
+			encoder->setRenderPipelineState(state);
+			encoder->setArgumentTable(blit_table(), MTL::RenderStageFragment);
+			encoder->setCullMode(MTL::CullModeNone);
+			encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
+			encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
+
+			m_resources->defer_release(params_buffer);
+			return true;
+		}
+
+		if (!m_resolve_color_state)
 		{
 			return false;
 		}
@@ -2101,6 +2205,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 #endif // MTL_PERF_ENABLED
 
 		return true;
+	}
+
+	void command_recorder::wait_for_event(MTL::Event* event, u64 value)
+	{
+		if (!m_queue || !event || !value)
+		{
+			return;
+		}
+
+		m_queue->wait(event, value);
 	}
 
 	void command_recorder::mark_device_lost(const char* why)

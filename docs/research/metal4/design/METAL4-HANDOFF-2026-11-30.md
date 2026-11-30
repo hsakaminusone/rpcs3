@@ -20,9 +20,10 @@ Companion documents (authoritative, do not duplicate their internals here):
 
 The Part 2 remediation batch is committed and pushed on `metal4-dev`
 (`6afa59eb3`, clean tree, identical to `origin/metal4-dev`). All 13
-high-severity findings are closed; 45 of 52 Part 2 items are fully closed, 3 are
-partial (N48, N50, N52) and 4 are blocked on hardware/API confirmation (N16,
-N22, N40, N42). The tree builds and `build-tests/bin/rpcs3_test` passes
+high-severity findings are closed; 48 of 52 Part 2 items are fully closed and 4
+are partial (N12 combined depth/stencil scale, N48, N50, N52). The four items
+that were blocked on hardware/API confirmation (N16, N22, N40, N42) were
+unblocked by device probes and fixed in the working tree. The tree builds and `build-tests/bin/rpcs3_test` passes
 **704/704 (2 disabled)**. The one live product blocker is Demon's Souls: the
 emulator runs (audio, input, FPS all move) but the picture is **entirely black**
 because key fragment shaders fail to compile. Two root causes have been fixed
@@ -133,9 +134,22 @@ Implementation state:
 
 | State | Count | IDs |
 |---|---:|---|
-| Fully closed | 45 | N1–N15, N17–N21, N23–N39, N41, N43–N47, N49, N51 |
-| Partial | 3 | **N48**, **N50**, **N52** |
-| Blocked on confirmation | 4 | **N16**, **N22**, **N40**, **N42** |
+| Fully closed | 48 | N1–N11, N13–N22, N23–N39, N40–N47, N49, N51 |
+| Partial | 4 | **N12** (combined depth/stencil scale), **N48**, **N50**, **N52** |
+| Blocked on confirmation | 0 | — |
+
+N12, N16, N22, N40 and N42 were unblocked on 2026-11-30 with device probes
+(Apple A18 Pro, macOS 27.2, SDK 27.2, `MTL_DEBUG_LAYER=1`):
+
+- **N16:** all four packed 16-bit formats are valid render targets but reject
+  shader writes (`Non-writeable texture format ...`). The resolve now runs as a
+  single-sample colour pass for them, probed with a multisample read.
+- **N22:** 200/200 concurrent MTL4 pipeline compiles with two compilers, the
+  archive serializer attached and validation enabled, on the supported floor.
+  The pool therefore stays sized by `maximumConcurrentCompilationTaskCount()`.
+- **N40:** two command queues and shared-event waits are available; the present
+  side now has its own queue and waits on the RSX completion value.
+- **N42:** layer attach/detach and property writes now run on the main thread.
 
 ### 3.1 Item-by-item reference (severity · state · fix)
 
@@ -152,17 +166,17 @@ Implementation state:
 | N9 | M | closed | `z16_float` texel size 2 |
 | N10 | M | closed | derived per-format byte/word permutation model; MSL twin kernels |
 | N11 | M | closed | scaled readback swaps |
-| N12 | H | closed | per-call temporary colour texture + blitter; scaled depth readback refused with a log |
+| N12 | H | **partial** | per-call temporary colour texture + scaler; scaled depth readback now a depth pass for `Depth32Float`/`Depth16Unorm`; **open:** combined `Depth32Float_Stencil8` still refuses (the depth pass cannot write the stencil plane) |
 | N13 | M–H | closed | background load no longer ORs `require_unresolve` |
 | N14 | M | closed | unresolve before the draw that needs it |
 | N15 | M | closed | present extent converted out of sample units |
-| N16 | M | **blocked** | needs Metal Feature Set Tables/API confirmation that shaders may write `B5G6R5Unorm`/`BGR5A1Unorm`; fallback is a single-sample render-pass resolve |
+| N16 | M | closed | probe: packed 16-bit formats are render targets, not shader-writeable; resolve runs as a colour pass (`resolve_color_render`) with the pipelines built at init |
 | N17 | L | closed | resolve/unresolve return `bool`, flag cleared only on success |
 | N18 | L | closed | T3 leftovers, resolve pipelines built at init |
 | N19 | M | closed | interpreter border-colour emulation (Metal-only, `#ifdef _METAL_INTERPRETER`) — see §5.2 for the type bug found in it |
 | N20 | H | closed | `interpreter_status {ready,pending,refused,failed}`, non-blocking `try_get`, 2 s bounded `wait` only for interpreter draws |
 | N21 | L–M | closed | alpha-kill confined to `#ifdef _METAL_INTERPRETER` |
-| N22 | M | **blocked** | compiler concurrency needs archive-on / API-validation / cold-cache validation on macOS 26/27; fallback is a mutex + pool size 1 |
+| N22 | M | closed | probe: 200/200 concurrent compilations with the archive serializer, two compilers and validation; pool stays sized by the device maximum |
 | N23 | M | closed | `MTL_PIPELINE_LIST_VERSION` in `MTLPipeline.h` |
 | N24 | H | closed | R2 shutdown leak fixed |
 | N25 | H | closed | ZCULL gate uses the query's own `end_value` |
@@ -180,9 +194,9 @@ Implementation state:
 | N37 | H | closed | present constant rings reset |
 | N38 | H | closed | overlay temporaries retired on the present resources |
 | N39 | M | closed | present thread defaults **off** |
-| N40 | M | **blocked** | present thread waits on the drawable on the shared queue; becomes high once overlap is enabled; needs runtime/API decision |
+| N40 | M | closed | present side has its own `MTL4CommandQueue`, its own residency attachment, and waits on the RSX completion event for the frame's value |
 | N41 | M | closed | present resources fully torn down |
-| N42 | L–M | **blocked** | AppKit/CoreAnimation still touched off the main thread (`MTLMetalLayer.mm`); masked by N39 default |
+| N42 | L–M | closed | layer attach/detach and property writes run on the main thread (attach synchronously at init, detach asynchronously) |
 | N43 | L | closed | `diagnostic_present_index` increment restored |
 | N44 | L | closed | prefetched drawable not discarded unpresented |
 | N45 | L | closed | present worker is `named_thread<present_thread_context>` with `NS::AutoreleasePool`; launched with `stx::launch_retainer{}` |
