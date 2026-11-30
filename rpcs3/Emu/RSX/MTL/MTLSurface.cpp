@@ -87,15 +87,16 @@ namespace mtl
 		descriptor->setWidth(scaled_w);
 		descriptor->setHeight(scaled_h);
 		descriptor->setSampleCount(host_samples);
-		// A sampled surface reads through a view that keeps the pixel format and
-		// only changes the channel swizzle (MTLHandles.cpp, get_view), so the colour
-		// usage does not need PixelFormatView.  Apple disables lossless compression
-		// when the flag is set (C20).  The one view that does change the layout is
-		// the stencil half of a combined depth-stencil surface, so only such a
-		// surface carries the bit (MTLSurface.cpp, stencil_view).
+		// Apple disables lossless compression when PixelFormatView is set (C20), so
+		// the bit is granted only to the images that actually take a format view.
+		// There are two: the stencil half of a combined depth-stencil surface
+		// (MTLSurface.cpp, stencil_view), and the sRGB view the gamma unit samples a
+		// colour image through (MTLTextureCache.cpp, the format_ex decision).  The
+		// channel-swizzle view (MTLHandles.cpp, get_view) keeps the pixel format and
+		// needs neither.
 		MTL::TextureUsage usage = MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead;
 
-		if (m_depth && rsx::is_depth_stencil_format(get_surface_depth_format()))
+		if (m_depth ? rsx::is_depth_stencil_format(get_surface_depth_format()) : has_srgb_view(pixel_format()))
 		{
 			usage |= MTL::TextureUsagePixelFormatView;
 		}
@@ -115,12 +116,19 @@ namespace mtl
 
 			// A colour mosaic is written by a compute kernel, a depth mosaic by a
 			// render pass; both are read back by shader code.  The stencil half of a
-			// combined depth mosaic needs a castable view.
+			// combined depth mosaic needs a castable view, and a colour mosaic can be
+			// sampled through the gamma unit's sRGB view, exactly like the colour
+			// image above.
 			MTL::TextureUsage resolve_usage = MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead;
 
 			if (!depth)
 			{
 				resolve_usage |= MTL::TextureUsageShaderWrite;
+
+				if (has_srgb_view(pixel_format()))
+				{
+					resolve_usage |= MTL::TextureUsagePixelFormatView;
+				}
 			}
 			else if (rsx::is_depth_stencil_format(get_surface_depth_format()))
 			{

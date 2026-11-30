@@ -6,6 +6,8 @@
 
 #include "Emu/RSX/Core/RSXRenderBackend.h"
 
+#include "MTLDrawSubmission.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -13,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 // The present source and the CPU-upload scratch images are the only metal-cpp
 // types this header names, and it must not reach metal-cpp itself: the UI
@@ -77,6 +80,10 @@ namespace mtl
 		bool end_draw() override;
 		void clear() override;
 		void emit_geometry(u32 sub_index) override;
+
+		// R3 step 2: the clause's index arrays and vertex streams, resolved before
+		// the first encoder opens.  The encode half only consumes the result.
+		void prepare_draw_phase();
 		bool resolve_sampler_state(rsx::flags32_t& invalidated_programs) override;
 
 		bool present_frame(const rsx::display_flip_info_t& info) override;
@@ -153,6 +160,10 @@ namespace mtl
 		// Handed over, and finished by the present side.  The flip retires the
 		// frame's temporaries only once the present of that frame completed, which
 		// is the one place the RSX thread waits on the present thread.
+		// One entry per subdraw of the clause end_draw is encoding, filled by
+		// prepare_draw_phase() and read back by emit_geometry().
+		std::vector<prepared_subdraw> m_prepared_subdraws;
+
 		u64 m_present_queued = 0;
 		std::atomic<u64> m_present_completed{0};
 		// F4: flips dropped because the present side was behind past the bound.

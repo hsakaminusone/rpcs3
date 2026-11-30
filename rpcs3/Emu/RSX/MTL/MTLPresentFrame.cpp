@@ -1113,7 +1113,15 @@ namespace mtl
 		if (m_present_thread.joinable())
 		{
 			std::unique_lock lock(m_present_mutex);
-			m_present_idle.wait(lock, [this] { return m_present_completed.load(std::memory_order_acquire) >= m_present_queued; });
+			// A dropped request leaves the queue without ever being composed (F4), so
+			// the idle test counts it with the completed ones; otherwise the first
+			// drop would make this wait unsatisfiable and stall the RSX thread for
+			// good.
+			m_present_idle.wait(lock, [this]
+			{
+				return m_present_completed.load(std::memory_order_acquire) +
+					m_present_dropped.load(std::memory_order_relaxed) >= m_present_queued;
+			});
 		}
 
 		// The overlays the frame retired lose their temporary images here, and the
@@ -1195,15 +1203,20 @@ namespace mtl
 				[this] { return m_present_quit || m_present_queue.size() < 2; }))
 			{
 				m_present_queue.pop_front();
-				const u64 dropped = m_present_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+				m_present_dropped.fetch_add(1, std::memory_order_relaxed);
+				// The dropped request will never be composed, so a flip already waiting
+				// for the queue to drain has to re-test its condition now.
+				m_present_idle.notify_all();
 
+				// EXCISE-BEGIN present-drop-notice
 				// One notice per run: a present side that is this far behind is a
 				// finding, and one line per dropped flip would be a log storm.
-				if (dropped == 1)
+				if (m_present_dropped.load(std::memory_order_relaxed) == 1)
 				{
 					MTL_NOTE(2, "Metal 4: present side is %llu ms behind; the oldest queued flip is dropped",
 						static_cast<unsigned long long>(present_back_pressure_timeout.count()));
 				}
+				// EXCISE-END present-drop-notice
 			}
 
 			m_present_queue.push_back(std::make_unique<mtl::present_request>(std::move(request)));

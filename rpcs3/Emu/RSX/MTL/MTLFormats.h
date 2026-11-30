@@ -39,6 +39,16 @@ namespace mtl
 	// the format has no sRGB counterpart (T8).
 	MTL::PixelFormat to_srgb(MTL::PixelFormat format);
 
+	// Whether a texture in this format can be sampled through an sRGB view.  The
+	// gamma unit takes such a view of a bound colour image (MTLTextureCache.cpp,
+	// the format_ex decision), and Metal only allows a view that changes the
+	// pixel format on a texture created with MTLTextureUsagePixelFormatView, so
+	// every creation site asks this.
+	inline bool has_srgb_view(MTL::PixelFormat format)
+	{
+		return to_srgb(format) != MTL::PixelFormat::PixelFormatInvalid;
+	}
+
 	// The byte size of one guest texel of a texture in this format.  A
 	// Depth32Float_Stencil8 image is a host 8-byte texel but a guest z24s8
 	// 4-byte texel, and transfer arithmetic works in the guest grid (T6).  Zero
