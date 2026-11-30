@@ -81,13 +81,26 @@ namespace mtl
 		u32 vertex_base = 0;
 		u32 vertex_count = 0;
 
-		// The stream rings are bound once per frame, so only their offsets and
-		// the CPU-side pointers (for the diagnostics) travel per subdraw.
+		// The stream rings can grow in the middle of a clause: prepare allocates
+		// every subdraw before emit binds any of them, so a later allocation can
+		// retire the buffer an earlier subdraw's offsets were taken in.  The
+		// resource id and the index GPU address are therefore captured per
+		// subdraw, when its own reservation was made, and the retired buffer stays
+		// alive until the next begin_frame (R3-3).
 		u32 persistent_base = 0;
 		u32 volatile_base = 0;
+		u64 persistent_stream_id = 0;
+		u64 volatile_stream_id = 0;
+		u64 index_address = 0;
 		std::pair<u32, u32> required{};
 		void* persistent_data = nullptr;
 		void* volatile_data = nullptr;
+
+		// The 16 descriptor pairs `fill_vertex_layout_state` writes.  The fill
+		// reads the live vertex-array offsets, so it has to run while this
+		// subdraw's dependencies are still current; emit copies the result
+		// (R3-2).
+		std::array<s32, 32> layout_data{};
 
 		// The state this subdraw's encode must see, captured while its own
 		// dependencies were current (RSXDrawCommands.h, copy_transform_constants).

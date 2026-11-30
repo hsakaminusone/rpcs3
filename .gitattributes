@@ -1,0 +1,6 @@
+# Upstream keeps these two shared files with CRLF line endings.  Normalising
+# them in the index keeps a rebase from reporting the whole file as changed when
+# only the line endings differ, and checks them out with CRLF as upstream has
+# them (METAL4-BACKEND-REVIEW-PART3 R3-25).
+rpcs3/Emu/RSX/Program/GLSLInterpreter/FragmentInterpreter.glsl text eol=crlf
+rpcs3/Emu/RSX/Core/RSXRenderBackend.h text eol=crlf

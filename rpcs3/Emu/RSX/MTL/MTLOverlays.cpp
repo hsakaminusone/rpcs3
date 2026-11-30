@@ -850,8 +850,14 @@ namespace mtl
 			src.size() > 1 && src[1] ? src[1] : m_null_2d,
 		};
 
+		// R3-34: the pass uploads the whole fixed-size block, and `output_config`
+		// is shorter than it.  Copy through a zeroed block so the read never runs
+		// past the stack object and the padding is defined.
+		alignas(16) u8 uniform[overlay_uniform_size]{};
+		std::memcpy(uniform, &config, sizeof(config));
+
 		encode(encoder, constants, viewport, target, MTL::PrimitiveTypeTriangleStrip, false, false, false,
-			&config, nullptr, 0, 4, sources);
+			uniform, nullptr, 0, 4, sources);
 	}
 
 	// -- present_scale_pass -----------------------------------------------------
@@ -873,8 +879,13 @@ namespace mtl
 
 		const std::vector<MTL::Texture*> sources{ src ? src : m_null_2d, m_null_2d };
 
+		// R3-34: see the calibration pass; the ring block is `overlay_uniform_size`
+		// bytes even though this structure is shorter.
+		alignas(16) u8 uniform[overlay_uniform_size]{};
+		std::memcpy(uniform, &config, sizeof(config));
+
 		encode(encoder, constants, viewport, target, MTL::PrimitiveTypeTriangleStrip, false, false, false,
-			&config, nullptr, 0, 4, sources);
+			uniform, nullptr, 0, 4, sources);
 	}
 }
 

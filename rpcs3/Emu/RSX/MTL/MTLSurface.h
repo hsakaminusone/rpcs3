@@ -117,7 +117,8 @@ namespace mtl
 		void initialize_memory(command_recorder& cmd, rsx::surface_access access);
 		bool scaled_typeless_copy(command_recorder& cmd, surface* source, const command_recorder::typeless_region& src,
 			const command_recorder::typeless_region& dst);
-		bool can_scale_typeless(const surface* source) const;
+		bool can_scale_typeless(command_recorder& cmd, const surface* source,
+			const command_recorder::typeless_region& src, const command_recorder::typeless_region& dst) const;
 		void clear_memory(command_recorder& cmd, texture* target);
 		void load_background(command_recorder& cmd);
 		bool resolve(command_recorder& cmd);

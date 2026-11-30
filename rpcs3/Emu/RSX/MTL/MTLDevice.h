@@ -66,7 +66,9 @@ namespace mtl
 	// "Safe" before it came to mean "Fast".  A version bump is what separates
 	// the two, because the IDs themselves cannot be renumbered without another
 	// collision.
-	constexpr u32 MTL_GENERATOR_VERSION = 3;
+	// Bump when a shader-control bit or the generated program key changes shape,
+	// so a stale shaders_cache/metal cannot keep an incompatible program (R3-10).
+	constexpr u32 MTL_GENERATOR_VERSION = 4;
 
 	// The part of a cache key that changes the generated code: the generator
 	// version, the math mode, and whether vertex position invariance is on.  A

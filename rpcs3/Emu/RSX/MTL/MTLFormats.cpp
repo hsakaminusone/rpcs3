@@ -294,6 +294,15 @@ namespace mtl
 			return 8;
 		}
 
+		// `get_texel_size` reports the guest texel for Depth32Float, which is two
+		// bytes because the backend only uses the format for the z16_float pack
+		// (N9).  This helper is about real host bytes, so the depth image is four
+		// (R3-23).
+		if (format == MTL::PixelFormat::PixelFormatDepth32Float)
+		{
+			return 4;
+		}
+
 		return get_texel_size(format);
 	}
 
@@ -811,7 +820,7 @@ namespace mtl
 		return true;
 	}
 
-	bool plan_packed_word_shuffle(MTL::PixelFormat colour, bool to_host, typeless_shuffle& op)
+	bool plan_packed_word_shuffle(MTL::PixelFormat colour, u32 mode, bool to_host, typeless_shuffle& op)
 	{
 		const colour_layout_info layout = classify_colour_layout(colour);
 
@@ -821,10 +830,13 @@ namespace mtl
 			return true;
 		}
 
-		// A plain two-byte format stores the guest word unchanged; every other
-		// plain group has no 16-bit guest word.
+		// Modes 0 and 1 pack the 24-bit depth and 8-bit stencil into one 32-bit
+		// guest word, so a plain group-4 colour side (BGRA8, RGBA8, R32F) already
+		// holds exactly the words the kernel writes: nothing to shuffle.  Refusing
+		// it broke the classic depth-as-ARGB8 alias (R3-6).  Modes 2 and 3 pack a
+		// 16-bit word, which only a plain two-byte format carries unchanged.
 		op = typeless_shuffle::none;
-		return layout.group == 2;
+		return layout.group == (mode <= 1 ? 4u : 2u);
 	}
 
 	void decode_packed16_plane(void* dst, const void* src, u32 width, u32 height, u32 src_pitch, rsx::surface_color_format format)

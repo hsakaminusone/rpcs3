@@ -87,11 +87,6 @@ namespace mtl
 			std::stringstream out;
 			decompiler.emitInterpreterPrelude(out);
 
-			// Metal has no sampler border preset, so the shared body's border
-			// emulation (N19) is compiled only for this backend.  VK and GL keep
-			// their own sampler behaviour unless upstream adopts the same code.
-			out << "#define _METAL_INTERPRETER 1\n\n";
-
 			// The interpreter body writes this payload, and the fragment interpreter
 			// reads it.  The RSX unit array occupies locations 0..15, so the payload
 			// is location 16 (VKShaderInterpreter.cpp:196).
@@ -168,6 +163,12 @@ namespace mtl
 
 			std::stringstream out;
 			decompiler.emitInterpreterPrelude(out);
+
+			// Metal has no sampler border preset, so the shared fragment body's
+			// border emulation (N19) is compiled only for this backend.  VK and GL
+			// keep their own sampler behaviour unless upstream adopts the same code.
+			// The define is fragment-only: the vertex body never reads it (R3-5).
+			out << "#define _METAL_INTERPRETER 1\n\n";
 
 			out << "layout(location=16) in flat uvec4 draw_params_payload;\n\n";
 
@@ -1038,7 +1039,7 @@ namespace mtl
 			// destructor releases it.  Publish the pointer before the release
 			// store the draw path acquires.
 			pipeline->state = state;
-			pipeline->link.store(state ? interpreter_pipeline::ready : interpreter_pipeline::failed, std::memory_order_release);
+			pipeline->publish_link(state ? interpreter_pipeline::ready : interpreter_pipeline::failed);
 
 			pool->release();
 		};
@@ -1188,10 +1189,67 @@ namespace mtl
 
 		while (status == interpreter_status::pending && clock::now() < deadline)
 		{
-			// The worker publishes the library and the link; yielding lets it run
-			// without parking this thread on a condition variable the job does not
-			// signal (N20).
-			std::this_thread::yield();
+			// N20/R3-22: park on the stage that is still running.  The library
+			// and the link each signal their own condition variable, and the wait
+			// is bounded by this call's deadline.  The old yield loop spun the RSX
+			// thread for up to two seconds.
+			const auto now = clock::now();
+
+			if (now >= deadline)
+			{
+				break;
+			}
+
+			const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+			const auto vertex = m_vertex_shaders.find(request.vertex_options);
+
+			if (vertex != m_vertex_shaders.end() && vertex->second &&
+				vertex->second->state() == interpreter_library_state::compiling)
+			{
+				vertex->second->wait(left);
+			}
+			else
+			{
+				interpreter_fragment_key fragment_key;
+				fragment_key.options = request.fragment_options;
+				fragment_key.output_count = request.output_count;
+				fragment_key.mapping = request.mapping;
+
+				const auto fragment = m_fragment_shaders.find(fragment_key);
+
+				if (fragment != m_fragment_shaders.end() && fragment->second &&
+					fragment->second->state() == interpreter_library_state::compiling)
+				{
+					fragment->second->wait(left);
+				}
+				else if (vertex != m_vertex_shaders.end() && vertex->second &&
+					fragment != m_fragment_shaders.end() && fragment->second)
+				{
+					pipeline_key key;
+					key.vertex = vertex->second.get();
+					key.fragment = fragment->second.get();
+					key.properties = properties;
+
+					const auto pipeline = m_pipelines.find(key);
+
+					if (pipeline != m_pipelines.end() && pipeline->second &&
+						pipeline->second->link.load(std::memory_order_acquire) == interpreter_pipeline::compiling)
+					{
+						pipeline->second->wait_link(left);
+					}
+					else
+					{
+						// The link was queued after the probe: a short sleep covers the
+						// hand-off without a busy spin.
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					}
+				}
+				else
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+			}
+
 			status = probe();
 		}
 

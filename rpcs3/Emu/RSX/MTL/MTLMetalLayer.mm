@@ -46,6 +46,9 @@ namespace mtl
 		std::atomic<u32> format{0};
 		std::atomic<bool> visible{true};
 		std::atomic<bool> refresh_pending{false};
+		// R3-37: one screen refresh in seconds.  NSScreen is AppKit, so the
+		// main-thread refresh publishes it for the RSX thread.
+		std::atomic<f64> interval{1.0 / 60.0};
 	} g_published_layer_state;
 
 	static bool read_layer_visible(NSView* ns_view)
@@ -84,6 +87,21 @@ namespace mtl
 			g_published_layer_state.format.store(static_cast<u32>(layer.pixelFormat), std::memory_order_relaxed);
 		}
 
+		// R3-37: the adaptive present paces to this, and only the main thread may
+		// read NSScreen.
+		f64 interval = 1.0 / 60.0;
+
+		if (ns_view && ns_view.window && ns_view.window.screen)
+		{
+			const NSInteger rate = ns_view.window.screen.maximumFramesPerSecond;
+
+			if (rate > 0)
+			{
+				interval = 1.0 / static_cast<f64>(rate);
+			}
+		}
+
+		g_published_layer_state.interval.store(interval, std::memory_order_relaxed);
 		g_published_layer_state.refresh_pending.store(false, std::memory_order_release);
 	}
 
@@ -282,28 +300,30 @@ namespace mtl
 			return;
 		}
 
-		static_cast<CAMetalLayer*>(layer).displaySyncEnabled = enabled;
+		// R3-37: CAMetalLayer is main-thread state.  The setting is only re-read
+		// on an emu flip, so the queued write is applied before the next present
+		// and the RSX thread never touches the layer.
+		if ([NSThread isMainThread])
+		{
+			static_cast<CAMetalLayer*>(layer).displaySyncEnabled = enabled;
+			return;
+		}
+
+		CAMetalLayer* retained = [static_cast<CAMetalLayer*>(layer) retain];
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			retained.displaySyncEnabled = enabled;
+			[retained release];
+		});
 	}
 
 	f64 metal_layer_refresh_interval(void* view)
 	{
-		constexpr f64 default_interval = 1.0 / 60.0;
-
-		if (!view)
-		{
-			return default_interval;
-		}
-
-		NSScreen* screen = static_cast<NSView*>(view).window.screen;
-
-		if (!screen)
-		{
-			return default_interval;
-		}
-
-		const NSInteger rate = screen.maximumFramesPerSecond;
-
-		return rate > 0 ? 1.0 / static_cast<f64>(rate) : default_interval;
+		// R3-37: the main-thread refresh publishes this value; reading NSScreen
+		// from the RSX thread is not allowed.  Before the first refresh the
+		// default is the same 60 Hz fallback this used to return.
+		(void)view;
+		return g_published_layer_state.interval.load(std::memory_order_relaxed);
 	}
 
 	void detach_metal_layer(void* view, void* layer, bool owned)

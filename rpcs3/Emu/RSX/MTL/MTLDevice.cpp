@@ -13,6 +13,8 @@
 #include "util/vm.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -422,6 +424,51 @@ namespace mtl
 		std::vector<archive_file> files;
 		std::error_code error_code;
 
+		// R3-29: a `.tmp` is only an interrupted write when its session is gone.
+		// The session stamp is `<time>-<pid>`, and a second instance writing the
+		// same cache directory has a live PID: deleting its in-progress archive
+		// would abort that session's flush.
+		const auto session_is_live = [&](const std::string& name)
+		{
+			std::string rest = name.substr(file_prefix.size());
+			const auto time_dash = rest.find('-');
+
+			if (time_dash == std::string::npos)
+			{
+				return false;
+			}
+
+			rest.erase(0, time_dash + 1);
+			const auto pid_end = rest.find('-');
+
+			if (pid_end == std::string::npos || !pid_end)
+			{
+				return false;
+			}
+
+			const std::string pid_text = rest.substr(0, pid_end);
+			long pid = 0;
+
+			for (const char c : pid_text)
+			{
+				if (c < '0' || c > '9')
+				{
+					return false;
+				}
+
+				pid = pid * 10 + (c - '0');
+			}
+
+			if (pid <= 0)
+			{
+				return false;
+			}
+
+			// Signal 0 probes for existence without delivering anything.  A
+			// process of another user returns EPERM, which still means alive.
+			return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+		};
+
 		for (const auto& entry : std::filesystem::directory_iterator(directory, error_code))
 		{
 			if (!entry.is_regular_file(error_code))
@@ -436,11 +483,16 @@ namespace mtl
 				continue;
 			}
 
-			// N48: a `.tmp` is a write that a crash interrupted.  It is not a
-			// loadable archive; drop it instead of letting the directory grow.
+			// N48/R3-29: a `.tmp` is a write that a crash interrupted.  It is not a
+			// loadable archive; drop it instead of letting the directory grow, but
+			// leave a live instance's in-progress flush alone.
 			if (entry.path().extension() == ".tmp")
 			{
-				std::filesystem::remove(entry.path(), error_code);
+				if (!session_is_live(name))
+				{
+					std::filesystem::remove(entry.path(), error_code);
+				}
+
 				continue;
 			}
 

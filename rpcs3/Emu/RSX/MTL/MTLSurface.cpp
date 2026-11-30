@@ -90,15 +90,14 @@ namespace mtl
 		descriptor->setHeight(scaled_h);
 		descriptor->setSampleCount(host_samples);
 		// Apple disables lossless compression when PixelFormatView is set (C20), so
-		// the bit is granted only to the images that actually take a format view.
-		// There are two: the stencil half of a combined depth-stencil surface
-		// (MTLSurface.cpp, stencil_view), and the sRGB view the gamma unit samples a
-		// colour image through (MTLTextureCache.cpp, the format_ex decision).  The
-		// channel-swizzle view (MTLHandles.cpp, get_view) keeps the pixel format and
-		// needs neither.
+		// the bit is granted only to the images that actually change their component
+		// layout: the stencil half of a combined depth-stencil surface
+		// (MTLSurface.cpp, stencil_view).  The channel-swizzle view (MTLHandles.cpp,
+		// get_view) keeps the pixel format, and an sRGB view is not a layout change
+		// in Apple's classification, so neither needs it (R3-39).
 		MTL::TextureUsage usage = MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead;
 
-		if (m_depth ? rsx::is_depth_stencil_format(get_surface_depth_format()) : has_srgb_view(pixel_format()))
+		if (m_depth && rsx::is_depth_stencil_format(get_surface_depth_format()))
 		{
 			usage |= MTL::TextureUsagePixelFormatView;
 		}
@@ -117,20 +116,14 @@ namespace mtl
 			descriptor->setHeight(scaled_h * samples_y);
 
 			// A colour mosaic is written by a compute kernel, a depth mosaic by a
-			// render pass; both are read back by shader code.  The stencil half of a
-			// combined depth mosaic needs a castable view, and a colour mosaic can be
-			// sampled through the gamma unit's sRGB view, exactly like the colour
-			// image above.
+			// render pass; both are read back by shader code.  Only the stencil half
+			// of a combined depth mosaic needs a view that changes the component
+			// layout; a colour mosaic's sRGB view does not (R3-39).
 			MTL::TextureUsage resolve_usage = MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead;
 
 			if (!depth)
 			{
 				resolve_usage |= MTL::TextureUsageShaderWrite;
-
-				if (has_srgb_view(pixel_format()))
-				{
-					resolve_usage |= MTL::TextureUsagePixelFormatView;
-				}
 			}
 			else if (rsx::is_depth_stencil_format(get_surface_depth_format()))
 			{
@@ -350,6 +343,10 @@ namespace mtl
 		// (VKRenderTargets.cpp:1049-1054).
 		const bool accept_all = last_use_tag && test();
 
+		// The background is installed at most once, whether the predicate pass
+		// asks for it or a covering copy is refused at encode time (R3-18).
+		bool initialised = false;
+
 		// The transfers land on top of the background, so it is initialised first,
 		// unless one of them supplies every texel (VKRenderTargets.cpp:1073-1087).
 		// Only a source the recorder can actually copy may suppress the background:
@@ -391,7 +388,8 @@ namespace mtl
 					dst_region.depth = m_depth;
 					dst_region.depth_format = get_surface_depth_format();
 
-					covered = cmd.can_copy_typeless(src_region, dst_region) || can_scale_typeless(source);
+					covered = cmd.can_copy_typeless(src_region, dst_region) ||
+						can_scale_typeless(cmd, source, src_region, dst_region);
 				}
 			}
 
@@ -403,6 +401,7 @@ namespace mtl
 			else
 			{
 				initialize_memory(cmd, rsx::surface_access::memory_write);
+				initialised = true;
 			}
 		}
 
@@ -502,26 +501,48 @@ namespace mtl
 		// placement-heap garbage, so clear it rather than mark it valid (N5).
 		if (refused_cover && !copied)
 		{
-			state_flags |= rsx::surface_state_flags::erase_bkgnd;
-			clear_rw_barrier();
-			initialize_memory(cmd, access);
+			// The background is only missing when the predicate pass did not
+			// install it; clearing twice would discard a valid image (R3-18).
+			if (!initialised)
+			{
+				state_flags |= rsx::surface_state_flags::erase_bkgnd;
+				clear_rw_barrier();
+				initialize_memory(cmd, access);
+				initialised = true;
+			}
+
 			newest_tag = 0;
 		}
 
 		// The copies landed in the target image, and the next encoder samples or
-		// loads it, so they must complete first.
+		// loads it, so they must complete first.  `scaled_typeless_copy` renders
+		// through `scale_image`, and `initialize_memory` can clear through a render
+		// pass, so either may have ended the compute encoder opened above.  The
+		// recorder is the authority: reopen one for the producer barrier instead of
+		// using the stale pointer (R3-4).
 		if (copied)
 		{
-			emit_content_barrier(encoder, *this, "copy in");
+			encoder = cmd.open_compute();
+
+			if (encoder)
+			{
+				emit_content_barrier(encoder, *this, "copy in");
+			}
 		}
 
 		if (!newest_tag) [[unlikely]]
 		{
 			// No source held valid data, so the contents are undefined
-			// (VKRenderTargets.cpp:1118-1125).
-			clear_rw_barrier();
-			state_flags |= rsx::surface_state_flags::erase_bkgnd;
-			initialize_memory(cmd, access);
+			// (VKRenderTargets.cpp:1118-1125).  A clear already performed above
+			// is the same definition, so it is not repeated (R3-18).
+			if (!initialised)
+			{
+				clear_rw_barrier();
+				state_flags |= rsx::surface_state_flags::erase_bkgnd;
+				initialize_memory(cmd, access);
+				initialised = true;
+			}
+
 			ensure(state_flags == rsx::surface_state_flags::ready);
 		}
 
@@ -535,11 +556,33 @@ namespace mtl
 		}
 	}
 
-	bool surface::can_scale_typeless(const surface* source) const
+	bool surface::can_scale_typeless(command_recorder& cmd, const surface* source,
+		const command_recorder::typeless_region& src, const command_recorder::typeless_region& dst) const
 	{
 		// The built-in scaler renders a colour attachment, so it can supply a colour
 		// surface; a depth target has no such route and must initialise instead (N5).
-		return m_blitter && source && !m_depth;
+		if (!m_blitter || !source || m_depth || !src.image || !dst.image)
+		{
+			return false;
+		}
+
+		// Same host format: the scaler is the whole copy.  A different format needs
+		// the conversion into a destination-format temporary first, so the route
+		// exists only when that typeless copy does.  Promising it otherwise would
+		// clear the target in the predicate pass and then refuse the copy (R3-18).
+		if (src.image->pixelFormat() == dst.image->pixelFormat())
+		{
+			return true;
+		}
+
+		if (is_depth_format(dst.image->pixelFormat()))
+		{
+			return false;
+		}
+
+		command_recorder::typeless_region converted = dst;
+		converted.rect = areai{0, 0, dst.rect.x2 - dst.rect.x1, dst.rect.y2 - dst.rect.y1};
+		return cmd.can_copy_typeless(src, converted);
 	}
 
 	bool surface::scaled_typeless_copy(command_recorder& cmd, surface* source,
@@ -1307,10 +1350,11 @@ namespace mtl
 					static_cast<const u8*>(plane->contents()) + static_cast<usz>(source_row) * scaled_pitch,
 					guest_w, host_width, bpp);
 
-				// N11: the guest words of a scaled colour read-back are big-endian
-				// too.  The unscaled branch above swaps on the GPU, but this branch
-				// builds each row on the CPU, so the exchange happens here.
-				if (rsx::get_compatible_gcm_format(color_format).second)
+				// N11/R3-28: the guest words of a scaled read-back are big-endian
+				// too, and depth is always big-endian.  The unscaled branch above
+				// swaps on the GPU, but this branch builds each row on the CPU, so
+				// the exchange happens here with the same condition.
+				if (m_depth || rsx::get_compatible_gcm_format(color_format).second)
 				{
 					if (const u32 element_size = guest_endian_element_size(bpp))
 					{

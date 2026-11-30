@@ -1195,10 +1195,11 @@ namespace mtl
 				dst_region.depth = is_depth_format(dst_format);
 				dst_region.depth_format = depth_format_of(dst_image, dst_format);
 
-				// N6: the call site checks the result.  A refusal leaves the pooled
-				// temporary holding whatever an earlier user left there, so a
-				// resample of the same class is the fallback and a clear is the last
-				// resort.
+				// N6/R3-24: the call site checks the result.  A refusal is recovered
+				// only when both sides are plain colour images, where the scaler can
+				// resample instead.  Any other refusal leaves the pooled temporary
+				// holding whatever an earlier user left there, so it is logged and the
+				// region is skipped rather than used as if it were converted.
 				if (!cmd.copy_typeless(cmd, src_region, dst_region))
 				{
 					if (src_texel && dst_texel && !is_depth_format(src_format) && !is_depth_format(dst_format))

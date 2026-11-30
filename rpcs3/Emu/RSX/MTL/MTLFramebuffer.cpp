@@ -74,7 +74,7 @@ namespace mtl
 			key.depth = m_depth->value();
 		}
 
-		key.scratch_depth = m_scratch_depth;
+		key.scratch_depth = m_use_scratch ? m_scratch_depth : nullptr;
 
 		return key;
 	}
@@ -92,6 +92,7 @@ namespace mtl
 		m_sample_count = 1;
 		m_width = 0;
 		m_height = 0;
+		m_use_scratch = false;
 		m_has_layout = false;
 		m_has_pass_key = false;
 	}
@@ -163,7 +164,10 @@ namespace mtl
 		{
 			// No attachment at all.  The guest still rasterises here (framebufferless
 			// draws update ZPASS counters), so the set gets a depth-only scratch image
-			// and stays valid: the draw path otherwise opens no pass and NOPs.
+			// and stays valid: the draw path otherwise opens no pass and NOPs.  The
+			// flag scopes the image to this set; a later colour-only pass must not
+			// inherit it (R3-11).
+			m_use_scratch = true;
 			ensure_scratch_depth(cmd, rsx::get_format_sample_count(layout.aa_mode));
 			m_sample_count = m_scratch_samples;
 		}
@@ -356,7 +360,7 @@ namespace mtl
 				}
 			}
 		}
-		else if (m_scratch_depth)
+		else if (m_use_scratch && m_scratch_depth)
 		{
 			// A framebufferless pass.  The image is not guest data, and nothing reads
 			// it, so a depth-only pass with both actions DontCare is the whole pass:
