@@ -180,7 +180,7 @@ vec4 _border_color(const in sampler_info params)
 	return vec4(params.clamp_min_x, params.clamp_min_y, params.clamp_max_x, params.clamp_max_y);
 }
 
-bool _border_test(const in sampler_info params, const in uint bit, const in float coord)
+bool _border_test(const in sampler_info params, const in int bit, const in float coord)
 {
 	return _test_bit(params.flags, bit) && (coord < 0.0 || coord > 1.0);
 }
