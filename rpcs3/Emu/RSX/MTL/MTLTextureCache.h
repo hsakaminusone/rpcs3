@@ -406,10 +406,21 @@ namespace mtl
 			// generators).  It is a usage bit, not a format: Metal accepts it for
 			// every format the cache creates, compressed ones included, and a
 			// texture only becomes a pass's attachment when a transfer asks for it.
-			// The views this cache takes keep the pixel format and only change the
-			// channel swizzle (MTLHandles.cpp, get_view), so PixelFormatView buys
-			// nothing here and turns off lossless compression (C20).
-			descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+			//
+			// The channel-swizzle view (MTLHandles.cpp, get_view) keeps the pixel
+			// format, so it needs no extra usage.  The gamma unit's view does not:
+			// it reinterprets the same bytes as sRGB, which is a different pixel
+			// format, and Metal refuses that view unless the texture was created
+			// with PixelFormatView.  A format with no sRGB counterpart can never
+			// take such a view, so it keeps the lossless compression C20 bought.
+			MTL::TextureUsage usage = MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget;
+
+			if (has_srgb_view(format))
+			{
+				usage |= MTL::TextureUsagePixelFormatView;
+			}
+
+			descriptor->setUsage(usage);
 			return descriptor;
 		}
 

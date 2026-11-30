@@ -723,6 +723,32 @@ namespace rsx
 		}
 	}
 
+	void draw_command_processor::copy_transform_constants(std::vector<u128>& out) const
+	{
+		// The file the register decoders write is 512 slots; the shader reads the
+		// first max_transform_constants of them through the relocation table.
+		const auto& live = REGS(m_ctx)->transform_constants;
+		out.resize(std::size(live));
+		std::memcpy(out.data(), live.data(), out.size() * sizeof(u128));
+	}
+
+	void draw_command_processor::fill_vertex_program_constants_data(const u128* source, void* buffer, const std::span<const u16>& reloc_table)
+	{
+		if (!reloc_table.empty()) [[ likely ]]
+		{
+			char* dst = reinterpret_cast<char*>(buffer);
+			for (const auto& index : reloc_table)
+			{
+				utils::stream_vector_from_memory(dst, const_cast<u128*>(&source[index]));
+				dst += 16;
+			}
+		}
+		else
+		{
+			std::memcpy(buffer, source, 468 * 4 * sizeof(float));
+		}
+	}
+
 	void draw_command_processor::fill_fragment_state_buffer(void* buffer, const RSXFragmentProgram& fragment_program) const
 	{
 #pragma pack(push, 1)

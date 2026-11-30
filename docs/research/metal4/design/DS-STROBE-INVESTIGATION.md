@@ -879,6 +879,39 @@ and a 20-line `zlib` PNG writer; `build/probe/view/` holds the 2026-11-24 crops.
 Newest first. One entry per run or code change: what was done, what was measured,
 what it changes in §4/§5/§6.
 
+### 2026-11-29 — C20 and T8 contradicted each other: every gamma texture took an illegal view
+
+Found while reviewing `255b0c4cf` against the review document. This is a code
+finding, not a measurement: nothing below is confirmed on screen yet.
+
+* **What the two items did.** C20 (`MTLTextureCache.h`, `make_descriptor`;
+  `MTLSurface.cpp`, the surface image and the resolve mosaic) stopped setting
+  `MTLTextureUsagePixelFormatView` on colour textures, on the stated grounds that
+  "the views this cache takes keep the pixel format and only change the channel
+  swizzle". T8, in the *same commit*, added the gamma path: `texture_cache::
+  resolve_sampler` calls `texture::get_format_view(to_srgb(pixel_format))`
+  (`MTLTextureCache.cpp`, the `format_ex` decision) whenever the guest sets the
+  gamma bits on a format that has an sRGB counterpart — RGBA8/BGRA8/R8/RG8 and
+  BC1-BC3. That view **does** change the pixel format.
+* **Why that is a bug.** Metal only allows
+  `-newTextureViewWithPixelFormat:` on a texture created with
+  `MTLTextureUsagePixelFormatView`. Every gamma texture in a title therefore asks
+  for a view its own image does not permit. The failing set is exactly the set DS
+  draws the world with: the bound colour images, sampled through the gamma unit.
+  The HUD's 2D programs use their own atlases and formats, which is consistent
+  with "HUD intact, world flat".
+* **Fix.** The bit is now granted by format, not globally: `mtl::has_srgb_view`
+  (`MTLFormats.h`) is true exactly when `to_srgb` names a view, and the three
+  creation sites ask it. C20's compression win survives for every format that can
+  never take an sRGB view (depth, float, R32, and any format without an sRGB
+  counterpart).
+* **Status.** Syntax-checked only (`-fsyntax-only` on the four touched units);
+  not built, not run. The prediction to test is that gamma textures stop being
+  the difference between a textured world and a flat one: if `MTL_PROBE_SKIP_FP`
+  on the world programs still leaves them flat with this fix, the view was not
+  the producer and the next step is the F40 `host-sample-*-addrc07a0000` set from
+  the same run, read against this fix.
+
 ### 2026-11-26 — the skip-38 run was a no-op: fragment-program ids are run-local
 
 Run: `build/probe/run-20261125-231354-ds24e-skip38` (one F12 press,

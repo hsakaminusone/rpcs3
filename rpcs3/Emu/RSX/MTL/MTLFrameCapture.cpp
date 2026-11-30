@@ -219,13 +219,15 @@ namespace mtl
 				std::fclose(out);
 				diagnostic_image_bytes += written;
 
+				// EXCISE-BEGIN dump-truncation-note
+				// The dump is evidence; a silent truncation is worse than none.  Say
+				// so per file so a corrupt capture is never mistaken for a good one.
 				if (written != length)
 				{
-					// The dump is evidence; a silent truncation is worse than none.
-					// Say so per file so a corrupt capture is never mistaken for a good one.
 					MTL_NOTE(2, "Metal 4: dump %s truncated at %llu of %u bytes (disk full?)", path,
 						static_cast<unsigned long long>(written), length);
 				}
+				// EXCISE-END dump-truncation-note
 			}
 		}
 
