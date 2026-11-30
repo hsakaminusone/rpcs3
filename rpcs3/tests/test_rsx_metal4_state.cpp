@@ -2121,7 +2121,7 @@ TEST(MTLFormatsDepthPlane, DecodesTheGuestDepthPack)
 		}
 
 		u8 dst[4]{};
-		mtl::decode_depth_plane(dst, src, 1, 1, bpp, bpp, entry.format);
+		mtl::decode_depth_plane(dst, src, 1, 1, bpp, bpp, entry.format, mtl::source_order::guest_big_endian);
 
 		f32 value = 0.0f;
 		std::memcpy(&value, dst, sizeof(value));
@@ -2180,7 +2180,7 @@ TEST(MTLFormatsDepthPlane, EncodesTheGuestDepthPack)
 
 		// The upload's decode, which is what the read-back has to invert.
 		u8 plane[4]{};
-		mtl::decode_depth_plane(plane, guest, 1, 1, bpp, bpp, entry.format);
+		mtl::decode_depth_plane(plane, guest, 1, 1, bpp, bpp, entry.format, mtl::source_order::guest_big_endian);
 
 		// The read-back's encode, with the stencil byte taken from its own plane.
 		const u8 stencil = static_cast<u8>(entry.stencil);
@@ -2300,7 +2300,7 @@ TEST(MTLFormatsTexelSize, AnUncompressedFormatNamesItsTexel)
 		{MTL::PixelFormat::PixelFormatDepth16Unorm, 2},
 		{MTL::PixelFormat::PixelFormatRGBA8Unorm, 4},
 		{MTL::PixelFormat::PixelFormatBGRA8Unorm_sRGB, 4},
-		{MTL::PixelFormat::PixelFormatDepth32Float, 4},
+		{MTL::PixelFormat::PixelFormatDepth32Float, 2},
 		{MTL::PixelFormat::PixelFormatRGBA16Float, 8},
 		{MTL::PixelFormat::PixelFormatDepth32Float_Stencil8, 4},
 		{MTL::PixelFormat::PixelFormatRGBA32Float, 16},

@@ -657,33 +657,50 @@ namespace mtl
 
 		// Metal has no depth-bounds or sample-mask pipeline state.  The draw
 		// appends the bounds and the guest mask beside the stipple pattern
-		// (MTLConstants.h), and the fragment stage performs both tests itself.
-		// The capture reports [0,1] whenever the guest bounds test is off, so the
-		// compare always passes then and no enable flag is needed.
-		OS <<
-			"	uvec4 mtl_rasteriser_state = stipple_pattern[_fs_stipple_pattern_array_offset + "
-			<< stipple_pattern_block_count << "u];\n"
-			"	float mtl_rasteriser_depth = gl_FragCoord.z;\n";
+		// (MTLConstants.h), and the fragment stage performs the test itself.  A
+		// `discard` or a [[sample_mask]] write disables hidden-surface removal
+		// and early-Z on Apple's TBDR GPUs, so each is emitted only for a draw
+		// whose key says it is needed (N4).  The values stay in the block.
+		const bool depth_bounds_active =
+			(m_prog.ctrl & RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION) != 0;
+		const bool sample_mask_active =
+			(m_prog.ctrl & RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION) != 0;
 
-		if (m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE)
+		if (depth_bounds_active || sample_mask_active)
 		{
-			// The epilogue wrote this same encoded value to gl_FragDepth.
-			OS << "	mtl_rasteriser_depth = emulated_depth;\n";
-		}
-		else if ((m_prog.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT) &&
-			m_parr.HasParam(PF_PARAM_NONE, "vec4", "r1"))
-		{
-			// The same value the depth export above wrote.
-			OS << "	mtl_rasteriser_depth = r1.z;\n";
+			OS <<
+				"	uvec4 mtl_rasteriser_state = stipple_pattern[_fs_stipple_pattern_array_offset + "
+				<< stipple_pattern_block_count << "u];\n";
 		}
 
-		OS <<
-			"	if (mtl_rasteriser_depth < uintBitsToFloat(mtl_rasteriser_state.x) ||\n"
-			"		mtl_rasteriser_depth > uintBitsToFloat(mtl_rasteriser_state.y))\n"
-			"	{\n"
-			"		discard;\n"
-			"	}\n\n"
-			"	gl_SampleMask[0] = int(mtl_rasteriser_state.z);\n\n";
+		if (depth_bounds_active)
+		{
+			OS << "	float mtl_rasteriser_depth = gl_FragCoord.z;\n";
+
+			if (m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE)
+			{
+				// The epilogue wrote this same encoded value to gl_FragDepth.
+				OS << "	mtl_rasteriser_depth = emulated_depth;\n";
+			}
+			else if ((m_prog.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT) &&
+				m_parr.HasParam(PF_PARAM_NONE, "vec4", "r1"))
+			{
+				// The same value the depth export above wrote.
+				OS << "	mtl_rasteriser_depth = r1.z;\n";
+			}
+
+			OS <<
+				"	if (mtl_rasteriser_depth < uintBitsToFloat(mtl_rasteriser_state.x) ||\n"
+				"		mtl_rasteriser_depth > uintBitsToFloat(mtl_rasteriser_state.y))\n"
+				"	{\n"
+				"		discard;\n"
+				"	}\n\n";
+		}
+
+		if (sample_mask_active)
+		{
+			OS << "	gl_SampleMask[0] = int(mtl_rasteriser_state.z);\n\n";
+		}
 
 		OS << "}\n";
 	}

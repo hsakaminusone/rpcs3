@@ -40,9 +40,7 @@ namespace mtl
 		// target appearing or changing, and a zcull buffer replacement.
 		return same_framebuffer(layout, other.layout)
 			&& color == other.color
-			&& resolve == other.resolve
 			&& depth == other.depth
-			&& depth_resolve == other.depth_resolve
 			&& scratch_depth == other.scratch_depth
 			&& visibility == other.visibility
 			&& color_count == other.color_count
@@ -69,21 +67,11 @@ namespace mtl
 			}
 
 			key.color[index] = m_color[index]->value();
-
-			if (texture* resolve = m_color[index]->resolve_surface.get())
-			{
-				key.resolve[index] = resolve->value();
-			}
 		}
 
 		if (m_depth)
 		{
 			key.depth = m_depth->value();
-
-			if (texture* depth_resolve = m_depth->resolve_surface.get())
-			{
-				key.depth_resolve = depth_resolve->value();
-			}
 		}
 
 		key.scratch_depth = m_scratch_depth;

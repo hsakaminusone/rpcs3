@@ -461,6 +461,13 @@ namespace gcm
 		RSX_SHADER_CONTROL_INSTANCED_CONSTANTS      = 0x00020000, // Support instance ID offsets when loading constants
 		RSX_SHADER_CONTROL_INTERPRETER_MODEL        = 0x00040000, // Compile internals expecting interpreter
 
+		// Metal has no pipeline state for either of these, so the fragment stage
+		// performs them itself.  The bits are set on the draw's copy of the
+		// fragment program key, never by the guest, so a draw that leaves both
+		// off gets a program without the discard or the sample-mask write (N4).
+		RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION   = 0x00002000, // Fragment stage emulates the depth-bounds test
+		RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION    = 0x00004000, // Fragment stage writes the guest sample mask
+
 		RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER         = 0x00080000, // Quantize outputs to 8-bit FBO
 		RSX_SHADER_CONTROL_SRGB_FRAMEBUFFER         = 0x00100000, // Outputs are SRGB. We could reuse UNKNOWN1 but we just keep the namespaces separate.
 		RSX_SHADER_CONTROL_F16_FRAMEBUFFER          = 0x00001000, // Quantize 32-bit outputs to the fp16 FBO using RSX conversion rules

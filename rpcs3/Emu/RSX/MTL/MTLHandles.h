@@ -98,6 +98,12 @@ namespace mtl
 		virtual rsx::format_class format_class() const { return m_format_class; }
 		void set_format_class(rsx::format_class format_class) { m_format_class = format_class; }
 
+		// The guest format a section was created for.  The depth conversion needs it
+		// to tell a z24s8_float texture from z24s8_uint, because both live in
+		// Depth32Float_Stencil8 (N8).
+		void set_guest_format(u32 gcm_format) { m_gcm_format = gcm_format; }
+		u32 get_guest_format() const { return m_gcm_format; }
+
 		void set_native_component_layout(const std::array<MTL::TextureSwizzle, 4>& layout)
 		{
 			if (m_native_layout == layout)
@@ -131,6 +137,7 @@ namespace mtl
 		std::unordered_map<u32, std::unique_ptr<texture>> m_views;
 		std::unique_ptr<texture> m_format_view;
 		MTL::PixelFormat m_format_view_format = MTL::PixelFormat::PixelFormatInvalid;
+		u32 m_gcm_format = 0;
 		MTL::TextureSwizzleChannels m_view_channels{};
 		bool m_view_channels_set = false;
 		std::array<MTL::TextureSwizzle, 4> m_native_layout =
@@ -154,18 +161,16 @@ namespace mtl
 
 		// A borrowed import is owned by the resource manager, not by this object
 		// (the guest window, or a per-block import that a later mapping
-		// notification drops).  The handle retains it anyway: the surface cache can
-		// hold a buffer object across a block replacement, and a raw pointer it does
-		// not own would dangle (R1-window).  ~handle defers the matching release.
-		void borrow(MTL::Buffer* value, u32 address, u32 length)
+		// notification drops).  N34: the handle must not own it either.  Retaining
+		// it made ~handle call defer_release, and that path removes the allocation
+		// from the persistent residency set, so a DMA buffer that borrowed the
+		// guest window evicted every buffer binding.  The caller keeps the import
+		// alive through its own lifetime.
+		void borrow(MTL::Buffer* value, u32 guest_address, u32 import_offset, u32 length)
 		{
-			if (value)
-			{
-				value->retain();
-			}
-
-			adopt(value, true);
-			base_address = address;
+			adopt(value, false);
+			base_address = guest_address;
+			offset_in_buffer = import_offset;
 			range_length = length;
 		}
 
@@ -173,6 +178,11 @@ namespace mtl
 
 		// The guest range this object covers (surface_cache_dma.hpp:60,104).
 		u32 base_address = 0;
+		// N35: the guest address and the offset inside the imported buffer are
+		// different numbers.  A no-copy import starts at an offset into the guest
+		// window; a per-block import starts at zero in its own buffer.  Mixing
+		// them into base_address made a read-back write the wrong guest range.
+		u32 offset_in_buffer = 0;
 		u32 range_length = 0;
 
 		u32 operator*() const { return range_length; }

@@ -589,7 +589,7 @@ namespace mtl
 		// winding of every triangle.  The destination is host-endian u32, the same
 		// form the shared writer produces.  Quad strips are left to the native path.
 		u32 convert_strip_to_list(std::span<std::byte> dst, std::span<const std::byte> src,
-			rsx::primitive_type primitive, u32& min_index, u32& max_index)
+			rsx::primitive_type primitive, u32 index_base, u32& min_index, u32& max_index)
 		{
 			const u32 count = static_cast<u32>(std::min(dst.size() / sizeof(u32), src.size() / sizeof(u32)));
 			u32 written = 0;
@@ -599,7 +599,12 @@ namespace mtl
 			{
 				be_t<u32> word;
 				std::memcpy(&word, src.data() + index * sizeof(u32), sizeof(u32));
-				return word.value();
+
+				// N28: rebase while converting.  The guest adds the base and masks
+				// to 20 bits before fetching, and the list holds no strip restart,
+				// so 0xFFFFFFFF becomes a real (wrapped) vertex instead of the
+				// restart value.
+				return (word.value() + index_base) & 0xFFFFFu;
 			};
 
 			const auto push = [&](u32 value)
@@ -674,6 +679,9 @@ namespace mtl
 			byte_ring& index_ring;
 			const rsx::vertex_input_layout& layout;
 			const bool flat;
+			// N29: a ring failure inside a visitor cannot log through the renderer,
+			// so it raises this flag and the caller names the ring once.
+			bool& ring_dropped;
 
 			// The expansion predicate of this draw.  A native primitive reads the
 			// guest array directly; the rest go through the shared writer, and
@@ -709,6 +717,7 @@ namespace mtl
 					{
 						// TODO(excise): level 2; a draw the ring could not hold is
 						// dropped silently, which is one way a quad disappears.
+						ring_dropped = true;
 						MTL_PROBE_LATCH(2, "draw/skipped ring exhausted expansion");
 						return {};
 					}
@@ -827,18 +836,26 @@ namespace mtl
 
 					if (!list_dst)
 					{
+						ring_dropped = true;
 						MTL_PROBE_LATCH(2, "draw/skipped ring exhausted strip list");
 						return {};
 					}
 
+					const u32 index_base = ctx.register_state->vertex_data_base_index();
+
 					vertex_input_state result;
 					result.vertex_draw_count = convert_strip_to_list({ static_cast<std::byte*>(list_dst), list_length },
-						command.raw_index_buffer, clause.primitive, result.min_index, result.max_index);
+						command.raw_index_buffer, clause.primitive, index_base, result.min_index, result.max_index);
 					result.has_index_buffer = true;
 					result.index_type = rsx::index_array_type::u32;
 					result.index_offset = list_offset;
 					result.index_length = list_length;
 					result.converted_to_list = true;
+					// The converted values already include the base, so the shader
+					// must not add it again; it still offsets the vertex id by the
+					// minimum (N28).
+					result.index_rebase = true;
+					result.vertex_index_offset = index_base;
 					return result;
 				}
 
@@ -849,6 +866,7 @@ namespace mtl
 				if (!dst)
 				{
 					// TODO(excise): level 2; see the expansion site.
+					ring_dropped = true;
 					MTL_PROBE_LATCH(2, "draw/skipped ring exhausted indexed");
 					return {};
 				}
@@ -1003,6 +1021,7 @@ namespace mtl
 					if (!dst)
 					{
 						// TODO(excise): level 2; see the expansion site.
+						ring_dropped = true;
 						MTL_PROBE_LATCH(2, "draw/skipped ring exhausted inline");
 						return {};
 					}
@@ -1550,9 +1569,15 @@ u32 diagnostic_sampled_count = 0;
 
 			// The index array and the vertex range of this subdraw
 			// (GLVertexBuffers.cpp:66-150).
+			bool index_ring_dropped = false;
 			prepared.input = std::visit(
-				draw_command_visitor{ *m_ctx, frame.constants.index_ring(), frame.vertex_layout, flat },
+				draw_command_visitor{ *m_ctx, frame.constants.index_ring(), frame.vertex_layout, flat, index_ring_dropped },
 				RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state));
+
+			if (index_ring_dropped)
+			{
+				note_draw_dropped("index");
+			}
 
 			if (prepared.input.vertex_draw_count == 0)
 			{
@@ -1590,6 +1615,7 @@ u32 diagnostic_sampled_count = 0;
 				{
 					// TODO(excise): level 2; a draw the vertex ring could not hold is
 					// dropped silently, which is one way a quad disappears.
+					note_draw_dropped("vertex-persistent");
 					MTL_PROBE_LATCH(2, "draw/skipped ring exhausted persistent");
 					m_prepared_subdraws.push_back(std::move(prepared));
 					++sub_index;
@@ -2367,12 +2393,27 @@ u32 diagnostic_sampled_count = 0;
 		const bool compile_async = shadermode != shader_mode::recompiler &&
 		                           !(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
 
+		// Metal has no depth-bounds or sample-mask pipeline field, so the fragment
+		// stage emulates them.  Both cost hidden-surface removal, so the draw's
+		// program key carries a bit for each only when this draw needs it (N4).
+		// The copy is the cache key; the shared guest program is left untouched.
+		RSXFragmentProgram fragment_key = m_ctx->program.fragment_program;
+		if (m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled)
+		{
+			fragment_key.ctrl |= RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION;
+		}
+		if (m_ctx->draw_state.multisample.msaa_enabled &&
+			m_ctx->draw_state.multisample.sample_mask != 0xFFFF)
+		{
+			fragment_key.ctrl |= RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION;
+		}
+
 		const auto build_real = [&](bool allow_async)
 		{
 			const auto data = frame.programs.get_graphics_pipeline(
 				&m_ctx->program.cache_hint,
 				m_ctx->program.vertex_program,
-				m_ctx->program.fragment_program,
+				fragment_key,
 				properties,
 				allow_async,
 				true,
@@ -2397,42 +2438,59 @@ u32 diagnostic_sampled_count = 0;
 			build_real(compile_async);
 		}
 
+		// N20: what the interpreter said about this request.  `pending` is the only
+		// state interpreter-only mode may wait on; a refusal or a failed link is
+		// what the synchronous real build covers.
+		interpreter_status interpreter_state = interpreter_status::refused;
+		bool interpreter_requested = false;
+		pipeline_properties interpreter_properties = properties;
+
 		if (interpreter_only || !program || !program->state)
 		{
 			// Only a miss reaches the interpreter.  `try_get` queues a first-use
-			// library or link on the compiler and returns null without waiting, so
-			// the RSX thread never stalls here (C17/C26).
+			// library or link on the compiler and reports `pending` without
+			// waiting, so the RSX thread never stalls here (C17/C26).
 			if (interpreter_enabled &&
 				frame.interpreter.build_request(*m_ctx, m_ctx->program.vertex_program, m_ctx->program.fragment_program,
 					m_ctx->program.vp_metadata, m_ctx->program.fp_metadata, interpreted_request))
 			{
+				interpreter_requested = true;
+
 				// The interpreter declares only the outputs it writes.  The real
 				// pipeline still sees the unmodified mask, so the trim is a copy.
-				pipeline_properties interpreter_properties = properties;
-
 				for (u32 index = interpreted_request.output_count; index < interpreter_properties.write_mask.size(); ++index)
 				{
 					interpreter_properties.write_mask[index] = MTL::ColorWriteMaskNone;
 				}
 
-				interpreted = frame.interpreter.try_get(interpreted_request, interpreter_properties);
+				interpreter_state = frame.interpreter.try_get(interpreted_request, interpreter_properties, interpreted);
 
 				// TODO(excise): level 2; the source is eligible but its pipeline is
 				// not ready yet, so this draw takes the real-pipeline path or the
 				// skip.
-				if (!interpreted)
+				if (interpreter_state != interpreter_status::ready)
 				{
 					MTL_PROBE_LATCH(2, "interpreter/pipeline not ready");
 				}
 			}
 		}
 
-		if (interpreter_only && !interpreted && !(program && program->state))
+		if (interpreter_only && !(program && program->state) && interpreter_state != interpreter_status::ready)
 		{
-			// LLD §10.4: interpreter-only keeps the no-skip guarantee.  When the
-			// shared body cannot represent the program, or its first link failed,
-			// build the real pipeline synchronously and use it.
-			build_real(false);
+			// LLD §10.4: interpreter-only keeps the no-skip guarantee.  A pending
+			// link is waited for (bounded) so the real shader is not compiled on
+			// the RSX thread; only a refused or permanently failed request builds
+			// the real pipeline synchronously (N20).
+			if (interpreter_requested && interpreter_state == interpreter_status::pending)
+			{
+				interpreter_state = frame.interpreter.wait(interpreted_request, interpreter_properties,
+					interpreted, std::chrono::milliseconds(2000));
+			}
+
+			if (interpreter_state != interpreter_status::ready)
+			{
+				build_real(false);
+			}
 		}
 
 		if (interpreted && !(program && program->state))
@@ -2543,6 +2601,7 @@ u32 diagnostic_sampled_count = 0;
 
 				if (!block)
 				{
+					note_draw_dropped("interpreter-vertex");
 					rsx_log.error("Metal: interpreter vertex instruction ring exhausted");
 					return false;
 				}
@@ -2575,6 +2634,7 @@ u32 diagnostic_sampled_count = 0;
 
 				if (!block)
 				{
+					note_draw_dropped("interpreter-fragment");
 					rsx_log.error("Metal: interpreter fragment instruction ring exhausted");
 					return false;
 				}
@@ -2958,11 +3018,28 @@ u32 diagnostic_sampled_count = 0;
 		// The indexed-constant tables of a hardware-instanced draw.  The shared
 		// helper replays the clause, so it runs before the subdraw loop
 		// (RSXDrawCommands.cpp:743-751).
+		frame.draw_dropped = false;
+
 		if (m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS)
 		{
+			// N29: the shared filler writes through whatever the callback returns,
+			// so a failed allocation must still hand it `size` writable bytes.
+			// The write goes to a scratch block and the draw is dropped below.
+			thread_local std::vector<std::byte> lookup_scratch;
+			thread_local std::vector<std::byte> constants_scratch;
+
 			rsx::io_buffer lookup([&](usz size) -> std::tuple<void*, usz>
 			{
 				s32* block = frame.constants.alloc_instancing_lookup(static_cast<u32>(size / sizeof(s32)));
+
+				if (!block)
+				{
+					note_draw_dropped("instancing");
+					frame.draw_dropped = true;
+					lookup_scratch.resize(size);
+					return { lookup_scratch.data(), size };
+				}
+
 				frame.instancing_lookup = frame.constants.instancing_lookup_address();
 				return { block, size };
 			});
@@ -2970,6 +3047,15 @@ u32 diagnostic_sampled_count = 0;
 			rsx::io_buffer constants([&](usz size) -> std::tuple<void*, usz>
 			{
 				vec4_block* block = frame.constants.alloc_instancing_constants(static_cast<u32>(size / sizeof(vec4_block)));
+
+				if (!block)
+				{
+					note_draw_dropped("instancing");
+					frame.draw_dropped = true;
+					constants_scratch.resize(size);
+					return { constants_scratch.data(), size };
+				}
+
 				frame.instancing_constants = frame.constants.instancing_constants_address();
 				return { block, size };
 			});
@@ -2979,6 +3065,12 @@ u32 diagnostic_sampled_count = 0;
 			// relocation table, so the instance tables stride like the shader
 			// (RSXDrawCommands.cpp:755-756; VKGSRender.cpp:2167-2168).
 			RSX(m_ctx)->GRAPH_frontend().fill_constants_instancing_buffer(lookup, constants, frame.compiled_vertex);
+
+			if (frame.draw_dropped)
+			{
+				// Nothing encodes the missing tables; the scratch write is discarded.
+				return false;
+			}
 		}
 		else
 		{

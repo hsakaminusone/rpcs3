@@ -156,6 +156,16 @@
 #define MTL_DIAGNOSTICS (MTL_DEBUG_LOGS || MTL_PERF_ENABLED)
 #endif
 
+// N51: the umbrella really is one switch.  Before this, MTL_DIAGNOSTICS=0 left
+// MTL_DEBUG_LOGS at its default of 1, so the text family and its hot-path
+// checks compiled into the "off" build.
+#if !MTL_DIAGNOSTICS
+#undef MTL_DEBUG_LOGS
+#define MTL_DEBUG_LOGS 0
+#undef MTL_PERF_ENABLED
+#define MTL_PERF_ENABLED 0
+#endif
+
 // Frames between two performance reports, while the counters are on.
 #ifndef MTL_PROBE_INTERVAL
 #define MTL_PROBE_INTERVAL 300

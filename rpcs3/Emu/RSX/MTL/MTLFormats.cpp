@@ -263,6 +263,9 @@ namespace mtl
 		case MTL::PixelFormat::PixelFormatABGR4Unorm:
 		case MTL::PixelFormat::PixelFormatRG8Unorm:
 		case MTL::PixelFormat::PixelFormatRG8Snorm:
+		case MTL::PixelFormat::PixelFormatDepth32Float:
+			// The backend uses Depth32Float only for the guest z16_float pack, whose
+			// guest texel is two bytes (N9).
 			return 2;
 		case MTL::PixelFormat::PixelFormatRGBA8Unorm:
 		case MTL::PixelFormat::PixelFormatBGRA8Unorm:
@@ -271,7 +274,6 @@ namespace mtl
 		case MTL::PixelFormat::PixelFormatR32Float:
 		case MTL::PixelFormat::PixelFormatRG16Float:
 		case MTL::PixelFormat::PixelFormatRG16Unorm:
-		case MTL::PixelFormat::PixelFormatDepth32Float:
 			return 4;
 		case MTL::PixelFormat::PixelFormatRGBA16Float:
 			return 8;
@@ -367,7 +369,7 @@ namespace mtl
 		}
 	}
 
-	void decode_depth_plane(void* dst, const void* src, u32 width, u32 height, u32 src_pitch, u32 src_bpp, rsx::surface_depth_format2 format)
+	void decode_depth_plane(void* dst, const void* src, u32 width, u32 height, u32 src_pitch, u32 src_bpp, rsx::surface_depth_format2 format, source_order order)
 	{
 		ensure(depth_format_needs_decode(format) || format == rsx::surface_depth_format2::z16_uint);
 
@@ -383,9 +385,16 @@ namespace mtl
 		{
 			for (u32 x = 0; x < width; ++x)
 			{
-				// The guest plane is big-endian, so the word is read as one guest
-				// element and re-interpreted as a native value (T2).
-				const u32 word = src_bpp == 4 ? static_cast<u32>(read_from_ptr_unsafe<be_t<u32>>(src_row, x * 4)) : static_cast<u32>(read_from_ptr_unsafe<be_t<u16>>(src_row, x * 2));
+				// The word is read in the order the caller's source holds it: the
+				// guest window is big-endian, an uploader staging buffer is native
+				// (N1).
+				const u32 word = src_bpp == 4
+					? (order == source_order::guest_big_endian
+						? static_cast<u32>(read_from_ptr_unsafe<be_t<u32>>(src_row, x * 4))
+						: read_from_ptr_unsafe<u32>(src_row, x * 4))
+					: (order == source_order::guest_big_endian
+						? static_cast<u32>(read_from_ptr_unsafe<be_t<u16>>(src_row, x * 2))
+						: static_cast<u32>(read_from_ptr_unsafe<u16>(src_row, x * 2)));
 				const f32 value = rsx::get_depth_clear_value(format, src_bpp == 4 ? (word >> 8) : (word & 0xFFFF));
 				std::memcpy(dst_row + x * 4, &value, sizeof(value));
 			}
@@ -395,7 +404,7 @@ namespace mtl
 		}
 	}
 
-	void decode_stencil_plane(void* dst, const void* src, u32 width, u32 height, u32 src_pitch, u32 src_bpp, u32 dst_pitch)
+	void decode_stencil_plane(void* dst, const void* src, u32 width, u32 height, u32 src_pitch, u32 src_bpp, u32 dst_pitch, source_order order)
 	{
 		const u8* src_row = static_cast<const u8*>(src);
 		u8* dst_row = static_cast<u8*>(dst);
@@ -406,8 +415,12 @@ namespace mtl
 			{
 				// Only the z24s8 packs carry a stencil byte, and both store it in the
 				// low byte of the 32-bit word (the float form keeps it in the low
-				// mantissa bits, which is the same byte).
-				const u32 word = src_bpp == 4 ? static_cast<u32>(read_from_ptr_unsafe<be_t<u32>>(src_row, x * 4)) : 0u;
+				// mantissa bits, which is the same byte).  The word order follows the
+				// caller's source (N1).
+				const u32 word = src_bpp != 4 ? 0u
+					: (order == source_order::guest_big_endian
+						? static_cast<u32>(read_from_ptr_unsafe<be_t<u32>>(src_row, x * 4))
+						: read_from_ptr_unsafe<u32>(src_row, x * 4));
 				dst_row[x] = static_cast<u8>(word);
 			}
 
@@ -508,48 +521,310 @@ namespace mtl
 		}
 	}
 
-	namespace
+	packed_word_layout get_packed_word_layout(MTL::PixelFormat format)
 	{
-		// r5g6b5 is an involution: the guest pack (R[15:11] G[10:5] B[4:0]) and the Metal
-		// packed word (B5G6R5Unorm: B[15:11] G[10:5] R[4:0]) trade the five-bit red and
-		// blue fields; the six green bits keep their place.
-		u16 permute_r5g6b5(u16 value)
+		switch (format)
 		{
-			return static_cast<u16>(((value & 0x001Fu) << 11) | (value & 0x07E0u) | ((value >> 11) & 0x001Fu));
+		case MTL::PixelFormat::PixelFormatB5G6R5Unorm:
+			return packed_word_layout::r5g6b5;
+		case MTL::PixelFormat::PixelFormatBGR5A1Unorm:
+			return packed_word_layout::x1r5g5b5;
+		case MTL::PixelFormat::PixelFormatA1BGR5Unorm:
+			return packed_word_layout::a1bgr5;
+		case MTL::PixelFormat::PixelFormatABGR4Unorm:
+			return packed_word_layout::abgr4;
+		default:
+			return packed_word_layout::none;
 		}
+	}
 
-		// x1r5g5b5_* (guest pack x[15] R[14:10] G[9:5] B[4:0]) against BGR5A1Unorm
-		// (B[15:11] G[10:6] R[5:1] A[0]).  The x1/o1 bit keeps its stored value: the
-		// guest read of the alpha channel is governed by the surface's component layout
-		// (zero or one), and the fragment stores no semantic bit there.
-		u16 x1r5g5b5_to_host(u16 value)
+	u16 packed_word_to_host(u16 value, packed_word_layout layout)
+	{
+		switch (layout)
 		{
+		case packed_word_layout::r5g6b5:
+			// The guest pack is R[15:11] G[10:5] B[4:0]; B5G6R5Unorm stores
+			// B[15:11] G[10:5] R[4:0].  The six green bits keep their place, so the
+			// permutation is its own inverse.
+			return static_cast<u16>(((value & 0x001Fu) << 11) | (value & 0x07E0u) | ((value >> 11) & 0x001Fu));
+		case packed_word_layout::x1r5g5b5:
+			// The guest pack is x[15] R[14:10] G[9:5] B[4:0]; BGR5A1Unorm is
+			// B[15:11] G[10:6] R[5:1] A[0].  The x1/o1 bit keeps its stored value:
+			// the guest alpha read is governed by the surface's component layout.
 			return static_cast<u16>(((value >> 15) & 0x0001u) |
 				(((value >> 10) & 0x001Fu) << 1) |
 				(((value >> 5) & 0x001Fu) << 6) |
 				((value & 0x001Fu) << 11));
+		case packed_word_layout::a1bgr5:
+			// A1R5G5B5 (A[15] R[14:10] G[9:5] B[4:0]) against A1BGR5Unorm
+			// (A[15] B[14:10] G[9:5] R[4:0]): only the five-bit red and blue fields
+			// trade places.
+			return static_cast<u16>((value & 0x8000u) | ((value & 0x001Fu) << 10) |
+				(value & 0x03E0u) | ((value >> 10) & 0x001Fu));
+		case packed_word_layout::abgr4:
+			// A4R4G4B4 (A[15:12] R[11:8] G[7:4] B[3:0]) against ABGR4Unorm
+			// (A[15:12] B[11:8] G[7:4] R[3:0]): the red and blue nibbles trade.
+			return static_cast<u16>((value & 0xF0F0u) | ((value & 0x000Fu) << 8) | ((value >> 8) & 0x000Fu));
+		case packed_word_layout::none:
+		default:
+			return value;
 		}
+	}
 
-		u16 x1r5g5b5_to_guest(u16 value)
+	u16 packed_word_to_guest(u16 value, packed_word_layout layout)
+	{
+		switch (layout)
 		{
+		case packed_word_layout::r5g6b5:
+		case packed_word_layout::a1bgr5:
+		case packed_word_layout::abgr4:
+			// These three permutations are self-inverse.
+			return packed_word_to_host(value, layout);
+		case packed_word_layout::x1r5g5b5:
+			// The inverse of the x1r5g5b5 mapping above: host BGR5A1 fields back to
+			// the guest x1R5G5B5 fields.
 			return static_cast<u16>(((value & 0x0001u) << 15) |
 				(((value >> 1) & 0x001Fu) << 10) |
 				(((value >> 6) & 0x001Fu) << 5) |
 				((value >> 11) & 0x001Fu));
+		case packed_word_layout::none:
+		default:
+			return value;
+		}
+	}
+
+	u32 get_colour_byte_reversal_group(MTL::PixelFormat format)
+	{
+		switch (format)
+		{
+		case MTL::PixelFormat::PixelFormatR8Unorm:
+			return 1;
+		case MTL::PixelFormat::PixelFormatR16Unorm:
+		case MTL::PixelFormat::PixelFormatRG8Unorm:
+		case MTL::PixelFormat::PixelFormatRG8Snorm:
+		case MTL::PixelFormat::PixelFormatRG16Unorm:
+		case MTL::PixelFormat::PixelFormatRG16Float:
+		case MTL::PixelFormat::PixelFormatRGBA16Float:
+			return 2;
+		case MTL::PixelFormat::PixelFormatBGRA8Unorm:
+		case MTL::PixelFormat::PixelFormatBGRA8Unorm_sRGB:
+		case MTL::PixelFormat::PixelFormatRGBA8Unorm:
+		case MTL::PixelFormat::PixelFormatRGBA8Unorm_sRGB:
+		case MTL::PixelFormat::PixelFormatR32Float:
+		case MTL::PixelFormat::PixelFormatRGBA32Float:
+			return 4;
+		default:
+			// Packed (the packed_word_layout path owns those), compressed, depth,
+			// and any format with no defined reversal.
+			return 0;
+		}
+	}
+
+	namespace
+	{
+		packed_word_layout get_surface_packed_word_layout(rsx::surface_color_format format)
+		{
+			switch (format)
+			{
+			case rsx::surface_color_format::r5g6b5:
+				return packed_word_layout::r5g6b5;
+			case rsx::surface_color_format::x1r5g5b5_z1r5g5b5:
+			case rsx::surface_color_format::x1r5g5b5_o1r5g5b5:
+				return packed_word_layout::x1r5g5b5;
+			default:
+				return packed_word_layout::none;
+			}
 		}
 	}
 
 	bool packed_format_needs_convert(rsx::surface_color_format format)
 	{
-		switch (format)
+		return get_surface_packed_word_layout(format) != packed_word_layout::none;
+	}
+
+	namespace
+	{
+		struct colour_layout_info
 		{
-		case rsx::surface_color_format::r5g6b5:
-		case rsx::surface_color_format::x1r5g5b5_z1r5g5b5:
-		case rsx::surface_color_format::x1r5g5b5_o1r5g5b5:
+			bool packed = false;
+			packed_word_layout layout = packed_word_layout::none;
+			u32 group = 0;
+		};
+
+		colour_layout_info classify_colour_layout(MTL::PixelFormat format)
+		{
+			const packed_word_layout layout = get_packed_word_layout(format);
+			if (layout != packed_word_layout::none)
+			{
+				return { true, layout, 0 };
+			}
+
+			return { false, packed_word_layout::none, get_colour_byte_reversal_group(format) };
+		}
+
+		typeless_shuffle inverse_packed_shuffle(packed_word_layout layout)
+		{
+			switch (layout)
+			{
+			case packed_word_layout::r5g6b5:
+				return typeless_shuffle::r5g6b5;
+			case packed_word_layout::x1r5g5b5:
+				return typeless_shuffle::x1r5g5b5_to_guest;
+			case packed_word_layout::a1bgr5:
+				return typeless_shuffle::a1bgr5;
+			case packed_word_layout::abgr4:
+				return typeless_shuffle::abgr4;
+			default:
+				return typeless_shuffle::none;
+			}
+		}
+
+		typeless_shuffle forward_packed_shuffle(packed_word_layout layout)
+		{
+			switch (layout)
+			{
+			case packed_word_layout::r5g6b5:
+				return typeless_shuffle::r5g6b5;
+			case packed_word_layout::x1r5g5b5:
+				return typeless_shuffle::x1r5g5b5_to_host;
+			case packed_word_layout::a1bgr5:
+				return typeless_shuffle::a1bgr5;
+			case packed_word_layout::abgr4:
+				return typeless_shuffle::abgr4;
+			default:
+				return typeless_shuffle::none;
+			}
+		}
+
+		// Plain host bytes -> the numeric guest 16-bit words the packed
+		// permutations operate on.  The inverse map is the same operation.
+		typeless_shuffle plain_to_word_shuffle(u32 group)
+		{
+			switch (group)
+			{
+			case 1:
+				// Host bytes are the guest bytes.  The guest numeric word is their
+				// big-endian value, so reverse each pair.
+				return typeless_shuffle::bswap16;
+			case 2:
+				// Host bytes are already the little-endian guest word.
+				return typeless_shuffle::none;
+			case 4:
+				// Host bytes are the 32-bit guest word reversed.  Two guest 16-bit
+				// words occupy one 32-bit group, so exchange its halves.
+				return typeless_shuffle::swap_16;
+			default:
+				return typeless_shuffle::none;
+			}
+		}
+	}
+
+	bool plan_typeless_shuffle(MTL::PixelFormat src, MTL::PixelFormat dst,
+		typeless_shuffle& first, typeless_shuffle& second)
+	{
+		first = typeless_shuffle::none;
+		second = typeless_shuffle::none;
+
+		if (src == dst)
+		{
 			return true;
-		default:
+		}
+
+		const colour_layout_info source = classify_colour_layout(src);
+		const colour_layout_info destination = classify_colour_layout(dst);
+
+		if (source.packed && destination.packed)
+		{
+			// Undo the source's field permutation, then apply the destination's.
+			// The two cancel when the layouts match.
+			const typeless_shuffle undo = inverse_packed_shuffle(source.layout);
+			const typeless_shuffle apply = forward_packed_shuffle(destination.layout);
+
+			if (undo == apply)
+			{
+				return true;
+			}
+
+			first = undo;
+			second = apply;
+			return true;
+		}
+
+		if (source.packed || destination.packed)
+		{
+			const colour_layout_info& plain = source.packed ? destination : source;
+
+			if (plain.group == 0)
+			{
+				return false;
+			}
+
+			const typeless_shuffle words = plain_to_word_shuffle(plain.group);
+
+			if (source.packed)
+			{
+				first = inverse_packed_shuffle(source.layout);
+				second = words;
+			}
+			else
+			{
+				first = words;
+				second = forward_packed_shuffle(destination.layout);
+			}
+
+			return true;
+		}
+
+		if (source.group == 0 || destination.group == 0)
+		{
 			return false;
 		}
+
+		if (source.group == destination.group)
+		{
+			return true;
+		}
+
+		// The composition of two byte reversals.  With groups a and b, the row
+		// converts by reversing the smaller unit and then arranging it into the
+		// larger, which is one of the three 16/32-bit swaps.
+		const u32 low = std::min(source.group, destination.group);
+		const u32 high = std::max(source.group, destination.group);
+
+		if (low == 1 && high == 2)
+		{
+			first = typeless_shuffle::bswap16;
+		}
+		else if (low == 1 && high == 4)
+		{
+			first = typeless_shuffle::bswap32;
+		}
+		else if (low == 2 && high == 4)
+		{
+			first = typeless_shuffle::swap_16;
+		}
+		else
+		{
+			return false;
+		}
+
+		return true;
+	}
+
+	bool plan_packed_word_shuffle(MTL::PixelFormat colour, bool to_host, typeless_shuffle& op)
+	{
+		const colour_layout_info layout = classify_colour_layout(colour);
+
+		if (layout.packed)
+		{
+			op = to_host ? forward_packed_shuffle(layout.layout) : inverse_packed_shuffle(layout.layout);
+			return true;
+		}
+
+		// A plain two-byte format stores the guest word unchanged; every other
+		// plain group has no 16-bit guest word.
+		op = typeless_shuffle::none;
+		return layout.group == 2;
 	}
 
 	void decode_packed16_plane(void* dst, const void* src, u32 width, u32 height, u32 src_pitch, rsx::surface_color_format format)
@@ -563,14 +838,14 @@ namespace mtl
 
 		const u8* src_row = static_cast<const u8*>(src);
 		u8* dst_row = static_cast<u8*>(dst);
-		const bool r5g6b5 = format == rsx::surface_color_format::r5g6b5;
+		const packed_word_layout layout = get_surface_packed_word_layout(format);
 
 		for (u32 y = 0; y < height; ++y)
 		{
 			for (u32 x = 0; x < width; ++x)
 			{
 				const u16 value = static_cast<u16>(read_from_ptr_unsafe<be_t<u16>>(src_row, x * 2));
-				write_to_ptr_unsafe<u16>(dst_row, x * 2, r5g6b5 ? permute_r5g6b5(value) : x1r5g5b5_to_host(value));
+				write_to_ptr_unsafe<u16>(dst_row, x * 2, packed_word_to_host(value, layout));
 			}
 
 			src_row += src_pitch;
@@ -589,14 +864,14 @@ namespace mtl
 
 		const u8* src_row = static_cast<const u8*>(src);
 		u8* dst_row = static_cast<u8*>(dst);
-		const bool r5g6b5 = format == rsx::surface_color_format::r5g6b5;
+		const packed_word_layout layout = get_surface_packed_word_layout(format);
 
 		for (u32 y = 0; y < height; ++y)
 		{
 			for (u32 x = 0; x < width; ++x)
 			{
 				const u16 value = read_from_ptr_unsafe<u16>(src_row, x * 2);
-				write_to_ptr_unsafe<be_t<u16>>(dst_row, x * 2, r5g6b5 ? permute_r5g6b5(value) : x1r5g5b5_to_guest(value));
+				write_to_ptr_unsafe<be_t<u16>>(dst_row, x * 2, packed_word_to_guest(value, layout));
 			}
 
 			src_row += width * 2;

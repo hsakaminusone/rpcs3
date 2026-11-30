@@ -197,11 +197,11 @@ struct cfg_root : cfg::node
 		// R6: compose the drawable on a present thread instead of on the RSX
 		// thread.  The setting keeps the pre-R6 path reachable for comparison and
 		// for a revert without a rebuild.
-		cfg::_bool metal_present_thread{ this, "Metal Present Thread", true, true };
+		cfg::_bool metal_present_thread{ this, "Metal Present Thread", false, true };
 		cfg::uint<0, 1000000> metal_capture_frame{ this, "Metal GPU Capture Frame", 0, true };
 		cfg::uint<0, 65536> metal_memory_budget_mb{ this, "Metal GPU memory budget (MB)", 0, true };
 		cfg::_float<0, 16> metal_depth_bias_scale{ this, "Metal Depth Bias Scale", 1.0 };
-		cfg::_int<2, 3> metal_frames_in_flight{ this, "Metal Frames In Flight", 3, true };
+		cfg::_int<2, 3> metal_frames_in_flight{ this, "Metal Frames In Flight", 3 };
 		cfg::_bool disable_async_host_memory_manager{ this, "Disable Asynchronous Memory Manager", false, true };
 		cfg::_enum<output_scaling_mode> output_scaling{ this, "Output Scaling Mode", output_scaling_mode::bilinear, true };
 		cfg::_bool record_with_overlays{ this, "Record With Overlays", true, true };

@@ -141,8 +141,12 @@ namespace mtl
 			// (A2).
 			if (type == NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE)
 			{
+				// N52: the deadline is short enough that a parked FIFO notices the
+				// deferred commit within a frame and long enough that an ordinary
+				// pass boundary usually beats it.
+				constexpr auto label_commit_deadline_us = std::chrono::microseconds(150);
 				m_frame_resources->recorder.request_label_commit();
-				m_label_commit_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(150);
+				m_label_commit_deadline = std::chrono::steady_clock::now() + label_commit_deadline_us;
 			}
 
 			return true;

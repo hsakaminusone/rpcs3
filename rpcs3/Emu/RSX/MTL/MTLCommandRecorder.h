@@ -14,11 +14,13 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mtl
 {
 	class command_recorder;
+	class blitter;
 
 	// The commit feedback blocks outlive the recorder: Metal keeps a block until
 	// the queue delivers its feedback, which can be after shutdown.  The block
@@ -31,7 +33,7 @@ namespace mtl
 		std::atomic<u32> in_flight{0};
 	};
 
-	// One frame slot: one allocator, a small pool of command buffers, and one
+	// One frame slot: one allocator, a bounded pool of command buffers, and one
 	// argument table per stage (HLD-04 §3.1).  A mid-frame commit (read-back,
 	// label release) ends the open buffer and continues in the next one, so the
 	// allocator is reset only when the slot is recycled, never while its buffers
@@ -39,8 +41,11 @@ namespace mtl
 	struct frame_slot
 	{
 		MTL4::CommandAllocator* allocator = nullptr;
-		// A1: the pool grows on demand.  A fixed pool would make a title that
-		// commits more than its size wait for the GPU in the middle of a frame.
+		// A1: the pool is bounded by `max_slot_command_buffers`.  A title that
+		// commits more than that in one frame awaits its own completion and resets
+		// the allocator, rather than growing an unbounded pool; a frame that reaches
+		// the cap is already deep enough that the wait is the cheaper failure mode
+		// (N26).
 		std::vector<MTL4::CommandBuffer*> buffers;
 		// The object the next buffer uses.  Every entry below it has been
 		// allocated at least once; a reset reuses them from zero.
@@ -95,16 +100,23 @@ namespace mtl
 	class command_recorder
 	{
 	public:
-		void init(device& dev, resource_manager& resources);
+		// Prepare the ring.  False when a persistent object could not be created;
+		// the caller reports the failure and the core stops the RSX thread cleanly
+		// (N52).
+		bool init(device& dev, resource_manager& resources);
 		// False when the frame ring did not drain.  The caller then leaks the
 		// backend rather than freeing objects the GPU may still read (L2).
 		bool shutdown();
 
 		// True once a commit timed out or a feedback reported an error.  The core
 		// stops issuing draws and the UI can report the loss (L1, L3).
+		//
+		// N30: the device's shared flag is checked too.  The present thread has
+		// its own recorder, so a loss it saw would otherwise leave the RSX
+		// recorder submitting to a dead queue.
 		bool device_lost() const
 		{
-			return m_device_lost;
+			return m_device_lost || (m_lost && m_lost->load(std::memory_order_acquire));
 		}
 
 		// Wait for the slot to come back from the GPU, recycle its frame resources,
@@ -187,6 +199,20 @@ namespace mtl
 		// is fenced on both sides with an encoder-scope edge (T2).
 		void swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size);
 
+		// N10: run the two-pass colour shuffle the planner chose (MTLFormats.h,
+		// plan_typeless_shuffle) over `size` bytes of `buffer`, with `producer` and
+		// `consumer` naming the stages around it.  The passes and the edges are
+		// skipped when the plan is empty, so the call still emits the producer ->
+		// consumer edge the caller needs.  False when a pipeline is unavailable or
+		// a barrier is refused.
+		bool apply_typeless_shuffle(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+			u64 offset, u64 size, typeless_shuffle first, typeless_shuffle second,
+			MTL::Stages producer, MTL::Stages consumer);
+		MTL::ComputePipelineState* shuffle_pipeline(typeless_shuffle op) const;
+		static u32 shuffle_element_size(typeless_shuffle op);
+		void dispatch_shuffle(MTL4::ComputeCommandEncoder* encoder, typeless_shuffle op,
+			MTL::Buffer* buffer, u64 offset, u64 size);
+
 		// One side of a typeless copy.  `depth` names the guest depth encoding,
 		// because a D32F_S8 image cannot tell z24s8_uint from z24s8_float (T6).
 		struct typeless_region
@@ -205,24 +231,36 @@ namespace mtl
 		// conversion.  Returns false when no bit-preserving route exists (T6).
 		bool copy_typeless(command_recorder& cmd, const typeless_region& src, const typeless_region& dst);
 
+		// The decision half of copy_typeless: the same checks with nothing encoded.
+		// Surface inheritance asks this before it decides whether a covering source
+		// initialises the destination at all (N5).
+		bool can_copy_typeless(const typeless_region& src, const typeless_region& dst) const;
+
+		// The built-in scaled copy the surface store uses for an inheritance whose
+		// formats or sizes differ (N5).  The renderer binds it once; null declines
+		// the scaled route and the surface initialises instead.
+		void set_blitter(blitter* engine) { m_scaled_copy = engine; }
+		blitter* get_blitter() const { return m_scaled_copy; }
+
+
 		// Resolve a multisampled colour image into the guest sample mosaic (T3).
 		// The mosaic is width*samples_x by height*samples_y; the compute kernel
 		// scatters each guest sample to its slot, so the guest bytes stay canonical.
-		void resolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic);
+		bool resolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic);
 
 		// Resolve depth (and stencil, for a combined format) into the mosaic.  The
 		// multisampled stencil view is read as a uint texture; `combined` adds the
 		// stencil attachment and the [[stencil]] output.
-		void resolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
+		bool resolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
 			MTL::Texture* multisampled_stencil, u8 grid_x, u8 grid_y, bool combined);
 
 		// Scatter the mosaic back into the multisampled colour image.  A compute
 		// kernel cannot write a multisample texture, so this is a per-sample pass.
-		void unresolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic,
+		bool unresolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic,
 			u8 host_samples, u8 grid_x, u8 grid_y);
 
 		// Scatter the mosaic depth (and stencil) back into the multisampled image.
-		void unresolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
+		bool unresolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
 			MTL::Texture* mosaic_stencil, u8 host_samples, u8 grid_x, u8 grid_y, bool combined);
 
 		// Average the mosaic over the guest grid into a pixel-sized image.  The
@@ -295,8 +333,14 @@ namespace mtl
 		static constexpr u32 label_staging_capacity = 4096;
 		static constexpr u32 label_staging_bytes = label_staging_capacity * sizeof(u32);
 
+		// A1/N26: the per-slot command-buffer pool.  Sixteen commits in one frame is
+		// already far past a normal frame (a mid-frame commit exists for a label
+		// acquire or a read-back), so the cap bounds a pathological title without
+		// making a normal one wait.
+		static constexpr u32 max_slot_command_buffers = 16;
+
 		void release_slot(frame_slot& slot);
-		void allocate_slot(frame_slot& slot);
+		bool allocate_slot(frame_slot& slot);
 		u64 commit_slot(frame_slot& slot, u32 index, u32 generation, MTL4::CommandBuffer* buffer);
 		void on_feedback(u32 index, u32 generation, MTL4::CommitFeedback* feedback);
 
@@ -312,9 +356,9 @@ namespace mtl
 		bool await_value(u64 value, const char* what);
 		bool await_slot(const frame_slot& slot, const char* what);
 
-		// Begin the slot's next command buffer.  This never waits: the allocator
-		// keeps handing out buffers until the slot's pool is full, and only then
-		// does the slot await its own completion and reset (A1/R1).
+		// Begin the slot's next command buffer.  This normally never waits: the
+		// allocator keeps handing out buffers until the slot's pool is full, and
+		// only then does the slot await its own completion and reset (A1/R1/N26).
 		bool next_buffer();
 
 		// End the open command buffer, commit it and return the completion value
@@ -384,15 +428,29 @@ namespace mtl
 		MTL::Library* m_swap_library = nullptr;
 		MTL::ComputePipelineState* m_bswap16 = nullptr;
 		MTL::ComputePipelineState* m_bswap32 = nullptr;
+		MTL::ComputePipelineState* m_swap_16 = nullptr;
+		MTL::ComputePipelineState* m_permute_r5g6b5 = nullptr;
+		MTL::ComputePipelineState* m_permute_x1r5g5b5_to_host = nullptr;
+		MTL::ComputePipelineState* m_permute_x1r5g5b5_to_guest = nullptr;
+		MTL::ComputePipelineState* m_permute_a1bgr5 = nullptr;
+		MTL::ComputePipelineState* m_permute_abgr4 = nullptr;
 		MTL::Library* m_convert_library = nullptr;
 		MTL::ComputePipelineState* m_depth_to_pack = nullptr;
 		MTL::ComputePipelineState* m_pack_to_depth = nullptr;
+		// N5: one line per (source format, destination format, reason) refusal, so a
+		// broken scene does not log a refusal per copy per frame.
+		std::unordered_set<u64> m_typeless_refusals;
+		// The blit engine the surface store scales an inheritance through (N5).
+		blitter* m_scaled_copy = nullptr;
 		MTL::Library* m_resolve_library = nullptr;
 		MTL::ComputePipelineState* m_resolve_color_state = nullptr;
 		MTL::ComputePipelineState* m_present_average_state = nullptr;
 		MTL::DepthStencilState* m_resolve_depth_state = nullptr;
 		std::unordered_map<u64, MTL::RenderPipelineState*> m_resolve_pipelines;
 		std::array<frame_slot, frame_slot_count> m_slots{};
+		// Latched at init from "Metal Frames In Flight" (N27).  The setting is
+		// static in the UI, but a config reload must never remap slots mid-run.
+		u32 m_frames_in_flight = frame_slot_count;
 		// Delivered commit feedback per slot.  The feedback thread writes it and the
 		// RSX thread reads it, so it is atomic.
 		std::array<std::atomic<u64>, frame_slot_count> m_completed{};
@@ -405,7 +463,9 @@ namespace mtl
 		MTL::Buffer* m_label_staging = nullptr;
 		// TODO(excise): level 2; one word per slot, the GPU's own copy of the last
 		// label it wrote.  It separates "the copy did not land" from "the guest
-		// consumed the word".
+		// consumed the word".  The pointer stays declared in every build; only its
+		// allocation and its uses are gated, so the header does not depend on the
+		// instrumentation macros.
 		MTL::Buffer* m_label_probe = nullptr;
 		std::array<u32, label_staging_capacity> m_pending_labels{};
 		u32 m_pending_count = 0;

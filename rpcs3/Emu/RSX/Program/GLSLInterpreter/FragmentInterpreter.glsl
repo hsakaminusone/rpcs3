@@ -120,11 +120,48 @@ vec4 fogc;         // Fog coordinate register FOGC
 const vec4 vr_zero = vec4(0.);
 const vec4 vr_one = vec4(1.);
 
+#ifdef _METAL_INTERPRETER
 // RSX texture_control_bits::ALPHAKILL (color_utils.hpp).  A fetch whose sampled
 // alpha is zero kills the fragment.  Metal executes a discarded fragment's
 // stores, so the fetch records the kill and main discards at the end (C18).
+// N21: this is Metal-only; the other backends' interpreters keep their
+// upstream behaviour.
 #define RSX_ALPHAKILL_BIT 4
 bool interpreter_alpha_kill = false;
+#endif
+
+#ifdef _METAL_INTERPRETER
+// Metal has no custom sampler border colour, so a non-preset border travels in
+// the clamp fields and is returned by the shader when the coordinate leaves the
+// unit square (N19).  The bits are the compiled path's T11 bits.
+#define RSX_BORDER_S_BIT 29
+#define RSX_BORDER_T_BIT 30
+#define RSX_BORDER_R_BIT 31
+
+vec4 _interpreter_border_color(const in sampler_info params)
+{
+	return vec4(params.clamp_min_x, params.clamp_min_y, params.clamp_max_x, params.clamp_max_y);
+}
+
+bool _interpreter_border_test(const in sampler_info params, const in int bit, const in float coord)
+{
+	return TEST_BIT(params.flags, bit) && (coord < 0.0 || coord > 1.0);
+}
+
+vec4 _interpreter_border(const in sampler_info params, const in vec4 coord, const in int dims, const in vec4 texel)
+{
+	bool outside = _interpreter_border_test(params, RSX_BORDER_S_BIT, coord.x);
+	if (dims > 1)
+	{
+		outside = outside || _interpreter_border_test(params, RSX_BORDER_T_BIT, coord.y);
+	}
+	if (dims > 2)
+	{
+		outside = outside || _interpreter_border_test(params, RSX_BORDER_R_BIT, coord.z);
+	}
+	return outside ? _interpreter_border_color(params) : texel;
+}
+#endif
 
 bool shader_attribute(const in uint mask)
 {
@@ -415,11 +452,28 @@ vec4 _texture(in vec4 coord, float bias)
 		break;
 	}
 
+#ifdef _METAL_INTERPRETER
+	switch (type)
+	{
+	case RSX_SAMPLE_TEXTURE_1D:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 1, vr0);
+		break;
+	case RSX_SAMPLE_TEXTURE_2D:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 2, vr0);
+		break;
+	default:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 3, vr0);
+		break;
+	}
+#endif
+
+#ifdef _METAL_INTERPRETER
 	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_ALPHAKILL_BIT) &&
 		vr0.a < 0.000001)
 	{
 		interpreter_alpha_kill = true;
 	}
+#endif
 
 	if (TEST_INST_BIT(0, 21))
 	{
@@ -472,11 +526,28 @@ vec4 _textureLod(in vec4 coord, float lod)
 		break;
 	}
 
+#ifdef _METAL_INTERPRETER
+	switch (type)
+	{
+	case RSX_SAMPLE_TEXTURE_1D:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 1, vr0);
+		break;
+	case RSX_SAMPLE_TEXTURE_2D:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 2, vr0);
+		break;
+	default:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 3, vr0);
+		break;
+	}
+#endif
+
+#ifdef _METAL_INTERPRETER
 	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_ALPHAKILL_BIT) &&
 		vr0.a < 0.000001)
 	{
 		interpreter_alpha_kill = true;
 	}
+#endif
 
 	if (TEST_INST_BIT(0, 21))
 	{
@@ -992,10 +1063,12 @@ void main()
 
 	// The alpha kill the texture fetch recorded, deferred so a discarded fragment
 	// does not write its outputs first (C18).
+#ifdef _METAL_INTERPRETER
 	if (interpreter_alpha_kill)
 	{
 		discard;
 	}
+#endif
 }
 
 )"

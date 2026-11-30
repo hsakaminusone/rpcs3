@@ -369,6 +369,10 @@ namespace mtl
 	void resource_manager::init(const device& dev, u32 frame_count)
 	{
 		m_device = dev.dev();
+		// N27: the slot rotation is latched once, so a config reload cannot map
+		// two frames onto one slot while the other slot's GPU work is in flight.
+		m_frames_in_flight = frame_count >= 2 && frame_count <= frame_slot_count
+			? frame_count : frame_slot_count;
 		m_guest = dev.window().buffer;
 		m_supports_bc = m_device->supportsBCTextureCompression();
 
@@ -391,6 +395,20 @@ namespace mtl
 
 	void resource_manager::shutdown()
 	{
+		// N24: every release made while a commit was open is stamped with that
+		// commit and waits for the timeline, which no longer advances at shutdown.
+		// The recorder drained before this call, so nothing in flight can still
+		// reference these allocations; retire them directly or the heaps are
+		// released while placement resources retain them and the whole backend
+		// leaks per boot.
+		for (const pending_release& entry : m_pending_releases)
+		{
+			retire(entry.allocation);
+		}
+
+		m_pending_releases.clear();
+		m_open_commit_value = 0;
+
 		garbage_collect();
 
 		// The label imports leave the residency set before their memory goes (L136).
@@ -599,14 +617,22 @@ namespace mtl
 			pending.swap(m_pending_mappings);
 		}
 
-		constexpr u32 granularity = 0x10000;
+		// N52: the import granularity is 64 KB, coarser than the 16 KB host page.
+		// A single import therefore covers a few host pages and cannot fault on a
+		// range the guest has not committed; the check below still validates it.
+		constexpr u32 guest_import_granularity = 0x10000;
 
 		for (const auto& [address, size] : pending)
 		{
-			const u32 base = address & ~(granularity - 1);
-			const u32 end = std::min<u32>(static_cast<u32>((static_cast<u64>(address) + size + granularity - 1) & ~static_cast<u64>(granularity - 1)),
-				static_cast<u32>(guest_address_space));
-			const u32 length = end - base;
+			const u32 base = address & ~(guest_import_granularity - 1);
+
+			// N31: the guest has a 4 GiB address space, so the end must stay 64-bit
+			// until it is known to fit.  Clamping to a u32 first made a top-of-space
+			// mapping wrap and the range was dropped for good.
+			const u64 end64 = std::min<u64>((static_cast<u64>(address) + size + guest_import_granularity - 1) & ~static_cast<u64>(guest_import_granularity - 1),
+				static_cast<u64>(guest_address_space));
+			const u64 end = end64;
+			const u32 length = static_cast<u32>(end64 - base);
 
 			if (!length)
 			{
@@ -626,14 +652,16 @@ namespace mtl
 			// physical page under it is now the new one.
 			for (guest_block& block : m_guest_blocks)
 			{
-				if (block.base < end && base < block.base + block.size)
+				if (static_cast<u64>(block.base) < end && static_cast<u64>(base) < static_cast<u64>(block.base) + block.size)
 				{
 					// Deferred, not immediate: a state object of this frame (a DMA
 					// buffer object, a cached texture) can still name this import, and
 					// the GPU work that reads it may be in flight in another slot.
 					// Releasing here is the use-after-free class L1/L2 removed
 					// (R1-window).
-					m_residency.remove(block.buffer);
+					// N33: the set entry is removed when the deferred release runs;
+					// removing it here can strip residency from the command buffer
+					// that is being committed right now.
 					defer_release(block.buffer);
 					block.buffer = nullptr;
 				}
@@ -643,9 +671,8 @@ namespace mtl
 			// page too, so it leaves with the block import (R1-window).
 			for (auto it = m_label_pages.begin(); it != m_label_pages.end();)
 			{
-				if (it->base < end && base < it->base + 0x10000)
+				if (static_cast<u64>(it->base) < end && static_cast<u64>(base) < static_cast<u64>(it->base) + 0x10000)
 				{
-					m_residency.remove(it->buffer);
 					defer_release(it->buffer);
 					it = m_label_pages.erase(it);
 				}
@@ -676,13 +703,16 @@ namespace mtl
 			// would stay resident for the session.  The window still resolves an
 			// evicted range (with the stale-page limitation R1 describes), so the
 			// oldest import is dropped instead of growing the set without bound.
-			constexpr usz max_guest_blocks = 256;
+			// N52: the resident import set is bounded so a title that maps many
+			// small ranges does not grow it for the whole session.  The oldest is
+			// dropped; the window still resolves it, with the stale-page caveat R1
+			// documents.
+			constexpr usz max_guest_imports = 256;
 
-			while (m_guest_blocks.size() > max_guest_blocks)
+			while (m_guest_blocks.size() > max_guest_imports)
 			{
 				// Same lifetime rule as the replacement above: the evicted import may
 				// still be referenced by this frame's state (R1-window).
-				m_residency.remove(m_guest_blocks.front().buffer);
 				defer_release(m_guest_blocks.front().buffer);
 				m_guest_blocks.erase(m_guest_blocks.begin());
 			}
@@ -782,7 +812,7 @@ namespace mtl
 
 	void resource_manager::on_frame_begin(u32 index)
 	{
-		m_frame_slot = index % active_frame_slot_count();
+		m_frame_slot = index % m_frames_in_flight;
 		m_slot_serial[m_frame_slot] = ++m_frame_serial;
 	}
 
@@ -802,7 +832,7 @@ namespace mtl
 	{
 		// Must use the same mapping as on_frame_begin, or a slot with a shorter
 		// rotation would mark another slot's serial complete.
-		index %= active_frame_slot_count();
+		index %= m_frames_in_flight;
 		// begin_frame calls this before on_frame_begin, so m_slot_serial still
 		// names the frame the slot has just finished.
 		m_slot_completed[index] = m_slot_serial[index];

@@ -16,6 +16,20 @@
 
 namespace mtl
 {
+	namespace
+	{
+		// The section read-back needs the frame's scaler but the shared cache calls
+		// copy_texture with only the recorder.  There is one texture cache per RSX
+		// thread, so the binder publishes the same engine here (N12).
+		thread_local blitter* g_section_blitter = nullptr;
+	}
+
+	void texture_cache::set_blitter(blit_pass* pass, constants_heap* constants)
+	{
+		m_blitter.bind(pass, constants);
+		g_section_blitter = &m_blitter;
+	}
+
 	// A clear writes the guest's fill word into a staging buffer and copies the
 	// level whole, so the row padding carries the fill too.  A byte memset cannot
 	// express an arbitrary word, so the fill is word-wise with a short tail (a
@@ -472,7 +486,7 @@ namespace mtl
 
 				decode_depth_plane(plane->contents(), staging_data,
 					layout.width_in_texel, plane_rows, span.row_pitch,
-					rsx::get_format_block_size_in_bytes(gcm_format), depth_format);
+					rsx::get_format_block_size_in_bytes(gcm_format), depth_format, source_order::host_native);
 
 				encoder->copyFromBuffer(plane, 0, plane_pitch, plane_pitch * layout.height_in_texel,
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
@@ -496,7 +510,7 @@ namespace mtl
 					{
 						decode_stencil_plane(stencil->contents(), staging_data,
 							layout.width_in_texel, plane_rows, span.row_pitch,
-							rsx::get_format_block_size_in_bytes(gcm_format), stencil_pitch);
+							rsx::get_format_block_size_in_bytes(gcm_format), stencil_pitch, source_order::host_native);
 
 						encoder->copyFromBuffer(stencil, 0, stencil_pitch, stencil_pitch * layout.height_in_texel,
 							MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
@@ -649,16 +663,48 @@ namespace mtl
 				surf->memory_barrier(cmd, rsx::surface_access::transfer_read);
 			}
 
-			// A multisampled surface resolves to the guest sample mosaic, so the
-			// section's pixel rectangle becomes a sample rectangle
-			// (VKTextureCache.h:241-261).
-			if (surf->samples() > 1)
-			{
-				readback_width = width * surf->samples_x;
-				readback_height = height * surf->samples_y;
-			}
+			// N12: the guest layout is always the sample mosaic.  When host MSAA is
+			// off the image is pixel-sized and when the resolution scale is not 100%
+			// it is scaled; either way the copy must not take a crop of it.
+			readback_width = width * surf->samples_x;
+			readback_height = height * surf->samples_y;
 
 			target = surf->get_surface(rsx::surface_access::transfer_read);
+		}
+
+		// The read-back region is the guest grid.  If the host image does not have
+		// that shape, a scaled copy into a pooled temporary gives the read-back an
+		// image it can address (VKTextureCache.h:238-262).  A depth image cannot be
+		// a colour attachment, so a scaled depth read-back keeps the old crop.
+		std::unique_ptr<texture> readback_helper;
+
+		if (target->width() != readback_width || target->height() != readback_height)
+		{
+			if (!is_depth_format(target->pixel_format()) && g_section_blitter)
+			{
+				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
+					target->pixel_format(), readback_width, readback_height, false);
+				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+				MTL::Texture* image = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
+				descriptor->release();
+
+				if (image)
+				{
+					readback_helper = std::make_unique<texture>(&cmd.resources());
+					readback_helper->assign(image);
+
+					g_section_blitter->scale_image(cmd, target->value(), image,
+						areai{0, 0, static_cast<s32>(target->width()), static_cast<s32>(target->height())},
+						areai{0, 0, static_cast<s32>(readback_width), static_cast<s32>(readback_height)},
+						true);
+
+					target = readback_helper.get();
+				}
+			}
+			else
+			{
+				rsx_log.error("Metal 4: a depth read-back at a size other than the guest size is not supported");
+			}
 		}
 
 		const bool compressed =
@@ -911,6 +957,29 @@ namespace mtl
 					MTL::Origin::Make(transfer_x, transfer_y, 0),
 					MTL::Size::Make(transfer_width, transfer_height, 1),
 					m_staging->value(), dst_offset, rsx_pitch, rsx_pitch * transfer_height);
+
+				// N2: the raw copy moved the host words unchanged.  A surface whose
+				// guest layout is big-endian needs the word exchange the upload and
+				// write-back already do, or a flushed-then-reloaded surface comes
+				// back with reversed channels.  The depth and packed-16 branches above
+				// encode the guest order themselves and never reach this one.
+				if (pack_unpack_swap_bytes)
+				{
+					if (const u32 element_size = guest_endian_element_size(
+						rsx::get_format_block_size_in_bytes(get_gcm_format())))
+					{
+						const u64 length = static_cast<u64>(rsx_pitch) * transfer_height;
+
+						if ((dst_offset % element_size) || (length % element_size))
+						{
+							rsx_log.error("Metal 4: a byte-swapped read-back is not element-aligned");
+						}
+						else
+						{
+							cmd.swap_bytes(encoder, m_staging->value(), dst_offset, length, element_size);
+						}
+					}
+				}
 			}
 		}
 
@@ -977,6 +1046,7 @@ namespace mtl
 			descriptor->release();
 
 			data->set_format_class(rsx::classify_format(gcm_format));
+			data->set_guest_format(gcm_format);
 			dst = data.get();
 			dst->properties_encoding = match_key;
 			m_temporary_surfaces.emplace_back(std::move(data));
@@ -1085,6 +1155,25 @@ namespace mtl
 						{
 							return surf->get_surface_depth_format();
 						}
+
+						// N8: a non-surface depth texture carries its guest format
+						// from the section that created it.  The pixel format alone
+						// cannot tell z24s8_uint from z24s8_float.
+						if (rsx::surface_depth_format2 decoded{};
+							image && get_depth_texture_decode_format(image->get_guest_format(), decoded))
+						{
+							return decoded;
+						}
+
+						switch (format)
+						{
+						case MTL::PixelFormat::PixelFormatDepth16Unorm:
+							return rsx::surface_depth_format2::z16_uint;
+						case MTL::PixelFormat::PixelFormatDepth32Float:
+							return rsx::surface_depth_format2::z16_float;
+						default:
+							return rsx::surface_depth_format2::z24s8_uint;
+						}
 					}
 
 					return rsx::surface_depth_format2::z24s8_uint;
@@ -1106,7 +1195,28 @@ namespace mtl
 				dst_region.depth = is_depth_format(dst_format);
 				dst_region.depth_format = depth_format_of(dst_image, dst_format);
 
-				cmd.copy_typeless(cmd, src_region, dst_region);
+				// N6: the call site checks the result.  A refusal leaves the pooled
+				// temporary holding whatever an earlier user left there, so a
+				// resample of the same class is the fallback and a clear is the last
+				// resort.
+				if (!cmd.copy_typeless(cmd, src_region, dst_region))
+				{
+					if (src_texel && dst_texel && !is_depth_format(src_format) && !is_depth_format(dst_format))
+					{
+						m_blitter.scale_image(cmd, slice.src->value(), dst_image->value(),
+							areai{ static_cast<s32>(src_x), static_cast<s32>(src_y),
+								static_cast<s32>(src_x + src_w), static_cast<s32>(src_y + src_h) },
+							areai{ static_cast<s32>(slice.dst_x), static_cast<s32>(slice.dst_y),
+								static_cast<s32>(slice.dst_x + slice.dst_w), static_cast<s32>(slice.dst_y + slice.dst_h) },
+							false, slice.level, static_cast<u32>(dst_slice), static_cast<u32>(dst_z));
+						encoder = nullptr;
+					}
+					else
+					{
+						rsx_log.error("Metal 4: a texture typeless copy between formats %u and %u was refused",
+							static_cast<u32>(src_format), static_cast<u32>(dst_format));
+					}
+				}
 				continue;
 			}
 

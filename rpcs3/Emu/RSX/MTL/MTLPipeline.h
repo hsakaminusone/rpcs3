@@ -10,6 +10,14 @@
 
 namespace mtl
 {
+	// The on-disk layout version of the guest pipeline list (`pipelines/metal/vN`
+	// under the shader cache).  It covers the fields of `pipeline_properties`, the
+	// way they hash into `pipeline_storage_hash`, and the shaders_cache entry
+	// packing.  Bump it only for those; it is deliberately not the generated-code
+	// key, because the list holds guest pipeline descriptions rather than MSL
+	// (N23).  The binary archive still uses code_generation_key().
+	constexpr u32 MTL_PIPELINE_LIST_VERSION = 1;
+
 	// The PSO-relevant state of one draw: the Metal backend's
 	// `backend_traits::pipeline_properties` (Program/ProgramStateCache.h:165,174-179).
 	// It holds exactly the fields an immutable `MTL4::RenderPipelineDescriptor` is

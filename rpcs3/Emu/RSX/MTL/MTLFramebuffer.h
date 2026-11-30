@@ -69,9 +69,7 @@ namespace mtl
 		{
 			rsx::framebuffer_layout layout{};
 			std::array<MTL::Texture*, 4> color{};
-			std::array<MTL::Texture*, 4> resolve{};
 			MTL::Texture* depth = nullptr;
-			MTL::Texture* depth_resolve = nullptr;
 			// The no-attachment pass has no surface depth image, so its pass identity
 			// carries the scratch one instead.
 			MTL::Texture* scratch_depth = nullptr;

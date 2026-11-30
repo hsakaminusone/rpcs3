@@ -180,6 +180,7 @@ namespace mtl
 			this->mipmaps = mipmaps;
 
 			format = image->pixel_format();
+			image->set_guest_format(get_gcm_format());
 
 			baseclass::on_section_resources_created();
 		}
@@ -304,7 +305,7 @@ namespace mtl
 
 	public:
 		void set_bc_texture_support(bool supported) { m_supports_bc = supported; }
-		void set_blitter(blit_pass* pass, constants_heap* constants) { m_blitter.bind(pass, constants); }
+		void set_blitter(blit_pass* pass, constants_heap* constants);
 
 	private:
 		void clear()

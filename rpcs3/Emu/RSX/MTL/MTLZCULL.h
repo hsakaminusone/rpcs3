@@ -71,14 +71,11 @@ namespace mtl
 			u32 index = 0;
 			u32 end_slot = 0;
 			u64 end_generation = 0;
-			// The delivered-commit count of `end_slot` when the query stopped
-			// counting.  The value is final once a later commit of the same slot
-			// reports (Q4).
-			u64 end_commit = 0;
 			// R1: the completion value the open commit will signal when the query
 			// stopped counting.  The gate passes when the timeline reaches it, with no
-			// feedback round trip; the delivered-commit count above stays as the
-			// fallback for a query already in a closed commit.
+			// feedback round trip (N25).  A delivered-commit count is not a valid
+			// primary gate: a chunk in flight can report for the same slot while the
+			// open buffer that holds the counters is still uncommitted.
 			u64 end_value = 0;
 			bool owned = false;
 			bool counted = false;

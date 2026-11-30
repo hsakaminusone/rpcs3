@@ -24,13 +24,20 @@ namespace mtl
 
 		u64 configured_capture_frame()
 		{
-			if (const char* from_env = std::getenv("RPCS3_MTL_CAPTURE"))
+			// N51: the environment is read once.  This used to run getenv on every
+			// presented frame, which is a shipping hot path for a developer knob.
+			static const u64 from_env = []() -> u64
 			{
-				const unsigned long long value = std::strtoull(from_env, nullptr, 10);
-				return value ? static_cast<u64>(value) : 0;
-			}
+				if (const char* text = std::getenv("RPCS3_MTL_CAPTURE"))
+				{
+					const unsigned long long value = std::strtoull(text, nullptr, 10);
+					return value ? static_cast<u64>(value) : 0;
+				}
 
-			return g_cfg.video.metal_capture_frame.get();
+				return 0;
+			}();
+
+			return from_env ? from_env : g_cfg.video.metal_capture_frame.get();
 		}
 	}
 

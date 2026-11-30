@@ -7,6 +7,7 @@
 #include "Emu/RSX/Core/RSXRenderBackend.h"
 
 #include "MTLDrawSubmission.h"
+#include "Utilities/Thread.h"
 
 #include <atomic>
 #include <chrono>
@@ -64,7 +65,7 @@ namespace mtl
 		void on_fifo_desync(const rsx::fifo_desync_info& info) override;
 
 	protected:
-		void on_init() override;
+		bool on_init() override;
 		void on_shutdown() override;
 		rsx::device_status check_device_status() const override;
 
@@ -133,11 +134,12 @@ namespace mtl
 		bool present_compose(const present_request& request);
 		bool submit_present_request(present_request&& request);
 
-		// R6: the present thread.  The flip hands a request over and returns; the
-		// thread waits for the frame's commit value, acquires the drawable, encodes
-		// the composition and presents it.  The queue holds two requests, one being
-		// composed and one waiting, so the RSX thread blocks only when both are
-		// taken.  With `metal_present_thread` off the request is composed inline.
+		// R6: the present thread.  It is off by default (N39): every flip still waits
+		// for its own composition, because the composition reads the overlay
+		// manager and the texture cache of the RSX thread, so the extra thread hop
+		// has no overlap to win until those reads are double-buffered.  The queue
+		// holds two requests, one composing and one waiting, and the flip waits for
+		// its own to complete.  With the setting off the request is composed inline.
 		// The present half itself is defined in MTLPresentFrame.cpp.
 		void present_worker();
 		void present_drain();
@@ -149,7 +151,21 @@ namespace mtl
 		void present_submit(command_recorder& recorder);
 		std::mutex m_presenter_mutex;
 
-		std::thread m_present_thread;
+		// N45: the worker is a named thread so its CPU time and state show up in
+		// the debugger and the thread manager, like the other backends' workers.
+		struct present_thread_context
+		{
+			static constexpr auto thread_name = "Metal Present";
+
+			MTLGSRender* renderer = nullptr;
+
+			void operator()()
+			{
+				renderer->present_worker();
+			}
+		};
+
+		std::unique_ptr<named_thread<present_thread_context>> m_present_thread;
 		std::mutex m_present_mutex;
 		std::condition_variable m_present_ready;
 		std::condition_variable m_present_space;

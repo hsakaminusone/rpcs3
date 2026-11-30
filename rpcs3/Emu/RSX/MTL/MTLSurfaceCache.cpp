@@ -19,7 +19,7 @@ namespace mtl
 
 	surface_cache_traits::surface_storage_type surface_cache_traits::create_new_surface(command_list_type cmd, u32 address, rsx::surface_color_format format, u16 width, u16 height, u32 pitch, rsx::surface_antialiasing antialias, const rsx::surface_scaling_config_t& scaling)
 	{
-		auto result = std::make_unique<surface>(cmd.resources());
+		auto result = std::make_unique<surface>(cmd.resources(), cmd.get_blitter());
 		result->create_color(address, format, width, height, pitch, antialias, scaling);
 		result->add_ref();
 		return result;
@@ -27,7 +27,7 @@ namespace mtl
 
 	surface_cache_traits::surface_storage_type surface_cache_traits::create_new_surface(command_list_type cmd, u32 address, rsx::surface_depth_format2 format, u16 width, u16 height, u32 pitch, rsx::surface_antialiasing antialias, const rsx::surface_scaling_config_t& scaling)
 	{
-		auto result = std::make_unique<surface>(cmd.resources());
+		auto result = std::make_unique<surface>(cmd.resources(), cmd.get_blitter());
 		result->create_depth(address, format, width, height, pitch, antialias, scaling);
 		result->add_ref();
 		return result;
@@ -175,7 +175,7 @@ namespace mtl
 
 		if (!sink)
 		{
-			auto result = std::make_unique<surface>(cmd.resources());
+			auto result = std::make_unique<surface>(cmd.resources(), cmd.get_blitter());
 
 			// The clone keeps the reference format and sample count, and takes its
 			// extent from the region (surface_store.h:181).
@@ -265,9 +265,10 @@ namespace mtl
 		// (VKRenderTargets.h:643).
 		surface->read_barrier(cmd);
 
-		// The buffer object is a range of the guest window, so the guest address is
-		// the offset into it (HLD-02 §3.5).
-		surface->write_to_memory(cmd, bo->value(), bo->base_address + dst_offset, src_offset, write_length);
+		// The buffer object is a range of the guest window or of a per-block
+		// import, so the destination offset inside the buffer is separate from the
+		// guest address (N35).
+		surface->write_to_memory(cmd, bo->value(), bo->offset_in_buffer + dst_offset, src_offset, write_length);
 	}
 
 	template <u32 BlockSize>
@@ -305,7 +306,7 @@ namespace mtl
 		auto result = std::make_unique<buffer>(&cmd.resources());
 		u32 source_offset = base;
 		MTL::Buffer* source = cmd.resources().guest_buffer_for(base, length, source_offset);
-		result->borrow(source, source_offset, length);
+		result->borrow(source, base, source_offset, length);
 		return result;
 	}
 

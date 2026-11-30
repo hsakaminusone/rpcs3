@@ -651,6 +651,9 @@ namespace mtl
 			std::lock_guard lock(m_link_mutex);
 			if (m_link_workers.empty())
 			{
+				// N52: no worker is left, so a previous timing-out shutdown no
+				// longer blocks a later renderer start.
+				g_abandoned_worker.store(false, std::memory_order_release);
 				return;
 			}
 
@@ -669,6 +672,11 @@ namespace mtl
 		}
 
 		m_link_workers.clear();
+
+		// N52: the worker has exited, so it no longer holds the compiler that
+		// made the abandoned flag necessary.  Without this the flag outlived the
+		// condition it described and every later renderer restart died.
+		g_abandoned_worker.store(false, std::memory_order_release);
 	}
 
 	pipeline_jobs::~pipeline_jobs()
@@ -1282,6 +1290,17 @@ namespace mtl
 			}
 		}
 		// EXCISE-END fp-ucode-image
+#endif
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 5; the GLSL before the compile, so a program that
+		// fails validation still leaves the source that failed.
+		if (::mtl::probe::at_least(5))
+		{
+			std::error_code dump_error;
+			std::filesystem::create_directories(probe::dump_directory(), dump_error);
+			std::ofstream(std::string(probe::dump_directory()) + "/fp-" + std::to_string(data.id) + ".pre.glsl") << glsl;
+		}
 #endif
 
 		if (!spirv::compile_glsl_to_spv(data.spv, glsl, ::glsl::glsl_fragment_program, ::glsl::glsl_rules_vulkan))

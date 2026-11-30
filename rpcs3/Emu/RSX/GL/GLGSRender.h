@@ -251,7 +251,7 @@ protected:
 	bool on_framebuffer_bound(const rsx::framebuffer_layout& layout) override;
 	bool is_framebuffer_bound() const override;
 
-	void on_init() override;
+	bool on_init() override;
 	void on_shutdown() override;
 	rsx::device_status check_device_status() const override;
 	std::unique_ptr<rsx::context_resources> create_context_resources(rsx::context* ctx) override;
