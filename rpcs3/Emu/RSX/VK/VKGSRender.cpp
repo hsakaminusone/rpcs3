@@ -1419,7 +1419,7 @@ void VKGSRender::bind_viewport()
 	vkCmdSetScissor(*m_current_command_buffer, 0, 1, &m_scissor);
 }
 
-void VKGSRender::on_init()
+bool VKGSRender::on_init()
 {
 	// Disable automatic backend reset if we crash during initialization.
 	vk::disable_device_loss_protection();
@@ -1444,6 +1444,7 @@ void VKGSRender::on_init()
 
 	// If we survived init - loading shaders, etc, then we can re-enable protection.
 	vk::arm_device_loss_protection();
+	return true;
 }
 
 void VKGSRender::preload_shaders()

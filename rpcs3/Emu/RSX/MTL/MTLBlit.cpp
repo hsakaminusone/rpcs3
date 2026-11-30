@@ -635,7 +635,9 @@ fragment float4 blit_fragment(blit_vertex_output in [[stage_in]],
 
 			staging = std::make_unique<texture>(resources);
 			staging->assign(image);
-			staging->set_native_component_layout(src->image()->get_native_component_layout());
+			// N3: carry the *view's* channel map, not the root image's, so the staged
+			// copy samples the guest channels the unit asked for.
+			staging->set_native_component_layout(src->get_native_component_layout());
 
 			MTL4::ComputeCommandEncoder* encoder = cmd.open_compute();
 

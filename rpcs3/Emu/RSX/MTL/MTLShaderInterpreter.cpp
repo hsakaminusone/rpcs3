@@ -26,6 +26,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace mtl
@@ -85,6 +86,11 @@ namespace mtl
 
 			std::stringstream out;
 			decompiler.emitInterpreterPrelude(out);
+
+			// Metal has no sampler border preset, so the shared body's border
+			// emulation (N19) is compiled only for this backend.  VK and GL keep
+			// their own sampler behaviour unless upstream adopts the same code.
+			out << "#define _METAL_INTERPRETER 1\n\n";
 
 			// The interpreter body writes this payload, and the fragment interpreter
 			// reads it.  The RSX unit array occupies locations 0..15, so the payload
@@ -1051,17 +1057,20 @@ namespace mtl
 		link();
 	}
 
-	std::shared_ptr<const interpreter_pipeline> interpreter_cache::try_get(const interpreter_request& request,
-		const pipeline_properties& properties)
+	interpreter_status interpreter_cache::try_get(const interpreter_request& request,
+		const pipeline_properties& properties, std::shared_ptr<const interpreter_pipeline>& out)
 	{
+		out.reset();
+
 		if (!m_compiler || (m_device_lost && m_device_lost->load(std::memory_order_acquire)))
 		{
-			return nullptr;
+			return interpreter_status::failed;
 		}
 
 		if (m_memo.valid && m_memo.request == request && m_memo.properties == properties)
 		{
-			return m_memo.pipeline;
+			out = m_memo.pipeline;
+			return interpreter_status::ready;
 		}
 
 		interpreter_fragment_key fragment_key;
@@ -1069,12 +1078,37 @@ namespace mtl
 		fragment_key.output_count = request.output_count;
 		fragment_key.mapping = request.mapping;
 
+		// N20: classify the two library variants.  A null entry means the source
+		// could not be built at all (refused); a compiling entry is pending and a
+		// failed one is permanent.
 		const auto vertex_shader = try_vertex_shader(request.vertex_options);
+
+		if (!vertex_shader)
+		{
+			const auto found = m_vertex_shaders.find(request.vertex_options);
+
+			if (found == m_vertex_shaders.end() || !found->second)
+			{
+				return interpreter_status::refused;
+			}
+
+			return found->second->state() == interpreter_library_state::failed
+				? interpreter_status::failed : interpreter_status::pending;
+		}
+
 		const auto fragment_shader = try_fragment_shader(fragment_key);
 
-		if (!vertex_shader || !fragment_shader)
+		if (!fragment_shader)
 		{
-			return nullptr;
+			const auto found = m_fragment_shaders.find(fragment_key);
+
+			if (found == m_fragment_shaders.end() || !found->second)
+			{
+				return interpreter_status::refused;
+			}
+
+			return found->second->state() == interpreter_library_state::failed
+				? interpreter_status::failed : interpreter_status::pending;
 		}
 
 		pipeline_key key;
@@ -1085,19 +1119,26 @@ namespace mtl
 		if (const auto found = m_pipelines.find(key); found != m_pipelines.end())
 		{
 			const auto& pipeline = found->second;
+			const u8 state = pipeline->link.load(std::memory_order_acquire);
 
-			if (pipeline->link.load(std::memory_order_acquire) != interpreter_pipeline::ready)
+			if (state == interpreter_pipeline::failed)
 			{
-				// Still linking, or the link failed.  The failed entry stays so a
-				// repeated draw does not queue the same failing link forever.
-				return nullptr;
+				// The failed entry stays so a repeated draw does not queue the
+				// same failing link forever.
+				return interpreter_status::failed;
+			}
+
+			if (state != interpreter_pipeline::ready)
+			{
+				return interpreter_status::pending;
 			}
 
 			m_memo.valid = true;
 			m_memo.request = request;
 			m_memo.properties = properties;
 			m_memo.pipeline = pipeline;
-			return pipeline;
+			out = pipeline;
+			return interpreter_status::ready;
 		}
 
 		auto pipeline = std::make_shared<interpreter_pipeline>();
@@ -1110,17 +1151,59 @@ namespace mtl
 		link_pipeline(pipeline, properties);
 
 		// A link that ran on this thread is ready now; one queued on the worker
-		// is not, and this draw takes the real-pipeline path (C17).
-		if (pipeline->link.load(std::memory_order_acquire) != interpreter_pipeline::ready)
+		// is not (C17).
+		const u8 state = pipeline->link.load(std::memory_order_acquire);
+
+		if (state == interpreter_pipeline::failed)
 		{
-			return nullptr;
+			return interpreter_status::failed;
+		}
+
+		if (state != interpreter_pipeline::ready)
+		{
+			return interpreter_status::pending;
 		}
 
 		m_memo.valid = true;
 		m_memo.request = request;
 		m_memo.properties = properties;
 		m_memo.pipeline = pipeline;
-		return pipeline;
+		out = pipeline;
+		return interpreter_status::ready;
+	}
+
+	interpreter_status interpreter_cache::wait(const interpreter_request& request,
+		const pipeline_properties& properties, std::shared_ptr<const interpreter_pipeline>& out,
+		std::chrono::milliseconds timeout)
+	{
+		using clock = std::chrono::steady_clock;
+
+		const clock::time_point deadline = clock::now() + timeout;
+		const auto probe = [&]()
+		{
+			return try_get(request, properties, out);
+		};
+
+		interpreter_status status = probe();
+
+		while (status == interpreter_status::pending && clock::now() < deadline)
+		{
+			// The worker publishes the library and the link; yielding lets it run
+			// without parking this thread on a condition variable the job does not
+			// signal (N20).
+			std::this_thread::yield();
+			status = probe();
+		}
+
+		if (status == interpreter_status::pending)
+		{
+			// The worker stopped or the link is stuck.  The caller treats this as a
+			// failed link and builds the real shader once.
+			rsx_log.error("Metal: an interpreter link did not finish within its deadline");
+			return interpreter_status::failed;
+		}
+
+		return status;
 	}
 }
 

@@ -34,6 +34,8 @@
 #include <mutex>
 #include <string>
 
+#include <Foundation/NSAutoreleasePool.hpp>
+
 // The two media-capture triggers are owned by the Qt side and the shared report
 // path (RSXThread.cpp:43, VKPresent.cpp:16).
 extern atomic_t<bool> g_user_asked_for_screenshot;
@@ -347,6 +349,8 @@ namespace mtl
 						// holds samples_x*samples_y texels per guest pixel.  The
 						// display wants the averaged pixel, so the present folds the
 						// mosaic into a pixel-sized image (T3).
+						bool averaged = false;
+
 						if (target->samples() > 1 && target->resolve_surface)
 						{
 							MTL::Texture*& average = m_present_resolve[eye];
@@ -381,11 +385,18 @@ namespace mtl
 							{
 								resources.recorder.average_mosaic(image, average);
 								image = average;
+								averaged = true;
 							}
 						}
 
+						// N15: after averaging, the image is pixel-sized while the
+						// surface metrics are still sample-sized.  Divide first, or the
+						// source rectangle runs off the image.
+						const u32 mosaic_w = averaged ? surface_width / target->samples_x : surface_width;
+						const u32 mosaic_h = averaged ? surface_height / target->samples_y : surface_height;
+
 						std::tie(width, height) = rsx::apply_resolution_scale<true>(
-							RSX(m_ctx)->resolution_scaling_config, std::min(surface_width, width), std::min(surface_height, height));
+							RSX(m_ctx)->resolution_scaling_config, std::min(mosaic_w, width), std::min(mosaic_h, height));
 						enforce_display_format(image);
 						return;
 					}
@@ -552,6 +563,13 @@ namespace mtl
 		// R7: the capture window is one presented frame, so the trace starts before
 		// the first encoder is recorded and stops after the submit.
 		++m_present_frame_count;
+
+#if MTL_DEBUG_LOGS
+		// N43: the flip counter the capture and the watchdog join on.  f6ec238bc
+		// removed the increment, so every diagnostic named present 0.
+		++mtl::diagnostic_present_index;
+#endif
+
 		mtl::capture_begin_frame(m_present_frame_count, m_device->dev(), m_device->queue());
 
 		// §8.6: the device's memory budget is checked periodically, before any pass
@@ -561,7 +579,14 @@ namespace mtl
 		// pressure drops objects nothing holds, severe pressure also runs the
 		// shared section sweep.  The throttle keeps the two driver queries off the
 		// per-flip path.
-		if ((m_present_frame_count % 30) == 0)
+		// N46/N52: every 30 frames, and the section sweep only at the device's
+		// over-allocation level.  "fatal" is the severity the device reports once
+		// currentAllocatedSize is past its budget, so this is the Metal equivalent
+		// of VK's `is_overallocated()` gate.  A severe-but-under-budget reading
+		// drops objects nothing holds but does not re-upload every section.
+		constexpr u64 memory_check_period_frames = 30;
+
+		if ((m_present_frame_count % memory_check_period_frames) == 0)
 		{
 			const auto severity = m_device->memory_load_severity();
 
@@ -571,7 +596,7 @@ namespace mtl
 
 				m_frame_resources->textures.handle_memory_pressure(severity);
 
-				if (severity >= rsx::problem_severity::severe)
+				if (severity >= rsx::problem_severity::fatal)
 				{
 					// The shared sweep marks every eligible section dirty and drops its
 					// host copy; the next draw that samples one uploads it again.  No
@@ -1110,7 +1135,7 @@ namespace mtl
 		// is a wait for its own composition and never for a drawable: the acquire
 		// that can block is the present thread's, and the presenter already fetches
 		// drawables ahead on its own thread.
-		if (m_present_thread.joinable())
+		if (m_present_thread)
 		{
 			std::unique_lock lock(m_present_mutex);
 			// A dropped request leaves the queue without ever being composed (F4), so
@@ -1129,6 +1154,16 @@ namespace mtl
 		{
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "present/flip/retire");
+
+			// N38: the composition reads the present ring's output tier, not the
+			// RSX ring's, so its overlay image cache is the one that has to be
+			// told the temporary is gone.  The RSX-side call stays for the
+			// capture-with-overlays renderer.
+			if (m_present_resources)
+			{
+				m_present_resources->output.retire_overlays(RSX(m_ctx)->overlay_manager());
+			}
+
 			resources.output.retire_overlays(RSX(m_ctx)->overlay_manager());
 
 			// The cache retires the temporary subresources and the predictor state of
@@ -1180,7 +1215,7 @@ namespace mtl
 	{
 		// R6: with the present thread off, the flip composes its own drawable, as
 		// it did before the thread existed.
-		if (!m_present_thread.joinable())
+		if (!m_present_thread)
 		{
 			return present_compose(request);
 		}
@@ -1246,10 +1281,21 @@ namespace mtl
 			m_present_space.notify_one();
 			lock.unlock();
 
-			present_compose(*request);
+			// N45: the composition calls into AppKit/CoreAnimation helpers, so it
+			// gets an autorelease pool, as the drawable fetch does.
+			{
+				NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+				// N36: the completion counter is published under the same mutex the
+				// waiter tests its predicate under, so the increment and the
+				// notification cannot land between that test and the block.
+				present_compose(*request);
+				pool->release();
 
-			m_present_completed.fetch_add(1, std::memory_order_release);
-			m_present_idle.notify_all();
+				lock.lock();
+				m_present_completed.fetch_add(1, std::memory_order_relaxed);
+				lock.unlock();
+				m_present_idle.notify_all();
+			}
 			lock.lock();
 		}
 	}
@@ -1268,7 +1314,7 @@ namespace mtl
 
 	void MTLGSRender::present_drain()
 	{
-		if (!m_present_thread.joinable())
+		if (!m_present_thread)
 		{
 			return;
 		}
@@ -1279,10 +1325,11 @@ namespace mtl
 		}
 
 		m_present_ready.notify_all();
-		m_present_thread.join();
 
-		// The queued requests are composed before the thread leaves, so the total
-		// it finished equals the total handed over.
+		// The named thread's destructor aborts and joins; the queue is empty after
+		// present_worker sees the quit, so the total it finished equals the total
+		// handed over.
+		m_present_thread.reset();
 		m_present_queue.clear();
 	}
 
@@ -1308,6 +1355,13 @@ namespace mtl
 		{
 			return false;
 		}
+
+		// N37: the present ring rotates too.  Without this the constant rings never
+		// rewind and every overflow retires a buffer that is only released at the
+		// next begin_frame, so overlays, FSR and scaling leaked per flip.
+		const u32 present_slot = resources.recorder.slot();
+		resources.constants.begin_frame(present_slot);
+		resources.output.on_slot_complete(present_slot);
 
 		// The request is the flip's snapshot: the source it resolved, the frame's
 		// statistics and the client area it measured.  Everything else below is

@@ -41,6 +41,7 @@
 
 #include "Emu/Memory/vm.h"
 #include "Emu/Memory/vm_locking.h"
+#include "util/fixed_typemap.hpp"
 #include "Emu/system_config.h"
 #include "Emu/RSX/Common/BufferUtils.h"
 #include "Emu/RSX/Common/TextureUtils.h"
@@ -346,7 +347,7 @@ namespace mtl
 		spirv::finalize_compiler_context();
 	}
 
-	void MTLGSRender::on_init()
+	bool MTLGSRender::on_init()
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "init");
@@ -355,14 +356,18 @@ namespace mtl
 		{
 			// A previous session's link worker could not be stopped and still owns
 			// a compiler.  Creating a second one beside it is undefined on this
-			// driver (L6, W11), so the backend refuses to start again.
-			die("Metal 4 cannot start after an abandoned shader worker; restart RPCS3");
+			// driver (L6, W11), so the backend refuses to start.  The core turns the
+			// false return into a stopped RSX thread and a UI-visible error instead
+			// of terminating the process (N52).
+			rsx_log.error("Metal 4 cannot start after an abandoned shader worker; restart RPCS3");
+			return false;
 		}
 
 		m_device = device::create();
 		if (!m_device)
 		{
-			die("no Metal 4 device is available");
+			rsx_log.error("Metal 4: no device is available");
+			return false;
 		}
 
 		// The 16-bool backend contract (RSXThread.h:80; 10 §2.2).
@@ -378,7 +383,7 @@ namespace mtl
 		// (HLD-02 I5, HLD-04 §3.2).
 		m_frame_resources = std::make_unique<frame_resources>();
 		m_flush_queue = std::make_unique<flush_queue>();
-		m_frame_resources->resources.init(*m_device, frame_slot_count);
+		m_frame_resources->resources.init(*m_device, active_frame_slot_count());
 
 		// R1-window: a guest range mapped after the window import gets a fresh
 		// no-copy import.  The guest's mapping thread only queues the range.
@@ -388,7 +393,12 @@ namespace mtl
 			mtl::note_guest_mapping_range(address, size);
 		});
 		m_frame_resources->textures.set_bc_texture_support(m_frame_resources->resources.supports_bc_texture_compression());
-		m_frame_resources->recorder.init(*m_device, m_frame_resources->resources);
+		if (!m_frame_resources->recorder.init(*m_device, m_frame_resources->resources))
+		{
+			rsx_log.error("Metal 4: the frame command recorder could not be initialized");
+			return false;
+		}
+
 		m_frame_resources->fill.init(*m_device, m_frame_resources->resources);
 		m_frame_resources->blit.init(*m_device, m_frame_resources->resources);
 		m_frame_resources->constants.init(m_frame_resources->resources, frame_slot_count);
@@ -409,6 +419,11 @@ namespace mtl
 		// copies) uses this one blitter and its pipeline cache.
 		m_frame_resources->textures.set_blitter(&m_frame_resources->blit, &m_frame_resources->constants);
 
+		// The surface store scales an inheritance through the same engine when its
+		// formats or sizes differ (N5).
+		m_frame_resources->scaled_copy.bind(&m_frame_resources->blit, &m_frame_resources->constants);
+		m_frame_resources->recorder.set_blitter(&m_frame_resources->scaled_copy);
+
 		// The occlusion counters, and every pass carries their buffer
 		// (MTLFramebuffer.cpp).  occlusion_queries() hands them to the thread.
 		m_frame_resources->zcull_control.init(*m_device, m_frame_resources->resources, m_frame_resources->recorder);
@@ -424,38 +439,53 @@ namespace mtl
 		// The output tier compiles its passes once, with the device (HLD-06 §2.6).
 		if (!m_frame_resources->output.init(*m_device, m_frame_resources->resources))
 		{
-			die("Metal: output pass initialization failed");
+			rsx_log.error("Metal 4: the output pass could not be initialized");
+			return false;
 		}
 
 		// R6: the present thread's own recorder, heap and output tier.  The
 		// composition of a drawable is encoded into this ring, on the same queue,
 		// so the RSX thread's slot is never touched by the present side.
 		m_present_resources = std::make_unique<present_resources>();
-		m_present_resources->resources.init(*m_device, frame_slot_count);
-		m_present_resources->recorder.init(*m_device, m_present_resources->resources);
+		m_present_resources->resources.init(*m_device, active_frame_slot_count());
+
+		if (!m_present_resources->recorder.init(*m_device, m_present_resources->resources))
+		{
+			rsx_log.error("Metal 4: the present command recorder could not be initialized");
+			return false;
+		}
+
 		m_present_resources->constants.init(m_present_resources->resources, frame_slot_count);
 
 		if (!m_present_resources->output.init(*m_device, m_present_resources->resources))
 		{
-			die("Metal: present output pass initialization failed");
+			rsx_log.error("Metal 4: the present output pass could not be initialized");
+			return false;
 		}
 
 		// R6: the present thread.  It composes on the ring above, so it starts only
 		// after that ring exists.
 		if (g_cfg.video.metal_present_thread)
 		{
-			m_present_thread = std::thread([this] { present_worker(); });
+			// The launch-retainer constructor creates the named thread in the
+			// stand-by state; the default constructor starts it at once and the
+			// assignment below would then assert.  The context's renderer must be
+			// set before the thread runs.
+			m_present_thread = std::make_unique<named_thread<present_thread_context>>(stx::launch_retainer{});
+			m_present_thread->renderer = this;
+			*m_present_thread = thread_state::created;
 		}
 
 		// A warm start: the pipeline set of a previous run is rebuilt here, off the
-		// draw path, so a draw never waits for a link (HLD-07 §4.1).  The version
-		// prefix carries the same code-generation inputs as the archive, so a
-		// setting change does not load the previous build's programs (C14).  The
-		// load reports its progress through the same overlay dialog as the other
-		// backends (VKGSRender.cpp:1379-1391); a run with no overlay manager hides
-		// the frame instead, because the load draws nothing of its own.
+		// draw path, so a draw never waits for a link (HLD-07 §4.1).  The list is
+		// versioned by its own layout, not by the generated-code key: it holds guest
+		// pipeline descriptions, and a fast-math or invariance change must not throw
+		// it away (N23).  The load reports its progress through the same overlay
+		// dialog as the other backends (VKGSRender.cpp:1379-1391); a run with no
+		// overlay manager hides the frame instead, because the load draws nothing of
+		// its own.
 		m_frame_resources->shaders = std::make_unique<shader_cache>(m_frame_resources->programs, "metal",
-			"v" + mtl::code_generation_key());
+			fmt::format("v%u", mtl::MTL_PIPELINE_LIST_VERSION));
 		const shader_context context{ m_device->compiler(), m_device->pipeline_task_options(),
 			&m_frame_resources->jobs, msl_entry_point, msl_entry_point, false, &m_device->lost_flag() };
 		m_frame_resources->programs.set_preload_jobs(&m_frame_resources->jobs);
@@ -498,6 +528,8 @@ namespace mtl
 			mtl::capture::watchdog_start();
 		}
 #endif
+
+		return true;
 	}
 
 	void MTLGSRender::on_shutdown()
@@ -586,8 +618,18 @@ namespace mtl
 			m_frame_resources->interpreter.shutdown();
 			m_frame_resources->present.shutdown();
 			m_frame_resources->output.shutdown();
-			m_present_resources->output.shutdown();
-			m_present_resources->constants.shutdown();
+
+			// A failed on_init can leave the present ring absent (N52).
+			if (m_present_resources)
+			{
+				m_present_resources->output.shutdown();
+				m_present_resources->constants.shutdown();
+				// N41: the present ring's heaps and its persistent residency set are
+				// attached to the queue, so they have to go too, not just the output
+				// tier and the constants.
+				m_present_resources->resources.shutdown();
+				m_present_resources.reset();
+			}
 
 			// The persistent present scratch is owned by the renderer, not the
 			// resource manager, so it returns to the deferred list before the heaps
@@ -744,6 +786,26 @@ namespace mtl
 		}
 
 		open_frame();
+
+		// N14: the core calls this hook even when the layout did not change, and a
+		// blit into a bound target can set require_unresolve without changing the
+		// registers.  The flag test therefore runs on every draw, before the pass
+		// opens, not only on a rebind (VKDraw.cpp:1334-1341).
+		if (m_frame_resources->attachments.valid())
+		{
+			for (u32 index = 0; index < m_frame_resources->attachments.color_count(); ++index)
+			{
+				if (surface* color = m_frame_resources->attachments.color(index))
+				{
+					color->write_barrier(m_frame_resources->recorder);
+				}
+			}
+
+			if (surface* depth = m_frame_resources->attachments.depth())
+			{
+				depth->write_barrier(m_frame_resources->recorder);
+			}
+		}
 
 		// The core calls this hook even when the layout did not change, so the bound
 		// set is still current and must not be rebuilt (RSXGraphEngine.cpp:827-839).

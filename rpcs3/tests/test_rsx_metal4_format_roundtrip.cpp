@@ -79,7 +79,7 @@ namespace
 
 		// The plane is the Metal depth image: one native f32 per texel.
 		std::vector<u8> plane(static_cast<usz>(width) * sizeof(f32));
-		mtl::decode_depth_plane(plane.data(), guest.data(), width, 1, width * bpp, bpp, format);
+		mtl::decode_depth_plane(plane.data(), guest.data(), width, 1, width * bpp, bpp, format, mtl::source_order::guest_big_endian);
 
 		// The decoded plane holds the stencil-free depth; the stencil byte is only
 		// written when the caller names the stencil plane, so this pass omits it
@@ -126,7 +126,7 @@ TEST(MTLFormatRoundTrip, TheStencilPlaneOfAZ24S8PackIsTheLowByte)
 		put_be32(guest.data() + i * 4, words[i]);
 	}
 
-	mtl::decode_stencil_plane(plane.data(), guest.data(), 4, 1, 16, 4, 4);
+	mtl::decode_stencil_plane(plane.data(), guest.data(), 4, 1, 16, 4, 4, mtl::source_order::guest_big_endian);
 
 	for (usz i = 0; i < words.size(); ++i)
 	{

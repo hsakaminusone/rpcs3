@@ -811,19 +811,12 @@ namespace vm
 		//       the RSX might try to invalidate memory that got unmapped and remapped
 		if (const auto rsxthr = g_fxo->try_get<rsx::thread>())
 		{
-			// A backend that imported a guest range no-copy has to refresh the pages
-			// a later 64 KB or 1 MB allocation now backs, so every mapping reaches
-			// that hook (R1-window).  It only queues the range.  The shared RSX
-			// invalidation below stays limited to the 1 MB guest heap, as before, so
-			// other backends see exactly the notifications they saw before.
-			if (~bflags & rsx_incomp)
+			// The 1 MB guest-heap invalidation must run before the range is mapped,
+			// while the vm lock is held, or the RSX can invalidate an unmapped
+			// range.  The no-copy import hook moved below the page flags (N32).
+			if (~bflags & rsx_incomp && (flags & page_1m_size))
 			{
-				rsxthr->notify_guest_mapping(addr, size);
-
-				if (flags & page_1m_size)
-				{
-					rsxthr->on_notify_memory_mapped(addr, size);
-				}
+				rsxthr->on_notify_memory_mapped(addr, size);
 			}
 		}
 
@@ -881,6 +874,14 @@ namespace vm
 			{
 				fmt::throw_exception("Concurrent access (addr=0x%x, size=0x%x, flags=0x%x, current_addr=0x%x)", addr, size, flags, i * 4096);
 			}
+		}
+
+		// N32: the no-copy import hook runs only after the page flags are set.  If
+		// the RSX thread drained the queue between the old hook and this loop, its
+		// check_addr failed and the range was dropped permanently.
+		if (const auto rsxthr = g_fxo->try_get<rsx::thread>(); rsxthr && (~bflags & rsx_incomp))
+		{
+			rsxthr->notify_guest_mapping(addr, size);
 		}
 
 		range_lock->release(0);

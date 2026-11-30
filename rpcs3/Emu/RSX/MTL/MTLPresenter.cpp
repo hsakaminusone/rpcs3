@@ -97,7 +97,10 @@ namespace mtl
 
 		while (!m_acquire_quit)
 		{
-			m_acquire_cv.wait(lock, [this] { return m_acquire_quit || m_acquire_request; });
+			// N44: wait for a request *and* an empty handover slot.  A request that
+			// arrives while a prefetched drawable is still waiting must not replace
+			// it, or the frame that drawable was fetched for presents nothing.
+			m_acquire_cv.wait(lock, [this] { return m_acquire_quit || (m_acquire_request && !m_acquired); });
 
 			if (m_acquire_quit)
 			{
@@ -238,7 +241,11 @@ namespace mtl
 			// and a slow display; anything longer drops the frame instead of
 			// stalling the RSX thread.
 			std::unique_lock lock(m_acquire_mutex);
-			m_acquire_cv.wait_for(lock, std::chrono::milliseconds(2), [this] { return m_acquired != nullptr; });
+			// N52: a 2 ms handover bound keeps this thread responsive to the quit
+			// flag without spinning; a drawable that arrives inside it is taken by
+			// the next wait.
+			constexpr auto drawable_handover_timeout = std::chrono::milliseconds(2);
+			m_acquire_cv.wait_for(lock, drawable_handover_timeout, [this] { return m_acquired != nullptr; });
 
 			drawable = static_cast<CA::MetalDrawable*>(m_acquired);
 			m_acquired = nullptr;

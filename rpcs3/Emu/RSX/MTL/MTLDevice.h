@@ -28,7 +28,9 @@ namespace mtl
 
 	// How many of the slots rotate.  The per-slot rings are sized to the maximum
 	// either way, so lowering it costs a slot of memory and saves a frame of
-	// latency (the "Metal Frames In Flight" setting).
+	// latency (the "Metal Frames In Flight" setting).  Read only at init: the
+	// setting is static and both the recorder and the resource manager latch it
+	// (N27).
 	u32 active_frame_slot_count();
 
 	struct features
@@ -59,7 +61,12 @@ namespace mtl
 
 	// Bump on any change to the MSL/GLSL the backend emits, so a stale archive is
 	// never loaded for a build that generates different code (C14).
-	constexpr u32 MTL_GENERATOR_VERSION = 2;
+	//
+	// N49: the math-mode ID is part of the cache key, and ID 1 used to mean
+	// "Safe" before it came to mean "Fast".  A version bump is what separates
+	// the two, because the IDs themselves cannot be renumbered without another
+	// collision.
+	constexpr u32 MTL_GENERATOR_VERSION = 3;
 
 	// The part of a cache key that changes the generated code: the generator
 	// version, the math mode, and whether vertex position invariance is on.  A

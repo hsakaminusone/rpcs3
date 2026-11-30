@@ -40,7 +40,7 @@ namespace mtl
 	}
 #endif // MTL_DIAGNOSTICS
 
-	void command_recorder::init(device& dev, resource_manager& resources)
+	bool command_recorder::init(device& dev, resource_manager& resources)
 	{
 		m_device = dev.dev();
 		m_queue = dev.queue();
@@ -54,6 +54,11 @@ namespace mtl
 		// scheduler's edges are measured against it.
 		m_conservative_barriers = g_cfg.video.metal_conservative_barriers.get();
 
+		// N27: latch the rotation length once.  Reading the setting per commit
+		// would let a mid-session change map two frames onto one slot while the
+		// other slot's GPU work is still in flight.
+		m_frames_in_flight = active_frame_slot_count();
+
 		// One timeline for every commit.  The queue signals it after the commit's
 		// work, so the CPU can read completion without the feedback handler's lock
 		// (SY14; metal-cpp MTL4CommandQueue.hpp:142).  A device that cannot create a
@@ -61,12 +66,17 @@ namespace mtl
 		m_completion_event = m_device->newSharedEvent();
 		if (!m_completion_event)
 		{
-			die("Metal 4: the completion event could not be created");
+			rsx_log.error("Metal 4: the completion event could not be created");
+			return false;
 		}
 
 		for (frame_slot& slot : m_slots)
 		{
-			allocate_slot(slot);
+			if (!allocate_slot(slot))
+			{
+				rsx_log.error("Metal 4: the command-recorder ring could not be created");
+				return false;
+			}
 		}
 
 		for (std::atomic<u64>& completed : m_completed)
@@ -77,28 +87,35 @@ namespace mtl
 		m_label_staging = resources.new_buffer(static_cast<u64>(frame_slot_count) * label_staging_bytes, MTL::StorageModeShared);
 		if (!m_label_staging)
 		{
-			die("Metal 4: the label staging buffer could not be allocated");
+			rsx_log.error("Metal 4: the label staging buffer could not be allocated");
+			return false;
 		}
 
+#if MTL_DEBUG_LOGS
 		// EXCISE-BEGIN label-probe-buffer
 		// TODO(excise): level 2; probe word per slot.
 		m_label_probe = resources.new_buffer(static_cast<u64>(frame_slot_count) * sizeof(u32), MTL::StorageModeShared);
 		if (!m_label_probe)
 		{
-			die("Metal 4: the label probe buffer could not be allocated");
+			// The probe is diagnostic only; losing it must not stop the backend.
+			rsx_log.warning("Metal 4: the label probe buffer could not be allocated; the probe is disabled");
 		}
 		// EXCISE-END label-probe-buffer
+#endif // MTL_DEBUG_LOGS
 
 		build_swap_pipelines();
 		build_convert_pipelines();
 		build_resolve_pipelines();
+		return true;
 	}
 
 	namespace
 	{
 		// One invocation per element, so `dispatchThreads` supplies the exact count
-		// and the kernel needs no bound.  Both kernels read and write the buffer in
-		// place; the element width is chosen by the pipeline that is bound (T2).
+		// and the kernel needs no bound.  Every kernel reads and writes the buffer
+		// in place; the element width is chosen by the pipeline that is bound (T2).
+		// The field permutations are the GPU twin of mtl::packed_word_to_host and
+		// mtl::packed_word_to_guest (MTLFormats.cpp, N10); the two must stay in step.
 		constexpr const char* swap_msl = R"(#include <metal_stdlib>
 using namespace metal;
 
@@ -113,6 +130,45 @@ kernel void rsx_bswap32(device uint* data [[buffer(0)]], uint i [[thread_positio
 	const uint value = data[i];
 	data[i] = (value << 24) | ((value & 0x0000ff00u) << 8) | ((value & 0x00ff0000u) >> 8) | (value >> 24);
 }
+
+kernel void rsx_swap_16(device uint* data [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+	const uint value = data[i];
+	data[i] = (value << 16) | (value >> 16);
+}
+
+kernel void rsx_permute_r5g6b5(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+	const ushort value = data[i];
+	data[i] = ((value & 0x001Fu) << 11) | (value & 0x07E0u) | ((value >> 11) & 0x001Fu);
+}
+
+kernel void rsx_permute_x1r5g5b5_to_host(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+	const ushort value = data[i];
+	data[i] = ((value >> 15) & 0x0001u) | (((value >> 10) & 0x001Fu) << 1) |
+		(((value >> 5) & 0x001Fu) << 6) | ((value & 0x001Fu) << 11);
+}
+
+kernel void rsx_permute_x1r5g5b5_to_guest(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+	const ushort value = data[i];
+	data[i] = ((value & 0x0001u) << 15) | (((value >> 1) & 0x001Fu) << 10) |
+		(((value >> 6) & 0x001Fu) << 5) | ((value >> 11) & 0x001Fu);
+}
+
+kernel void rsx_permute_a1bgr5(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+	const ushort value = data[i];
+	data[i] = (value & 0x8000u) | ((value & 0x001Fu) << 10) |
+		(value & 0x03E0u) | ((value >> 10) & 0x001Fu);
+}
+
+kernel void rsx_permute_abgr4(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+	const ushort value = data[i];
+	data[i] = (value & 0xF0F0u) | ((value & 0x000Fu) << 8) | ((value >> 8) & 0x000Fu);
+}
 )";
 	} // namespace
 
@@ -126,8 +182,15 @@ kernel void rsx_bswap32(device uint* data [[buffer(0)]], uint i [[thread_positio
 		MTL4::LibraryDescriptor* library_descriptor = MTL4::LibraryDescriptor::alloc()->init();
 		library_descriptor->setSource(NS::String::string(swap_msl, NS::UTF8StringEncoding));
 
+		// The swap kernel is pure integer arithmetic, but it shares the compiler
+		// with nothing that needs fast math, so Safe keeps it exact (N7).
+		MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
+		options->setMathMode(MTL::MathModeSafe);
+		library_descriptor->setOptions(options);
+
 		NS::Error* error = nullptr;
 		m_swap_library = m_compiler->newLibrary(library_descriptor, &error);
+		options->release();
 		library_descriptor->release();
 
 		if (!m_swap_library)
@@ -163,6 +226,98 @@ kernel void rsx_bswap32(device uint* data [[buffer(0)]], uint i [[thread_positio
 
 		m_bswap16 = make_pipeline("rsx_bswap16");
 		m_bswap32 = make_pipeline("rsx_bswap32");
+		m_swap_16 = make_pipeline("rsx_swap_16");
+		m_permute_r5g6b5 = make_pipeline("rsx_permute_r5g6b5");
+		m_permute_x1r5g5b5_to_host = make_pipeline("rsx_permute_x1r5g5b5_to_host");
+		m_permute_x1r5g5b5_to_guest = make_pipeline("rsx_permute_x1r5g5b5_to_guest");
+		m_permute_a1bgr5 = make_pipeline("rsx_permute_a1bgr5");
+		m_permute_abgr4 = make_pipeline("rsx_permute_abgr4");
+	}
+
+	MTL::ComputePipelineState* command_recorder::shuffle_pipeline(typeless_shuffle op) const
+	{
+		switch (op)
+		{
+		case typeless_shuffle::bswap16: return m_bswap16;
+		case typeless_shuffle::bswap32: return m_bswap32;
+		case typeless_shuffle::swap_16: return m_swap_16;
+		case typeless_shuffle::r5g6b5: return m_permute_r5g6b5;
+		case typeless_shuffle::x1r5g5b5_to_host: return m_permute_x1r5g5b5_to_host;
+		case typeless_shuffle::x1r5g5b5_to_guest: return m_permute_x1r5g5b5_to_guest;
+		case typeless_shuffle::a1bgr5: return m_permute_a1bgr5;
+		case typeless_shuffle::abgr4: return m_permute_abgr4;
+		case typeless_shuffle::none:
+		default: return nullptr;
+		}
+	}
+
+	u32 command_recorder::shuffle_element_size(typeless_shuffle op)
+	{
+		// The packed permutations and the 16-bit byte swap work on one word; the
+		// 32-bit swap and the half exchange work on one pair of words.
+		return (op == typeless_shuffle::bswap32 || op == typeless_shuffle::swap_16) ? 4u : 2u;
+	}
+
+	void command_recorder::dispatch_shuffle(MTL4::ComputeCommandEncoder* encoder, typeless_shuffle op,
+		MTL::Buffer* buffer, u64 offset, u64 size)
+	{
+		MTL::ComputePipelineState* state = shuffle_pipeline(op);
+		const u32 element_size = shuffle_element_size(op);
+		const u64 elements = size / element_size;
+
+		if (!state || !elements)
+		{
+			return;
+		}
+
+		blit_table()->setAddress(buffer->gpuAddress() + offset, 0);
+		encoder->setComputePipelineState(state);
+		encoder->setArgumentTable(blit_table());
+		encoder->dispatchThreads(MTL::Size::Make(elements, 1, 1), MTL::Size::Make(64, 1, 1));
+	}
+
+	bool command_recorder::apply_typeless_shuffle(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+		u64 offset, u64 size, typeless_shuffle first, typeless_shuffle second,
+		MTL::Stages producer, MTL::Stages consumer)
+	{
+		if (!encoder || !buffer || !size)
+		{
+			return false;
+		}
+
+		const bool has_first = first != typeless_shuffle::none;
+		const bool has_second = second != typeless_shuffle::none;
+
+		if ((has_first && !shuffle_pipeline(first)) || (has_second && !shuffle_pipeline(second)))
+		{
+			return false;
+		}
+
+		// Metal 4 tracks no hazards, so every stage edge across the passes is
+		// explicit (T2).  The edges are encoder-scope: the producer is in this
+		// encoder (a blit or a dispatch), not a closed pass.
+		if (!emit_barrier(encoder, barrier_spec{producer, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false}))
+		{
+			return false;
+		}
+
+		if (has_first)
+		{
+			dispatch_shuffle(encoder, first, buffer, offset, size);
+		}
+
+		if (has_second)
+		{
+			if (has_first &&
+				!emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false}))
+			{
+				return false;
+			}
+
+			dispatch_shuffle(encoder, second, buffer, offset, size);
+		}
+
+		return emit_barrier(encoder, barrier_spec{MTL::StageDispatch, consumer, MTL4::VisibilityOptionDevice, false});
 	}
 
 	void command_recorder::swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size)
@@ -172,25 +327,9 @@ kernel void rsx_bswap32(device uint* data [[buffer(0)]], uint i [[thread_positio
 			return;
 		}
 
-		MTL::ComputePipelineState* state = (element_size == 2) ? m_bswap16 : m_bswap32;
-		const u64 elements = size / element_size;
-
-		if (!state || !elements)
-		{
-			return;
-		}
-
-		// The copy ahead of the swap ran as a blit in this compute encoder, and
-		// Metal 4 tracks no hazards, so the dispatch needs an encoder-scope edge in
-		// both directions (T2).
-		emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false});
-
-		blit_table()->setAddress(buffer->gpuAddress() + offset, 0);
-		encoder->setComputePipelineState(state);
-		encoder->setArgumentTable(blit_table());
-		encoder->dispatchThreads(MTL::Size::Make(elements, 1, 1), MTL::Size::Make(64, 1, 1));
-
-		emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
+		const typeless_shuffle op = (element_size == 2) ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32;
+		apply_typeless_shuffle(encoder, buffer, offset, size, op, typeless_shuffle::none,
+			MTL::StageBlit, MTL::StageBlit);
 	}
 
 	namespace
@@ -255,11 +394,15 @@ kernel void rsx_depth_to_pack(device const uchar* depth [[buffer(0)]],
 
 		if (p.mode == 0)
 		{
-			depth24 = uint(clamp(v, 0.0f, 1.0f) * 16777215.0f + 0.5f);
+			// Round to nearest, not with a float add: in fp32 the spacing above 2^23
+			// is 1.0, so 16777215.0f + 0.5f ties and rounds to 16777216, which the
+			// shift below turns into 0 (N7).
+			const float scaled = clamp(v, 0.0f, 1.0f) * 16777215.0f;
+			depth24 = min(uint(scaled) + uint(fract(scaled) >= 0.5f), 0x00FFFFFFu);
 		}
 		else
 		{
-			depth24 = (as_uint(v) >> 7) & 0x00FFFFFFu;
+			depth24 = (as_type<uint>(v) >> 7) & 0x00FFFFFFu;
 		}
 
 		((device uint*)(packed + pack_offset))[gid.x] = (depth24 << 8) | s;
@@ -273,8 +416,8 @@ kernel void rsx_depth_to_pack(device const uchar* depth [[buffer(0)]],
 	{
 		const device float* d = (const device float*)(depth + depth_offset);
 		const float v = d[gid.x];
-		const float scaled = clamp(v, 0.0f, as_float(0x3F7FF800u)) * as_float(0x08000000u);
-		const ushort raw = ushort((as_uint(scaled) + 0x400u) >> 11);
+		const float scaled = clamp(v, 0.0f, as_type<float>(0x3F7FF800u)) * as_type<float>(0x08000000u);
+		const ushort raw = ushort((as_type<uint>(scaled) + 0x400u) >> 11);
 		((device ushort*)(packed + pack_offset))[gid.x] = raw;
 	}
 }
@@ -305,7 +448,7 @@ kernel void rsx_pack_to_depth(device const uchar* packed [[buffer(0)]],
 		}
 		else
 		{
-			v = as_float(depth24 << 7);
+			v = as_type<float>(depth24 << 7);
 		}
 
 		((device float*)(depth + depth_offset))[gid.x] = v;
@@ -322,7 +465,7 @@ kernel void rsx_pack_to_depth(device const uchar* packed [[buffer(0)]],
 	else
 	{
 		const uint raw = ((const device ushort*)(packed + pack_offset))[gid.x];
-		const float v = as_float((raw << 11) & 0x07FFF800u) * as_float(0x77000000u);
+		const float v = as_type<float>((raw << 11) & 0x07FFF800u) * as_type<float>(0x77000000u);
 		((device float*)(depth + depth_offset))[gid.x] = v;
 	}
 }
@@ -339,8 +482,15 @@ kernel void rsx_pack_to_depth(device const uchar* packed [[buffer(0)]],
 		MTL4::LibraryDescriptor* library_descriptor = MTL4::LibraryDescriptor::alloc()->init();
 		library_descriptor->setSource(NS::String::string(convert_msl, NS::UTF8StringEncoding));
 
+		// The depth pack must round-trip the far plane exactly; a fast-math rewrite
+		// of the divide in the reverse kernel can fail that (N7).
+		MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
+		options->setMathMode(MTL::MathModeSafe);
+		library_descriptor->setOptions(options);
+
 		NS::Error* error = nullptr;
 		m_convert_library = m_compiler->newLibrary(library_descriptor, &error);
+		options->release();
 		library_descriptor->release();
 
 		if (!m_convert_library)
@@ -625,6 +775,41 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		{
 			rsx_log.error("Metal: MSAA resolve depth-stencil state creation failed");
 		}
+
+		// N18: the resolve pipelines used to compile lazily on the RSX thread at
+		// the first draw that needed one.  The formats a title resolves with are
+		// known here, so build them during init instead.
+		const MTL::PixelFormat colour_formats[] = {
+			MTL::PixelFormat::PixelFormatBGRA8Unorm,
+			MTL::PixelFormat::PixelFormatRGBA16Float,
+		};
+		const MTL::PixelFormat depth_formats[] = {
+			MTL::PixelFormat::PixelFormatDepth32Float,
+		};
+
+		for (const u8 samples : { u8(2), u8(4) })
+		{
+			for (const MTL::PixelFormat format : colour_formats)
+			{
+				resolve_render_pipeline(resolve_kind::unresolve_color, format, samples);
+			}
+
+			resolve_render_pipeline(resolve_kind::resolve_depth,
+				MTL::PixelFormat::PixelFormatDepth32Float_Stencil8, 1);
+			resolve_render_pipeline(resolve_kind::resolve_depth_stencil,
+				MTL::PixelFormat::PixelFormatDepth32Float_Stencil8, 1);
+			resolve_render_pipeline(resolve_kind::unresolve_depth,
+				MTL::PixelFormat::PixelFormatDepth32Float_Stencil8, samples);
+			resolve_render_pipeline(resolve_kind::unresolve_depth_stencil,
+				MTL::PixelFormat::PixelFormatDepth32Float_Stencil8, samples);
+		}
+
+		for (const MTL::PixelFormat format : depth_formats)
+		{
+			resolve_render_pipeline(resolve_kind::resolve_depth, format, 1);
+			resolve_render_pipeline(resolve_kind::unresolve_depth, format, 2);
+			resolve_render_pipeline(resolve_kind::unresolve_depth, format, 4);
+		}
 	}
 
 	MTL::ComputePipelineState* command_recorder::resolve_compute_pipeline(resolve_kind kind)
@@ -708,23 +893,23 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return state;
 	}
 
-	void command_recorder::resolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic)
+	bool command_recorder::resolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic)
 	{
 		if (!multisampled || !mosaic || !m_resolve_color_state)
 		{
-			return;
+			return false;
 		}
 
 		MTL4::ComputeCommandEncoder* encoder = open_compute();
 		if (!encoder)
 		{
-			return;
+			return false;
 		}
 
 		// The multisampled image was written by an earlier encoder, so the dispatch
 		// reads it through the encoder boundary the open closed.  The dispatch's own
 		// write is fenced for a copy that follows in this encoder.
-		emit_barrier(encoder, barrier_spec{MTL::StageAll, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false});
+		emit_barrier(encoder, barrier_spec{MTL::StageAll, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true});
 
 		blit_table()->setTexture(multisampled->gpuResourceID(), 0);
 		blit_table()->setTexture(mosaic->gpuResourceID(), 1);
@@ -735,6 +920,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			MTL::Size::Make(8, 8, 1));
 
 		emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
+
+		return true;
 	}
 
 	void command_recorder::average_mosaic(MTL::Texture* mosaic, MTL::Texture* output)
@@ -750,7 +937,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
-		emit_barrier(encoder, barrier_spec{MTL::StageAll, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false});
+		emit_barrier(encoder, barrier_spec{MTL::StageAll, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true});
 
 		blit_table()->setTexture(mosaic->gpuResourceID(), 0);
 		blit_table()->setTexture(output->gpuResourceID(), 1);
@@ -763,12 +950,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
 	}
 
-	void command_recorder::resolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
+	bool command_recorder::resolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
 		MTL::Texture* multisampled_stencil, u8 grid_x, u8 grid_y, bool combined)
 	{
 		if (!multisampled || !mosaic || (combined && !multisampled_stencil))
 		{
-			return;
+			return false;
 		}
 
 		const resolve_kind kind = combined ? resolve_kind::resolve_depth_stencil : resolve_kind::resolve_depth;
@@ -776,14 +963,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (!state || !m_resolve_depth_state)
 		{
-			return;
+			return false;
 		}
 
 		MTL::Buffer* params_buffer = m_resources->new_buffer(sizeof(resolve_params), MTL::StorageModeShared);
 		if (!params_buffer)
 		{
 			rsx_log.error("Metal 4: the MSAA depth resolve constant buffer could not be created");
-			return;
+			return false;
 		}
 
 		auto* params = static_cast<resolve_params*>(params_buffer->contents());
@@ -812,7 +999,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL4::RenderCommandEncoder* encoder = open_pass(descriptor);
 		descriptor->release();
 
-		if (encoder)
+		if (!encoder)
+		{
+			m_resources->defer_release(params_buffer);
+			return false;
+		}
+
 		{
 			blit_table()->setTexture(multisampled->gpuResourceID(), 0);
 
@@ -831,28 +1023,30 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		m_resources->defer_release(params_buffer);
+
+		return true;
 	}
 
-	void command_recorder::unresolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic,
+	bool command_recorder::unresolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic,
 		u8 host_samples, u8 grid_x, u8 grid_y)
 	{
 		if (!multisampled || !mosaic)
 		{
-			return;
+			return false;
 		}
 
 		MTL::RenderPipelineState* state = resolve_render_pipeline(resolve_kind::unresolve_color, multisampled->pixelFormat(), host_samples);
 
 		if (!state)
 		{
-			return;
+			return false;
 		}
 
 		MTL::Buffer* params_buffer = m_resources->new_buffer(sizeof(resolve_params), MTL::StorageModeShared);
 		if (!params_buffer)
 		{
 			rsx_log.error("Metal 4: the MSAA colour unresolve constant buffer could not be created");
-			return;
+			return false;
 		}
 
 		auto* params = static_cast<resolve_params*>(params_buffer->contents());
@@ -873,7 +1067,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL4::RenderCommandEncoder* encoder = open_pass(descriptor);
 		descriptor->release();
 
-		if (encoder)
+		if (!encoder)
+		{
+			m_resources->defer_release(params_buffer);
+			return false;
+		}
+
 		{
 			blit_table()->setTexture(mosaic->gpuResourceID(), 0);
 			blit_table()->setAddress(params_buffer->gpuAddress(), 0);
@@ -885,14 +1084,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		m_resources->defer_release(params_buffer);
+
+		return true;
 	}
 
-	void command_recorder::unresolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
+	bool command_recorder::unresolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
 		MTL::Texture* mosaic_stencil, u8 host_samples, u8 grid_x, u8 grid_y, bool combined)
 	{
 		if (!multisampled || !mosaic || (combined && !mosaic_stencil))
 		{
-			return;
+			return false;
 		}
 
 		const resolve_kind kind = combined ? resolve_kind::unresolve_depth_stencil : resolve_kind::unresolve_depth;
@@ -900,14 +1101,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (!state || !m_resolve_depth_state)
 		{
-			return;
+			return false;
 		}
 
 		MTL::Buffer* params_buffer = m_resources->new_buffer(sizeof(resolve_params), MTL::StorageModeShared);
 		if (!params_buffer)
 		{
 			rsx_log.error("Metal 4: the MSAA depth unresolve constant buffer could not be created");
-			return;
+			return false;
 		}
 
 		auto* params = static_cast<resolve_params*>(params_buffer->contents());
@@ -936,7 +1137,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL4::RenderCommandEncoder* encoder = open_pass(descriptor);
 		descriptor->release();
 
-		if (encoder)
+		if (!encoder)
+		{
+			m_resources->defer_release(params_buffer);
+			return false;
+		}
+
 		{
 			blit_table()->setTexture(mosaic->gpuResourceID(), 0);
 
@@ -955,9 +1161,28 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		m_resources->defer_release(params_buffer);
+
+		return true;
 	}
 
-	bool command_recorder::copy_typeless(command_recorder& cmd, const typeless_region& src, const typeless_region& dst)
+	namespace
+	{
+		// N7/N8: the kernel mode of a guest depth pack, and the Metal plane the
+		// pack occupies.  Zero is "no conversion".
+		u32 depth_conversion_mode(rsx::surface_depth_format2 format)
+		{
+			switch (format)
+			{
+			case rsx::surface_depth_format2::z24s8_uint: return 0;
+			case rsx::surface_depth_format2::z24s8_float: return 1;
+			case rsx::surface_depth_format2::z16_uint: return 2;
+			case rsx::surface_depth_format2::z16_float: return 3;
+			default: return UINT32_MAX;
+			}
+		}
+	}
+
+	bool command_recorder::can_copy_typeless(const typeless_region& src, const typeless_region& dst) const
 	{
 		if (!src.image || !dst.image)
 		{
@@ -971,9 +1196,112 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
 		{
-			rsx_log.error("Metal 4: a typeless copy was asked for an empty region");
 			return false;
 		}
+
+		const MTL::PixelFormat src_format = src.image->pixelFormat();
+		const MTL::PixelFormat dst_format = dst.image->pixelFormat();
+
+		if (src_format == dst_format)
+		{
+			// An unequal rectangle is a scale, which the scaled inheritance route
+			// handles, not this one (N5).
+			return src_w == dst_w && src_h == dst_h;
+		}
+
+		const bool src_is_depth = is_depth_format(src_format);
+		const bool dst_is_depth = is_depth_format(dst_format);
+
+		if (!src_is_depth && !dst_is_depth)
+		{
+			const u32 src_texel = get_texel_size(src_format);
+			const u32 dst_texel = get_texel_size(dst_format);
+			// N6: the two sides must name the same guest bytes per row, not the same
+			// texel width.  A 4-byte source viewed as a 2-byte texture is half as
+			// wide, which is still a copy.
+			if (!src_texel || !dst_texel || src_h != dst_h ||
+				static_cast<u64>(static_cast<u32>(src_w)) * src_texel !=
+					static_cast<u64>(static_cast<u32>(dst_w)) * dst_texel)
+			{
+				return false;
+			}
+
+			// N10: the host formats may store the guest bits in different orders.
+			// A pair with no defined shuffle must not be raw-copied.
+			typeless_shuffle first = typeless_shuffle::none;
+			typeless_shuffle second = typeless_shuffle::none;
+			return plan_typeless_shuffle(src_format, dst_format, first, second);
+		}
+
+		if (src_is_depth && dst_is_depth)
+		{
+			// A depth format change needs the pack kernel through a temporary, which
+			// the scaled inheritance route owns (N5).
+			return false;
+		}
+
+		const typeless_region& depth_side = src_is_depth ? src : dst;
+		const typeless_region& colour_side = src_is_depth ? dst : src;
+		const u32 mode = depth_conversion_mode(depth_side.depth_format);
+
+		if (mode == UINT32_MAX)
+		{
+			return false;
+		}
+
+		const u32 guest_texel = mode <= 1 ? 4u : 2u;
+
+		if (src_w != dst_w || src_h != dst_h || get_texel_size(colour_side.image->pixelFormat()) != guest_texel)
+		{
+			return false;
+		}
+
+		// N8: the conversion reads the depth plane in the layout its mode names.
+		const MTL::PixelFormat depth_pixel = depth_side.image->pixelFormat();
+
+		if (mode <= 1 && depth_pixel != MTL::PixelFormat::PixelFormatDepth32Float_Stencil8)
+		{
+			return false;
+		}
+
+		if (mode == 2 && depth_pixel != MTL::PixelFormat::PixelFormatDepth16Unorm)
+		{
+			return false;
+		}
+
+		if (mode == 3 && depth_pixel != MTL::PixelFormat::PixelFormatDepth32Float)
+		{
+			return false;
+		}
+
+		// N10: a packed 16-bit colour side needs its field permutation; a plain
+		// 16-bit side carries the guest word unchanged.  Anything else has no
+		// 16-bit guest word to pack into.
+		typeless_shuffle packed_shuffle = typeless_shuffle::none;
+		return plan_packed_word_shuffle(colour_side.image->pixelFormat(), true, packed_shuffle);
+	}
+
+	bool command_recorder::copy_typeless(command_recorder& cmd, const typeless_region& src, const typeless_region& dst)
+	{
+		if (!can_copy_typeless(src, dst))
+		{
+			// One line per (source, destination, reason) keeps a broken scene's log
+			// readable where a per-copy line would flood it (N5).
+			const u64 key = (static_cast<u64>(src.image ? src.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid) << 32) |
+				static_cast<u32>(dst.image ? dst.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid);
+			if (m_typeless_refusals.insert(key).second)
+			{
+				rsx_log.error("Metal 4: typeless copy between formats %u and %u has no bit-preserving route",
+					static_cast<u32>(src.image ? src.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid),
+					static_cast<u32>(dst.image ? dst.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid));
+			}
+			return false;
+		}
+
+		const s32 src_w = src.rect.x2 - src.rect.x1;
+		const s32 src_h = src.rect.y2 - src.rect.y1;
+		const s32 dst_w = dst.rect.x2 - dst.rect.x1;
+		const s32 dst_h = dst.rect.y2 - dst.rect.y1;
 
 		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute();
 		if (!encoder)
@@ -989,12 +1317,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (src_format == dst_format)
 		{
-			if (src_w != dst_w || src_h != dst_h)
-			{
-				rsx_log.error("Metal 4: a same-format copy between different-sized regions is not a copy");
-				return false;
-			}
-
 			encoder->copyFromTexture(src.image, src.slice, src.level, src_origin, extent,
 				dst.image, dst.slice, dst.level, dst_origin);
 			return true;
@@ -1006,12 +1328,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (!src_is_depth && !dst_is_depth)
 		{
 			const u32 src_texel = get_texel_size(src_format);
-			const u32 dst_texel = get_texel_size(dst_format);
 
-			if (!src_texel || !dst_texel || src_texel != dst_texel || src_w != dst_w || src_h != dst_h)
+			typeless_shuffle first = typeless_shuffle::none;
+			typeless_shuffle second = typeless_shuffle::none;
+
+			if (!plan_typeless_shuffle(src_format, dst_format, first, second))
 			{
-				rsx_log.error("Metal 4: typeless copy between colour formats %u and %u has no bit-preserving route",
-					static_cast<u32>(src_format), static_cast<u32>(dst_format));
+				// can_copy_typeless already proved this, so a change here is a bug.
+				rsx_log.error("Metal 4: a typeless colour copy reached the encoder without a shuffle plan");
 				return false;
 			}
 
@@ -1028,61 +1352,31 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->copyFromTexture(src.image, src.slice, src.level, src_origin, extent,
 				staging, 0, row_bytes, image_bytes);
 
-			if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
+			// N10: the staging row is in the source host layout; convert it to the
+			// destination host layout before the second copy.
+			if (!apply_typeless_shuffle(encoder, staging, 0, image_bytes, first, second,
+				MTL::StageBlit, MTL::StageBlit))
 			{
-				rsx_log.error("Metal 4: a typeless colour copy barrier was refused");
+				rsx_log.error("Metal 4: a typeless colour copy shuffle was refused");
 				cmd.resources().defer_release(staging);
 				return false;
 			}
 
-			encoder->copyFromBuffer(staging, 0, row_bytes, image_bytes, extent,
+			// N6: the row holds the same guest byte count on both sides, so the
+			// destination extent reads its own texel width out of it at this pitch.
+			encoder->copyFromBuffer(staging, 0, row_bytes, image_bytes,
+				MTL::Size::Make(dst_w, dst_h, 1),
 				dst.image, dst.slice, dst.level, dst_origin);
 
 			cmd.resources().defer_release(staging);
 			return true;
 		}
 
-		if (src_is_depth && dst_is_depth)
-		{
-			rsx_log.error("Metal 4: typeless copy between depth formats %u and %u has no bit-preserving route",
-				static_cast<u32>(src_format), static_cast<u32>(dst_format));
-			return false;
-		}
-
 		const typeless_region& depth_side = src_is_depth ? src : dst;
 		const typeless_region& colour_side = src_is_depth ? dst : src;
 
-		u32 mode = 0;
-		u32 guest_texel = 0;
-
-		switch (depth_side.depth_format)
-		{
-		case rsx::surface_depth_format2::z24s8_uint:
-			mode = 0;
-			guest_texel = 4;
-			break;
-		case rsx::surface_depth_format2::z24s8_float:
-			mode = 1;
-			guest_texel = 4;
-			break;
-		case rsx::surface_depth_format2::z16_uint:
-			mode = 2;
-			guest_texel = 2;
-			break;
-		case rsx::surface_depth_format2::z16_float:
-			mode = 3;
-			guest_texel = 2;
-			break;
-		default:
-			rsx_log.error("Metal 4: typeless depth conversion has an unknown guest depth format");
-			return false;
-		}
-
-		if (src_w != dst_w || src_h != dst_h || get_texel_size(colour_side.image->pixelFormat()) != guest_texel)
-		{
-			rsx_log.error("Metal 4: a depth/colour typeless copy does not describe the same guest bytes");
-			return false;
-		}
+		const u32 mode = depth_conversion_mode(depth_side.depth_format);
+		const u32 guest_texel = mode <= 1 ? 4u : 2u;
 
 		MTL::ComputePipelineState* pipeline = src_is_depth ? m_depth_to_pack : m_pack_to_depth;
 
@@ -1096,7 +1390,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const u32 height = static_cast<u32>(src_h);
 		const u32 depth_row = utils::align(width * depth_plane_texel_size(depth_side.image->pixelFormat()), 256u);
 		const u32 pack_row = utils::align(width * guest_texel, 256u);
-		const bool stencil = rsx::is_depth_stencil_format(depth_side.depth_format);
+		const bool stencil = rsx::is_depth_stencil_format(depth_side.depth_format) &&
+			depth_side.image->pixelFormat() == MTL::PixelFormat::PixelFormatDepth32Float_Stencil8;
 		const u32 stencil_row = utils::align(width, 256u);
 
 		const u64 depth_bytes = static_cast<u64>(depth_row) * height;
@@ -1127,6 +1422,23 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		params->mode = mode;
 		params->reserved0 = 0;
 		params->reserved1 = 0;
+
+		// N10: the depth kernel reads and writes guest 16-bit words.  A packed
+		// colour texture stores a permuted word on the host side, so convert it as
+		// it crosses the pack buffer.
+		typeless_shuffle packed_to_host = typeless_shuffle::none;
+		typeless_shuffle packed_to_guest = typeless_shuffle::none;
+
+		if (!plan_packed_word_shuffle(colour_side.image->pixelFormat(), true, packed_to_host) ||
+			!plan_packed_word_shuffle(colour_side.image->pixelFormat(), false, packed_to_guest))
+		{
+			rsx_log.error("Metal 4: a depth conversion reached the encoder without a packed-word plan");
+			cmd.resources().defer_release(depth_buffer);
+			cmd.resources().defer_release(pack_buffer);
+			cmd.resources().defer_release(stencil_buffer);
+			cmd.resources().defer_release(params_buffer);
+			return false;
+		}
 
 		const MTL::BlitOption depth_option = get_depth_plane_option(depth_side.image->pixelFormat(), false);
 		const MTL::BlitOption stencil_option = get_depth_plane_option(depth_side.image->pixelFormat(), true);
@@ -1163,7 +1475,18 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->setArgumentTable(blit_table());
 			encoder->dispatchThreads(dispatch_size, MTL::Size::Make(16, 16, 1));
 
-			emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
+			// N10: the pack kernel wrote guest words; the colour texture wants the
+			// host packed word.
+			if (!apply_typeless_shuffle(encoder, pack_buffer, 0, pack_bytes, packed_to_host,
+				typeless_shuffle::none, MTL::StageDispatch, MTL::StageBlit))
+			{
+				rsx_log.error("Metal 4: a depth conversion packed-word shuffle was refused");
+				cmd.resources().defer_release(depth_buffer);
+				cmd.resources().defer_release(pack_buffer);
+				cmd.resources().defer_release(stencil_buffer);
+				cmd.resources().defer_release(params_buffer);
+				return false;
+			}
 
 			encoder->copyFromBuffer(pack_buffer, 0, pack_row, pack_bytes, extent,
 				dst.image, dst.slice, dst.level, dst_origin);
@@ -1173,7 +1496,18 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->copyFromTexture(colour_side.image, colour_side.slice, colour_side.level, src_origin, extent,
 				pack_buffer, 0, pack_row, pack_bytes);
 
-			emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false});
+			// N10: the colour texture gave the host packed word; the pack kernel
+			// wants the guest word.
+			if (!apply_typeless_shuffle(encoder, pack_buffer, 0, pack_bytes, packed_to_guest,
+				typeless_shuffle::none, MTL::StageBlit, MTL::StageDispatch))
+			{
+				rsx_log.error("Metal 4: a depth conversion packed-word shuffle was refused");
+				cmd.resources().defer_release(depth_buffer);
+				cmd.resources().defer_release(pack_buffer);
+				cmd.resources().defer_release(stencil_buffer);
+				cmd.resources().defer_release(params_buffer);
+				return false;
+			}
 
 			blit_table()->setAddress(pack_buffer->gpuAddress(), 0);
 			blit_table()->setAddress(depth_buffer->gpuAddress(), 1);
@@ -1374,7 +1708,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	// Build the Metal objects of one slot.  The slots are built here and rebuilt
 	// when a commit never reports its feedback (HLD-04 §3.1).
-	void command_recorder::allocate_slot(frame_slot& slot)
+	bool command_recorder::allocate_slot(frame_slot& slot)
 	{
 		release_slot(slot);
 
@@ -1401,12 +1735,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (!slot.allocator || !slot.vertex_table || !slot.fragment_table ||
 			!slot.interpreter_vertex_table || !slot.interpreter_fragment_table || !slot.blit_table)
 		{
-			die("command recorder allocation failed");
+			// Hand the partial slot back so on_shutdown releases exactly what was
+			// created.  The caller turns this into a failed init (N52).
+			release_slot(slot);
+			return false;
 		}
 
 		// EXCISE-BEGIN encoder-provenance-allocate-slot
 		note_encoder_event(encoder_event::allocate_slot, nullptr, __builtin_return_address(0));
 		// EXCISE-END encoder-provenance-allocate-slot
+		return true;
 	}
 
 	bool command_recorder::slot_idle(const frame_slot& slot) const
@@ -1425,7 +1763,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// R1: a lost device will never signal again, so the wait reports the
 		// failure at once instead of spending the timeout on a value the timeline
 		// cannot reach.  The caller already reports the loss.
-		if (m_device_lost)
+		if (device_lost())
 		{
 			return false;
 		}
@@ -1549,6 +1887,18 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		{
 			m_bswap32->release();
 			m_bswap32 = nullptr;
+		}
+
+		// N10: the field-permutation kernels share the swap library, so each
+		// pipeline object is released here as well.
+		for (MTL::ComputePipelineState** state : { &m_swap_16, &m_permute_r5g6b5,
+			&m_permute_x1r5g5b5_to_host, &m_permute_x1r5g5b5_to_guest, &m_permute_a1bgr5, &m_permute_abgr4 })
+		{
+			if (*state)
+			{
+				(*state)->release();
+				*state = nullptr;
+			}
 		}
 
 		if (m_swap_library)
@@ -1764,7 +2114,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	{
 		frame_slot& slot = m_slots[m_slot];
 
-		if (m_device_lost)
+		if (device_lost())
 		{
 			return false;
 		}
@@ -1774,9 +2124,25 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return true;
 		}
 
-		// A1: the pool grows instead of waiting.  The only case that needs a
-		// wait is a slot that has exhausted the allocator's address space, which
-		// does not happen in a frame.
+		// A1/N26: the pool is bounded.  A slot that has committed every pooled
+		// buffer awaits its own completion, resets the allocator and starts over at
+		// the first buffer.  The wait is safe here: `buffer_open` is false, so every
+		// pooled buffer is committed and the completion value covers all of them.
+		// The label staging region is not reset: the caller may be in the middle of
+		// flushing a staged batch, and the region is recycled only by the frame
+		// boundary or a read-back.
+		if (slot.buffer_index >= max_slot_command_buffers)
+		{
+			if (!await_value(slot.completion_value, "command buffer pool"))
+			{
+				mark_device_lost("a command-buffer pool reset did not complete");
+				return false;
+			}
+
+			slot.allocator->reset();
+			slot.buffer_index = 0;
+		}
+
 		const u32 index = slot.buffer_index;
 
 		if (index >= slot.buffers.size())
@@ -1824,7 +2190,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/commit buffer");
 
-		if (m_device_lost)
+		if (device_lost())
 		{
 			return 0;
 		}
@@ -1899,9 +2265,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			m_drawable = nullptr;
 		}
 
-		// The rotation length is the setting, not the ring's capacity (see
-		// active_frame_slot_count); the per-slot rings stay sized to the maximum.
-		m_slot = (m_slot + 1) % active_frame_slot_count();
+		// The rotation length was latched at init (N27); the per-slot rings stay
+		// sized to the maximum.
+		m_slot = (m_slot + 1) % m_frames_in_flight;
 
 		// EXCISE-BEGIN encoder-provenance-submit
 		note_encoder_event(encoder_event::submit, nullptr, __builtin_return_address(0));
@@ -1938,6 +2304,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		slot.labels.clear();
 		slot.committed_label_count = 0;
 
+#if MTL_DEBUG_LOGS
 		// TODO(excise): level 2; the GPU write must be visible in the guest window.
 		if (m_diag_label_address)
 		{
@@ -1956,6 +2323,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 					: 0);
 			m_diag_label_address = 0;
 		}
+#endif // MTL_DEBUG_LOGS
 
 		// The next encoder begins the slot's next buffer lazily; a readback does
 		// not reset the allocator or reopen one eagerly (A1/R1).
@@ -2095,7 +2463,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			flush_for_readback();
 
-			if (m_device_lost)
+			if (device_lost())
 			{
 				return false;
 			}
@@ -2107,11 +2475,13 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		slot.labels.push_back(address);
 		slot.label_staging_offset += sizeof(u32);
 
+#if MTL_DEBUG_LOGS
 		// EXCISE-BEGIN label-verify-write
 		// TODO(excise): level 2; the last label is verified in guest memory after feedback.
 		m_diag_label_address = address;
 		m_diag_label_value = value;
 		// EXCISE-END label-verify-write
+#endif // MTL_DEBUG_LOGS
 
 		// TODO(excise): level 2; the labels the GPU writes instead of the CPU.
 		MTL_PROBE_LATCH(2, "sync/label write/gpu");
@@ -2264,9 +2634,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				dst, dst_offset, sizeof(u32));
 		}
 
+#if MTL_DEBUG_LOGS
 		// TODO(excise): level 2; read the last label back inside the same command
 		// buffer, so the word is what the GPU saw rather than what the guest left.
-		if (m_diag_label_address)
+		if (m_diag_label_address && m_label_probe)
 		{
 			// TODO(excise): level 2; proves the readback was encoded at all.
 			MTL_PROBE_LATCH(2, "sync/label probe copy");
@@ -2283,6 +2654,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->copyFromBuffer(probe_source, probe_offset,
 				m_label_probe, m_slot * sizeof(u32), sizeof(u32));
 		}
+#endif // MTL_DEBUG_LOGS
 
 		// TODO(excise): level 2; the labels in one batch.
 		MTL_PROBE_TOTAL(2, "sync/label batch", m_pending_count);
@@ -2296,6 +2668,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL_PERF_SCOPE(1, "recorder/close encoder");
 		if (m_encoder)
 		{
+#if MTL_DEBUG_LOGS
 			// EXCISE-BEGIN encoder-provenance-close-encoder
 			note_encoder_event(encoder_event::close_encoder, m_encoder, __builtin_return_address(0));
 			// TODO(excise): level 3; one line per close, so the log carries the same
@@ -2304,7 +2677,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				static_cast<void*>(m_encoder), m_slot, m_encoder_stamp,
 				m_slots[m_slot].buffer_open ? 1u : 0u);
 			// EXCISE-END encoder-provenance-close-encoder
+#endif // MTL_DEBUG_LOGS
 
+#if MTL_DEBUG_LOGS
 			// EXCISE-BEGIN encoder-watch-trap
 			// TODO(excise): level 1; the draw still holds this encoder, so ending it
 			// here is the fault the run reproduces.  The stack is taken now, while
@@ -2323,6 +2698,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				}
 			}
 			// EXCISE-END encoder-watch-trap
+#endif // MTL_DEBUG_LOGS
 
 			// The encoder boundary is the backstop the rest of the backend relies on:
 			// Metal 4 tracks no hazards, so once this encoder ends, nothing else in the

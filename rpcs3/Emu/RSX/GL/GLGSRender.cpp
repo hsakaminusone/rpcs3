@@ -104,7 +104,7 @@ void GLGSRender::set_scissor(bool force)
 	gl_state.enable(GL_TRUE, GL_SCISSOR_TEST);
 }
 
-void GLGSRender::on_init()
+bool GLGSRender::on_init()
 {
 	ensure(m_frame);
 
@@ -445,6 +445,8 @@ void GLGSRender::on_init()
 	{
 		preload_shaders();
 	}
+
+	return true;
 }
 
 void GLGSRender::preload_shaders()

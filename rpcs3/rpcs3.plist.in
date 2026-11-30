@@ -32,8 +32,7 @@
 	<string>public.app-category.games</string>
 	<key>LSSupportsGameMode</key>
 	<true/>
-	<key>MetalCaptureEnabled</key>
-	<true/>
+	@RPCS3_METAL_CAPTURE_PLIST@
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSCameraUsageDescription</key>

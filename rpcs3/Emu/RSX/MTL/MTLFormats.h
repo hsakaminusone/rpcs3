@@ -92,17 +92,27 @@ namespace mtl
 	// format (REVIEW-FINDINGS.md, B8).
 	bool get_depth_texture_decode_format(u32 gcm_format, rsx::surface_depth_format2& format);
 
+	// Where the source words of a decode come from (N1).  The guest window and the
+	// surface write-back hold big-endian guest words; the shared texture uploader
+	// has already swapped its staging buffer (Metal sets supports_byteswap = false),
+	// so the texture upload decodes host-native words.
+	enum class source_order
+	{
+		guest_big_endian,
+		host_native
+	};
+
 	// Decode guest depth words into the Metal depth plane.  dst rows are width * 4
 	// bytes; src rows are src_pitch bytes apart with src_bpp bytes per texel.
 	void decode_depth_plane(void* dst, const void* src, u32 width, u32 height,
-		u32 src_pitch, u32 src_bpp, rsx::surface_depth_format2 format);
+		u32 src_pitch, u32 src_bpp, rsx::surface_depth_format2 format, source_order order);
 
 	// Extract the stencil plane of a guest z24s8 pack into the Metal stencil plane.
 	// A z24s8 pack carries the stencil byte in bits 7:0 of each 32-bit texel, so dst
 	// is one byte per texel at dst_pitch bytes per row and src rows are src_pitch
 	// bytes apart.  The inverse of the stencil arm of encode_depth_plane.
 	void decode_stencil_plane(void* dst, const void* src, u32 width, u32 height,
-		u32 src_pitch, u32 src_bpp, u32 dst_pitch);
+		u32 src_pitch, u32 src_bpp, u32 dst_pitch, source_order order);
 
 	// Encode the Metal depth plane back into the guest depth pack: the inverse of
 	// decode_depth_plane.  dst rows are dst_pitch bytes apart with dst_bpp bytes per
@@ -118,6 +128,75 @@ namespace mtl
 	// format's field order, so a raw row copy exchanges channels (REVIEW-RSX-NATIVE.md,
 	// R2).  The colour counterpart of depth_format_needs_decode.
 	bool packed_format_needs_convert(rsx::surface_color_format format);
+
+	// The field permutation a 16-bit packed host colour word carries relative to
+	// the guest word (N10).  `none` is a host word that already holds the guest
+	// bits, which is every plain 16-bit format (R16, RG16, RG8).  The typeless
+	// copy planner uses this to tell a raw word copy from one that needs the
+	// permutation kernel.
+	enum class packed_word_layout
+	{
+		none,
+		r5g6b5,   // B5G6R5Unorm: B[15:11] G[10:5] R[4:0]
+		x1r5g5b5, // BGR5A1Unorm: B[15:11] G[10:6] R[5:1] A[0]
+		a1bgr5,   // A1BGR5Unorm: A[15] B[14:10] G[9:5] R[4:0]
+		abgr4,    // ABGR4Unorm:  A[15:12] B[11:8] G[7:4] R[3:0]
+	};
+
+	// The layout of a host pixel format, or `none` for a plain/unhandled format.
+	packed_word_layout get_packed_word_layout(MTL::PixelFormat format);
+
+	// Guest packed word <-> host packed word.  Both are the numeric 16-bit word,
+	// not the bytes; the uploader and the plane helpers already byte-swap.  The
+	// inverse of `packed_word_to_host` is `packed_word_to_guest`; `r5g6b5`,
+	// `a1bgr5` and `abgr4` are involutions, `x1r5g5b5` is not.
+	u16 packed_word_to_host(u16 guest_value, packed_word_layout layout);
+	u16 packed_word_to_guest(u16 host_value, packed_word_layout layout);
+
+	// The size in bytes of the guest unit a plain host colour format stores
+	// little-endian, which is the granularity of its byte reversal: 1 for R8, 2
+	// for the 16-bit component formats, 4 for the 32-bit component formats and the
+	// 8-bit-per-channel words.  Zero when the format is packed, compressed, or has
+	// no typeless-copy route (N10).
+	u32 get_colour_byte_reversal_group(MTL::PixelFormat format);
+
+	// One pass of the typeless-copy shuffle (N10).  Every operation is reversible
+	// and in place over a row of host words; the planner emits at most two, in
+	// order, between the source and destination texture copies.
+	enum class typeless_shuffle
+	{
+		none,
+		bswap16,              // reverse the bytes of each 16-bit word
+		bswap32,              // reverse the bytes of each 32-bit word
+		swap_16,              // exchange the two 16-bit halves of each 32-bit word
+		r5g6b5,               // B5G6R5Unorm <-> guest R5G6B5 (involution)
+		x1r5g5b5_to_host,     // guest x1R5G5B5 -> BGR5A1Unorm
+		x1r5g5b5_to_guest,    // BGR5A1Unorm -> guest x1R5G5B5
+		a1bgr5,               // A1BGR5Unorm <-> guest A1R5G5B5 (involution)
+		abgr4,                // ABGR4Unorm <-> guest A4R4G4B4 (involution)
+	};
+
+	// Plan the shuffle a colour typeless copy needs between two host pixel formats
+	// that describe the same guest row.  False when the pair has no defined
+	// shuffle, which the caller must refuse rather than raw-copy.  `first` and
+	// `second` are applied in order; `none` skips a pass.
+	//
+	// The model: a plain host format stores each guest unit little-endian, so its
+	// bytes are the reverse of the guest's big-endian bytes at the unit size
+	// `get_colour_byte_reversal_group` returns.  Converting between two units is
+	// the composition of their reversals; because the reversals are 16-bit and
+	// 32-bit swaps, any distinct pair is one of bswap16, bswap32 or swap_16.  A
+	// packed format adds a 16-bit field permutation on top, which composes with the
+	// plain side through the numeric guest word.
+	bool plan_typeless_shuffle(MTL::PixelFormat src, MTL::PixelFormat dst,
+		typeless_shuffle& first, typeless_shuffle& second);
+
+	// Plan the 16-bit word pass of a depth <-> colour conversion.  `to_host` is
+	// true when the packed buffer is about to be written into the colour texture,
+	// false when it was just read from it.  `op` is `none` for a plain 16-bit
+	// format, which already carries the guest word.  False when the colour format
+	// has no defined 16-bit guest word.
+	bool plan_packed_word_shuffle(MTL::PixelFormat colour, bool to_host, typeless_shuffle& op);
 
 	// Decode guest packed 16-bit colour words into the Metal packed plane: the inverse
 	// of encode_packed16_plane.  dst rows are width * 2 bytes; src rows are src_pitch

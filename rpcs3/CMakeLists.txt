@@ -112,6 +112,16 @@ if (NOT ANDROID)
     elseif(APPLE)
         target_sources(rpcs3 PRIVATE rpcs3.icns update_helper.sh)
         set_source_files_properties(update_helper.sh PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+
+        # N51: Metal capture is a developer tool, so the plist key that enables it
+        # exists only in a Debug bundle.  A release build must not keep the capture
+        # hooks on for every user.
+        if(CMAKE_BUILD_TYPE MATCHES "Debug")
+            set(RPCS3_METAL_CAPTURE_PLIST "\t<key>MetalCaptureEnabled</key>\n\t<true/>")
+        else()
+            set(RPCS3_METAL_CAPTURE_PLIST "")
+        endif()
+
         set_target_properties(rpcs3
             PROPERTIES
                 MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/rpcs3.plist.in")

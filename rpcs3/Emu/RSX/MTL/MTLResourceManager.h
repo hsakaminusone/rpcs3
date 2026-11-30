@@ -264,6 +264,8 @@ namespace mtl
 		std::vector<pending_release> m_pending_releases;
 		u64 m_open_commit_value = 0;
 		u32 m_frame_slot = 0;
+		// Latched at init from "Metal Frames In Flight" (N27).
+		u32 m_frames_in_flight = frame_slot_count;
 		// One monotonic serial per recorded frame, and per-slot completion.  The
 		// slot that just went idle completed the frame it was last given, which is
 		// the one whose command buffer could still reference an invalidated

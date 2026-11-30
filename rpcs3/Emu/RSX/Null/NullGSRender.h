@@ -8,7 +8,7 @@ class NullGSRender : public rsx::render_backend
 public:
 	NullGSRender(rsx::context* ctx, rsx::display_output* output) noexcept;
 
-	void on_init() override;
+	bool on_init() override;
 	void on_shutdown() override;
 
 	// No host caches

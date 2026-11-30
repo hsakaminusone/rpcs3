@@ -10,6 +10,7 @@
 
 namespace mtl
 {
+	class blitter;
 	// The guest rows a surface write-back touches (surface_store.h:995-1014).  The
 	// shared code hands the backend a byte range, so the first and last row can be
 	// partial and the offset inside the first row is arbitrary.
@@ -32,7 +33,7 @@ namespace mtl
 	class surface : public texture, public rsx::render_target_descriptor<texture*>
 	{
 	public:
-		explicit surface(resource_manager& resources) : texture(&resources) {}
+		explicit surface(resource_manager& resources, blitter* engine = nullptr) : texture(&resources), m_blitter(engine) {}
 
 		texture* get_surface(rsx::surface_access access_type) override;
 		bool is_depth_surface() const override { return m_depth; }
@@ -85,18 +86,6 @@ namespace mtl
 		// (T3).  Same format rules as stencil_view().
 		texture* resolve_stencil_view();
 
-		// The host sample mosaic is the resolve target: width*samples_x by
-		// height*samples_y (T3).  The pixel extent is what the pass, the viewport and
-		// the presentation use.
-		u32 mosaic_width() const
-		{
-			return width() * (sample_count() > 1 ? samples_x : 1);
-		}
-		u32 mosaic_height() const
-		{
-			return height() * (sample_count() > 1 ? samples_y : 1);
-		}
-
 		// An invalidated surface is recycled through the shared store's
 		// invalidated_resources list.  A Metal 4 command buffer holds no strong
 		// reference to the textures it renders into or samples, so a refcount of
@@ -126,10 +115,15 @@ namespace mtl
 
 		void flush_old_contents(command_recorder& cmd, rsx::surface_access access);
 		void initialize_memory(command_recorder& cmd, rsx::surface_access access);
+		bool scaled_typeless_copy(command_recorder& cmd, surface* source, const command_recorder::typeless_region& src,
+			const command_recorder::typeless_region& dst);
+		bool can_scale_typeless(const surface* source) const;
 		void clear_memory(command_recorder& cmd, texture* target);
 		void load_background(command_recorder& cmd);
-		void resolve(command_recorder& cmd);
-		void unresolve(command_recorder& cmd);
+		bool resolve(command_recorder& cmd);
+		bool unresolve(command_recorder& cmd);
+
+		blitter* m_blitter = nullptr;
 
 		bool m_depth = false;
 		std::unique_ptr<texture> m_depth_mirror;

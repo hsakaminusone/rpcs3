@@ -214,7 +214,6 @@ namespace mtl
 		entry->index = index;
 		entry->end_slot = 0;
 		entry->end_generation = 0;
-		entry->end_commit = 0;
 		entry->counted = false;
 		entry->gated = false;
 		entry->owned = true;
@@ -239,12 +238,11 @@ namespace mtl
 		}
 
 		// The query stops counting in the current frame, so the current slot is the
-		// last that can hold a write for it.  The gate passes when a later commit of
-		// that slot reports, which the frame's own submit does.  The slot generation
-		// is the fallback for a commit whose feedback was lost (Q3, Q4).
+		// last that can hold a write for it.  The open commit's value covers the
+		// counters and is the primary gate (Q3, Q4).  The slot generation is the
+		// fallback for a commit whose feedback was lost.
 		entry->end_slot = m_current_slot;
 		entry->end_generation = m_generations[m_current_slot];
-		entry->end_commit = m_recorder ? m_recorder->completed_commits(m_current_slot) : 0;
 		entry->end_value = m_recorder ? m_recorder->open_commit_value() : 0;
 		entry->gated = true;
 	}
@@ -256,16 +254,12 @@ namespace mtl
 			return false;
 		}
 
-		// A delivered commit of the slot proves the counters final: the queue is
-		// serialized, so every earlier commit of that slot has completed too.
-		if (m_recorder && m_recorder->completed_commits(entry.end_slot) > entry.end_commit)
-		{
-			return true;
-		}
-
-		// R1: the completion event is the primary timeline.  The counters were
+		// N25: the completion event is the primary timeline.  The counters were
 		// encoded before the open commit, so that commit's value covers them, and
-		// the event proves it without waiting for a feedback delivery.
+		// the event proves it without waiting for a feedback delivery.  A feedback
+		// count cannot stand in for it: a chunk in flight can deliver a count for
+		// the same slot while the open buffer that holds the counters is still
+		// uncommitted, which opens the gate on a partial counter.
 		if (m_recorder && entry.end_value && m_recorder->signaled_value() >= entry.end_value)
 		{
 			return true;

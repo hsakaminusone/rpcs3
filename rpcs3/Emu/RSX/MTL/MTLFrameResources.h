@@ -69,6 +69,7 @@ namespace mtl
 		framebuffer attachments;
 		fill_pass fill;
 		blit_pass blit;
+		blitter scaled_copy;
 		presenter present;
 		frame_output output;
 
@@ -115,6 +116,11 @@ namespace mtl
 		// The indexed-constant tables of the current instanced draw, by address.
 		MTL::GPUAddress instancing_lookup = 0;
 		MTL::GPUAddress instancing_constants = 0;
+
+		// N29: an instancing table could not be allocated.  The shared filler
+		// still writes through a scratch block, and this flag drops the draw
+		// before anything is encoded from the missing tables.
+		bool draw_dropped = false;
 
 		// The compiled fragment program of the open clause.  emit_geometry needs its
 		// literal relocation table.

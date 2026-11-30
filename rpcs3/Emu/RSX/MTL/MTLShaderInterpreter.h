@@ -157,6 +157,17 @@ namespace mtl
 		std::atomic<MTL4::CompilerTask*> m_task{nullptr};
 	};
 
+	// N20: what a cache probe found.  The draw path needs to tell "still
+	// compiling" from "will never compile": only the latter may synchronously
+	// build the real pipeline in interpreter-only mode.
+	enum class interpreter_status : u8
+	{
+		ready,
+		pending,
+		refused,
+		failed
+	};
+
 	struct interpreter_pipeline
 	{
 		MTL::RenderPipelineState* state = nullptr;
@@ -225,10 +236,21 @@ namespace mtl
 
 		// The non-blocking form the draw path uses (C17).  A ready pipeline is
 		// returned; a miss queues the library and link work on the asynchronous
-		// compiler and returns null without waiting.  The next draw that reaches
-		// the same request finds it ready.
-		std::shared_ptr<const interpreter_pipeline> try_get(const interpreter_request& request,
-			const pipeline_properties& properties);
+		// compiler and returns `pending` without waiting.  The next draw that
+		// reaches the same request finds it ready.  `refused` means the shared
+		// body cannot render the program and `failed` means a link failed; both
+		// are permanent for this request (N20).
+		interpreter_status try_get(const interpreter_request& request,
+			const pipeline_properties& properties,
+			std::shared_ptr<const interpreter_pipeline>& out);
+
+		// The bounded form interpreter-only mode uses: wait for the queued link
+		// rather than compiling the real shader on the RSX thread.  A timeout is
+		// reported as `failed`, so the caller falls back exactly once (N20).
+		interpreter_status wait(const interpreter_request& request,
+			const pipeline_properties& properties,
+			std::shared_ptr<const interpreter_pipeline>& out,
+			std::chrono::milliseconds timeout);
 
 		// The GLSL source of a shader variant.  Exposed for the unit test and for
 		// shader logs; the draw path goes through `try_get`.

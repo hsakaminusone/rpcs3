@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <string>
 #include <sys/sysctl.h>
+#include <unistd.h>
 #include <vector>
 
 namespace mtl
@@ -332,7 +333,10 @@ namespace mtl
 			}
 			// EXCISE-END archive-diagnostic-suffix
 
-			m_session_stamp = fmt::format("%llu", static_cast<unsigned long long>(std::time(nullptr)));
+			// N48: the PID separates two sessions that start in the same second,
+			// which the previous one-second stamp could not.  A restart within a
+			// second no longer overwrites the earlier session's -0.bin.
+			m_session_stamp = fmt::format("%llu-%d", static_cast<unsigned long long>(std::time(nullptr)), static_cast<int>(::getpid()));
 
 			// Two compilers may coexist only where W11 is fixed (macOS 27).
 			m_rotation_enabled = macos_major() >= 27;
@@ -427,8 +431,20 @@ namespace mtl
 
 			const std::string name = entry.path().filename().string();
 
-			if (name.size() <= file_prefix.size() || name.compare(0, file_prefix.size(), file_prefix) != 0 ||
-				entry.path().extension() != ".bin")
+			if (name.size() <= file_prefix.size() || name.compare(0, file_prefix.size(), file_prefix) != 0)
+			{
+				continue;
+			}
+
+			// N48: a `.tmp` is a write that a crash interrupted.  It is not a
+			// loadable archive; drop it instead of letting the directory grow.
+			if (entry.path().extension() == ".tmp")
+			{
+				std::filesystem::remove(entry.path(), error_code);
+				continue;
+			}
+
+			if (entry.path().extension() != ".bin")
 			{
 				continue;
 			}
@@ -448,9 +464,13 @@ namespace mtl
 				return a.time > b.time;
 			});
 
-		// Keep the newest eight; older ones are compacted away.  Every archive that
-		// is kept is loaded, so compaction never loses a pipeline the run needs.
-		constexpr usz keep = 8;
+		// N48: keep the newest thirty-two and load every one of them.  There is no
+		// compaction here: archives past the window are deleted outright, so a
+		// pipeline that only they carry is compiled again rather than recovered.
+		// The old comment claimed compaction never lost a pipeline, which this
+		// path never did.  Generation zero is never retired, so a session's boot
+		// storm stays in its own file and does not need a larger window.
+		constexpr usz keep = 32;
 		std::vector<MTL4::Archive*> archives;
 
 		// The URL and array objects are autoreleased; the RSX thread has no pool.
@@ -474,6 +494,10 @@ namespace mtl
 				// TODO(excise): level 2; the archive was rejected.
 				MTL_PROBE_LATCH(2, "session/archive rejected");
 				rsx_log.error("Metal: the pipeline archive %s was rejected: %s", files[index].path, archive_error_text(error));
+
+				// N48: a file the driver rejects will be rejected on every boot, so
+				// it is deleted rather than retried forever.
+				std::filesystem::remove(files[index].path, error_code);
 				continue;
 			}
 
@@ -519,21 +543,36 @@ namespace mtl
 
 		const std::string path = fmt::format("%s%s-%u.bin", m_archive_prefix, m_session_stamp, m_flush_index);
 
+		// N48: write beside the final name and rename only after the driver has
+		// closed the file.  A crash mid-write then leaves a `.tmp` the next boot
+		// deletes, not a truncated `.bin` it loads and rejects.
+		const std::string temporary = path + ".tmp";
+
 		std::error_code error_code;
 		std::filesystem::create_directories(std::filesystem::path(path).parent_path(), error_code);
 
 		NS::Error* error = nullptr;
 		if (!generation.serializer->serializeAsArchiveAndFlushToURL(
-				NS::URL::fileURLWithPath(NS::String::string(path.c_str(), NS::UTF8StringEncoding)), &error))
+				NS::URL::fileURLWithPath(NS::String::string(temporary.c_str(), NS::UTF8StringEncoding)), &error))
 		{
 			// The flush is destructive, so a second call reports "nothing to
 			// serialize"; each generation is therefore written once (HLD-07 §4.2).
-			rsx_log.error("Metal: the pipeline archive %s was not written: %s", path, archive_error_text(error));
+			rsx_log.error("Metal: the pipeline archive %s was not written: %s", temporary, archive_error_text(error));
+			std::filesystem::remove(temporary, error_code);
 			pool->release();
 			return false;
 		}
 
 		pool->release();
+
+		std::filesystem::rename(temporary, path, error_code);
+
+		if (error_code)
+		{
+			rsx_log.error("Metal: the pipeline archive %s could not be moved into place: %s", path, error_code.message());
+			std::filesystem::remove(temporary, error_code);
+			return false;
+		}
 
 		generation.flushed = true;
 		++m_flush_index;

@@ -5,6 +5,7 @@
 #ifdef RSX_ENABLE_METAL4
 
 #include "MTLBarrier.h"
+#include "MTLBlit.h"
 
 #include "Emu/RSX/Common/TextureUtils.h"
 
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <vector>
 
@@ -350,6 +352,9 @@ namespace mtl
 
 		// The transfers land on top of the background, so it is initialised first,
 		// unless one of them supplies every texel (VKRenderTargets.cpp:1073-1087).
+		// Only a source the recorder can actually copy may suppress the background:
+		// a refused copy leaves heap garbage, which is the blocks-and-rectangles
+		// regression (N5).
 		if (state_flags & rsx::surface_state_flags::erase_bkgnd)
 		{
 			bool covered = false;
@@ -364,11 +369,30 @@ namespace mtl
 				}
 
 				region.init_transfer(this);
+				areai src = region.src_rect();
 				areai dst = region.dst_rect();
+				to_samples(source, src);
 				to_samples(this, dst);
 				covered = (dst.x1 == 0 && dst.y1 == 0 &&
 					static_cast<u32>(dst.x2) == target->value()->width() &&
 					static_cast<u32>(dst.y2) == target->value()->height());
+
+				if (covered)
+				{
+					command_recorder::typeless_region src_region{};
+					src_region.image = source->get_surface(rsx::surface_access::transfer_read)->value();
+					src_region.rect = src;
+					src_region.depth = source->is_depth_surface();
+					src_region.depth_format = source->get_surface_depth_format();
+
+					command_recorder::typeless_region dst_region{};
+					dst_region.image = target->value();
+					dst_region.rect = dst;
+					dst_region.depth = m_depth;
+					dst_region.depth_format = get_surface_depth_format();
+
+					covered = cmd.can_copy_typeless(src_region, dst_region) || can_scale_typeless(source);
+				}
 			}
 
 			if (covered)
@@ -409,6 +433,7 @@ namespace mtl
 		u64 newest_tag = 0;
 		bool optimize_copy = true;
 		bool copied = false;
+		bool refused_cover = false;
 
 		for (u32 index = first; index < old_contents.size(); ++index)
 		{
@@ -432,13 +457,6 @@ namespace mtl
 				static_cast<u32>(dst.x2) == target->value()->width() &&
 				static_cast<u32>(dst.y2) == target->value()->height());
 
-			if (covers)
-			{
-				// A covering copy defines the whole image, stencil included
-				// (VKRenderTargets.cpp:1078-1080).
-				stencil_init_flags = source->stencil_init_flags;
-			}
-
 			// The two surfaces can hold the same guest bytes under different host
 			// formats: a depth target later read as colour, or a colour target
 			// aliasing a depth surface.  One typeless route covers every case
@@ -455,10 +473,39 @@ namespace mtl
 			dst_region.depth = m_depth;
 			dst_region.depth_format = get_surface_depth_format();
 
-			copied = cmd.copy_typeless(cmd, src_region, dst_region) || copied;
+			// Only a copy that ran counts.  A refusal leaves the destination
+			// uninitialised, so it must not inherit the tag or the stencil flags,
+			// and the background has to cover it (N5).
+			const bool ok = cmd.copy_typeless(cmd, src_region, dst_region) ||
+				scaled_typeless_copy(cmd, source, src_region, dst_region);
 
+			if (!ok)
+			{
+				refused_cover |= covers;
+				continue;
+			}
+
+			if (covers)
+			{
+				// A covering copy defines the whole image, stencil included
+				// (VKRenderTargets.cpp:1078-1080).
+				stencil_init_flags = source->stencil_init_flags;
+			}
+
+			copied = true;
 			optimize_copy = optimize_copy && !covers;
 			newest_tag = source->last_use_tag;
+		}
+
+		// The predicate pass above believed a covering source would supply the
+		// image, but its copy was refused at encode time.  The target still holds
+		// placement-heap garbage, so clear it rather than mark it valid (N5).
+		if (refused_cover && !copied)
+		{
+			state_flags |= rsx::surface_state_flags::erase_bkgnd;
+			clear_rw_barrier();
+			initialize_memory(cmd, access);
+			newest_tag = 0;
 		}
 
 		// The copies landed in the target image, and the next encoder samples or
@@ -488,6 +535,86 @@ namespace mtl
 		}
 	}
 
+	bool surface::can_scale_typeless(const surface* source) const
+	{
+		// The built-in scaler renders a colour attachment, so it can supply a colour
+		// surface; a depth target has no such route and must initialise instead (N5).
+		return m_blitter && source && !m_depth;
+	}
+
+	bool surface::scaled_typeless_copy(command_recorder& cmd, surface* source,
+		const command_recorder::typeless_region& src, const command_recorder::typeless_region& dst)
+	{
+		if (!m_blitter || !source || m_depth || !src.image || !dst.image)
+		{
+			return false;
+		}
+
+		texture* target = get_surface(rsx::surface_access::transfer_read);
+
+		if (!target || !target->value())
+		{
+			return false;
+		}
+
+		const s32 src_w = src.rect.x2 - src.rect.x1;
+		const s32 src_h = src.rect.y2 - src.rect.y1;
+		const s32 dst_w = dst.rect.x2 - dst.rect.x1;
+		const s32 dst_h = dst.rect.y2 - dst.rect.y1;
+
+		if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
+		{
+			return false;
+		}
+
+		// Same host format: the scaler is the whole copy.  This is the common
+		// resolution-scale and MSAA-to-single-sample inheritance.
+		if (src.image->pixelFormat() == dst.image->pixelFormat())
+		{
+			m_blitter->scale_image(cmd, src.image, dst.image, src.rect, dst.rect, false);
+			return true;
+		}
+
+		const MTL::PixelFormat dst_format = dst.image->pixelFormat();
+
+		if (is_depth_format(dst_format))
+		{
+			// A depth format has no colour attachment; the copy would need a
+			// depth-resolve pass the scaler does not own.
+			return false;
+		}
+
+		// Different formats: convert the source into a temporary in the destination
+		// format at the destination's guest size, then scale that into the target.
+		// The conversion is the same typeless route, so a depth↔colour source works
+		// and a texel-width change is the equal-byte-row copy (N5, N6).
+		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
+			dst_format, static_cast<NS::UInteger>(dst_w), static_cast<NS::UInteger>(dst_h), false);
+		descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+		MTL::Texture* image = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
+		descriptor->release();
+
+		if (!image)
+		{
+			return false;
+		}
+
+		texture temporary(&cmd.resources());
+		temporary.assign(image);
+
+		command_recorder::typeless_region converted{};
+		converted.image = image;
+		converted.rect = areai{0, 0, dst_w, dst_h};
+
+		if (!cmd.copy_typeless(cmd, src, converted))
+		{
+			return false;
+		}
+
+		m_blitter->scale_image(cmd, image, dst.image, converted.rect, dst.rect, false);
+		return true;
+	}
+
 	void surface::initialize_memory(command_recorder& cmd, rsx::surface_access access)
 	{
 		// TODO(excise): level 1; block timer.
@@ -509,6 +636,9 @@ namespace mtl
 				// (VKRenderTargets.cpp:820-825).
 				clear_memory(cmd, resolve_surface.get());
 			}
+
+			// A clear defines every sample (VKRenderTargets.cpp:829) (N13).
+			msaa_flags = rsx::surface_state_flags::ready;
 		}
 
 		state_flags = rsx::surface_state_flags::ready;
@@ -568,9 +698,41 @@ namespace mtl
 		texture* target = get_surface(rsx::surface_access::transfer_read);
 
 		// A multisampled surface uploads into its sample mosaic, not into the
-		// multisampled image: the guest bytes are the mosaic (T3).
-		const u32 target_w = static_cast<u32>(target->value()->width());
-		const u32 target_h = static_cast<u32>(target->value()->height());
+		// multisampled image: the guest bytes are the mosaic (T3).  The guest grid
+		// is the sample grid even when host MSAA is off, so the upload goes into a
+		// guest-sized temporary and the scaler moves it into the host image (N12).
+		const u32 guest_w = get_surface_width<rsx::surface_metrics::samples>();
+		const u32 guest_h = get_surface_height<rsx::surface_metrics::samples>();
+		u32 target_w = guest_w;
+		u32 target_h = guest_h;
+
+		texture* upload = target;
+		std::unique_ptr<texture> scaled;
+
+		if (target->width() != guest_w || target->height() != guest_h)
+		{
+			if (m_blitter && !m_depth)
+			{
+				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
+					target->pixel_format(), guest_w, guest_h, false);
+				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+				MTL::Texture* image = m_resources->new_texture(descriptor, MTL::StorageModePrivate);
+				descriptor->release();
+
+				if (image)
+				{
+					scaled = std::make_unique<texture>(m_resources);
+					scaled->assign(image);
+					upload = scaled.get();
+				}
+			}
+			else
+			{
+				// A depth image is not a colour attachment; keep the host grid.
+				target_w = static_cast<u32>(upload->value()->width());
+				target_h = static_cast<u32>(upload->value()->height());
+			}
+		}
 
 		const rsx::surface_depth_format2 depth_format = get_surface_depth_format();
 
@@ -594,12 +756,12 @@ namespace mtl
 			}
 
 			decode_depth_plane(staging->contents(), guest,
-				target_w, target_h, rsx_pitch, get_bpp(), depth_format);
+				target_w, target_h, rsx_pitch, get_bpp(), depth_format, source_order::guest_big_endian);
 
 			encoder->copyFromBuffer(staging, 0, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
 				MTL::Size::Make(target_w, target_h, 1),
-				target->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
-				get_depth_plane_option(target->value()->pixelFormat(), false));
+				upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
+				get_depth_plane_option(upload->value()->pixelFormat(), false));
 
 			cmd.resources().defer_release(staging);
 
@@ -624,7 +786,7 @@ namespace mtl
 				}
 
 				decode_stencil_plane(stencil_staging->contents(), guest_stencil,
-					target_w, target_h, rsx_pitch, get_bpp(), stencil_pitch);
+					target_w, target_h, rsx_pitch, get_bpp(), stencil_pitch, source_order::guest_big_endian);
 
 				if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
 				{
@@ -635,8 +797,8 @@ namespace mtl
 
 				encoder->copyFromBuffer(stencil_staging, 0, stencil_pitch, static_cast<u64>(stencil_pitch) * target_h,
 					MTL::Size::Make(target_w, target_h, 1),
-					target->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
-					get_depth_plane_option(target->value()->pixelFormat(), true));
+					upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
+					get_depth_plane_option(upload->value()->pixelFormat(), true));
 
 				cmd.resources().defer_release(stencil_staging);
 
@@ -670,7 +832,7 @@ namespace mtl
 
 			encoder->copyFromBuffer(staging, 0, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
 				MTL::Size::Make(target_w, target_h, 1),
-				target->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
+				upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
 
 			cmd.resources().defer_release(staging);
 		}
@@ -709,7 +871,7 @@ namespace mtl
 
 				encoder->copyFromBuffer(staging, 0, rsx_pitch, staging_size,
 					MTL::Size::Make(target_w, target_h, 1),
-					target->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
+					upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
 
 				cmd.resources().defer_release(staging);
 			}
@@ -723,27 +885,42 @@ namespace mtl
 				encoder->copyFromBuffer(source, source_offset,
 					rsx_pitch, guest_size,
 					MTL::Size::Make(target_w, target_h, 1),
-					target->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
+					upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
 			}
 		}
 
 		if (sample_count() > 1)
 		{
-			msaa_flags |= rsx::surface_state_flags::require_unresolve;
+			// The upload defines every sample, so it replaces any stale resolve
+			// request instead of adding to it (N13).
+			msaa_flags = rsx::surface_state_flags::require_unresolve;
 		}
 
-		// The background copy is the surface's first content, and the next encoder
-		// samples or loads it.
-		emit_content_barrier(encoder, *this, "background");
+		// The guest-sized upload is complete; move it into the host image when the
+		// two differ (N12).
+		if (scaled)
+		{
+			m_blitter->scale_image(cmd, scaled->value(), target->value(),
+				areai{0, 0, static_cast<s32>(guest_w), static_cast<s32>(guest_h)},
+				areai{0, 0, static_cast<s32>(target->width()), static_cast<s32>(target->height())},
+				false);
+			encoder = nullptr;
+		}
+		else
+		{
+			// The background copy is the surface's first content, and the next
+			// encoder samples or loads it.
+			emit_content_barrier(encoder, *this, "background");
+		}
 	}
 
-	void surface::resolve(command_recorder& cmd)
+	bool surface::resolve(command_recorder& cmd)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "surface/resolve");
 		if (sample_count() == 1 || !resolve_surface || !(msaa_flags & rsx::surface_state_flags::require_resolve))
 		{
-			return;
+			return false;
 		}
 
 		// TODO(excise): level 2; a multisampled surface resolved (area G).
@@ -759,25 +936,32 @@ namespace mtl
 
 			if (combined && !stencil)
 			{
-				return;
+				return false;
 			}
 
-			cmd.resolve_depth_stencil(value(), resolve_surface->value(),
-				stencil ? stencil->value() : nullptr, samples_x, samples_y, combined);
+			if (!cmd.resolve_depth_stencil(value(), resolve_surface->value(),
+				stencil ? stencil->value() : nullptr, samples_x, samples_y, combined))
+			{
+				return false;
+			}
 		}
 		else
 		{
-			cmd.resolve_color(value(), resolve_surface->value());
+			if (!cmd.resolve_color(value(), resolve_surface->value()))
+			{
+				return false;
+			}
 		}
 
 		msaa_flags &= ~rsx::surface_state_flags::require_resolve;
+		return true;
 	}
 
-	void surface::unresolve(command_recorder& cmd)
+	bool surface::unresolve(command_recorder& cmd)
 	{
 		if (sample_count() == 1 || !resolve_surface || !(msaa_flags & rsx::surface_state_flags::require_unresolve))
 		{
-			return;
+			return false;
 		}
 
 		// A multisample image cannot be a compute destination, so the mosaic is
@@ -789,18 +973,25 @@ namespace mtl
 
 			if (combined && !stencil)
 			{
-				return;
+				return false;
 			}
 
-			cmd.unresolve_depth_stencil(value(), resolve_surface->value(),
-				stencil ? stencil->value() : nullptr, sample_count(), samples_x, samples_y, combined);
+			if (!cmd.unresolve_depth_stencil(value(), resolve_surface->value(),
+				stencil ? stencil->value() : nullptr, sample_count(), samples_x, samples_y, combined))
+			{
+				return false;
+			}
 		}
 		else
 		{
-			cmd.unresolve_color(value(), resolve_surface->value(), sample_count(), samples_x, samples_y);
+			if (!cmd.unresolve_color(value(), resolve_surface->value(), sample_count(), samples_x, samples_y))
+			{
+				return false;
+			}
 		}
 
 		msaa_flags &= ~rsx::surface_state_flags::require_unresolve;
+		return true;
 	}
 
 	surface_write_range clip_surface_write_range(u32 src_offset, u32 write_length, u32 pitch, u32 height)
@@ -1115,6 +1306,35 @@ namespace mtl
 				resample_plane_row(staging.data() + static_cast<usz>(y) * rsx_pitch,
 					static_cast<const u8*>(plane->contents()) + static_cast<usz>(source_row) * scaled_pitch,
 					guest_w, host_width, bpp);
+
+				// N11: the guest words of a scaled colour read-back are big-endian
+				// too.  The unscaled branch above swaps on the GPU, but this branch
+				// builds each row on the CPU, so the exchange happens here.
+				if (rsx::get_compatible_gcm_format(color_format).second)
+				{
+					if (const u32 element_size = guest_endian_element_size(bpp))
+					{
+						u8* const row = staging.data() + static_cast<usz>(y) * rsx_pitch;
+						const u32 elements = guest_w * bpp / element_size;
+
+						if (element_size == 4)
+						{
+							for (u32 x = 0; x < elements; ++x)
+							{
+								auto* p = reinterpret_cast<u32*>(row + x * 4);
+								*p = std::byteswap(*p);
+							}
+						}
+						else
+						{
+							for (u32 x = 0; x < elements; ++x)
+							{
+								auto* p = reinterpret_cast<u16*>(row + x * 2);
+								*p = std::byteswap(*p);
+							}
+						}
+					}
+				}
 			}
 
 			m_resources->defer_release(plane);

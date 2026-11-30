@@ -142,7 +142,9 @@ namespace rsx
 		RSXDMAWriter* host_dma_writer() const { return m_host_dma_ctrl.get(); }
 
 		// Backend lifecycle management.
-		virtual void on_init() {}
+		// Returns false when the backend cannot start; the RSX thread reports the
+		// failure and stops instead of terminating the process.
+		virtual bool on_init() { return true; }
 		virtual void on_shutdown() {}
 		virtual device_status check_device_status() const { return device_status::ok; }
 

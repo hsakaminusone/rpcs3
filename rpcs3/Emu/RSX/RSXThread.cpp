@@ -757,7 +757,17 @@ namespace rsx
 		if (!is_initialized)
 		{
 			g_fxo->get<rsx::dma_manager>().init();
-			m_renderer->on_init();
+
+			if (!m_renderer->on_init())
+			{
+				// The backend reported a clean failure; stopping here avoids
+				// dereferencing a half-initialized device and leaves the error in the
+				// log for the UI (N52).
+				rsx_log.error("RSX: the renderer failed to initialize; stopping the RSX thread");
+				state += cpu_flag::exit;
+				return;
+			}
+
 			create_backend_resources();
 
 			// The logical id is final only after on_init has created the device.
@@ -1032,7 +1042,13 @@ namespace rsx
 			m_renderer = std::move(renderer);
 		}
 
-		m_renderer->on_init();
+		if (!m_renderer->on_init())
+		{
+			rsx_log.error("RSX: the replacement renderer failed to initialize; stopping the RSX thread");
+			state += cpu_flag::exit;
+			return;
+		}
+
 		create_backend_resources();
 
 		// See on_task: the id is final only after the device exists.
