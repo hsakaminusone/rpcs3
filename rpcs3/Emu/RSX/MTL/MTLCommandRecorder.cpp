@@ -50,6 +50,12 @@ namespace mtl
 		m_feedback = std::make_shared<feedback_owner>();
 		m_feedback->recorder = this;
 
+		// R3-9: releases can arrive before the first begin_frame (an upload or a
+		// scaled image opened from memory).  The next commit, the first one, signals
+		// sequence 1, so stamp those releases with it instead of retiring them while
+		// the command buffer that names them is still being recorded.
+		m_resources->set_open_commit_value(1);
+
 		// R3's A/B switch.  The blanket barrier stays the default until the
 		// scheduler's edges are measured against it.
 		m_conservative_barriers = g_cfg.video.metal_conservative_barriers.get();
@@ -1278,7 +1284,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// 16-bit side carries the guest word unchanged.  Anything else has no
 		// 16-bit guest word to pack into.
 		typeless_shuffle packed_shuffle = typeless_shuffle::none;
-		return plan_packed_word_shuffle(colour_side.image->pixelFormat(), true, packed_shuffle);
+		return plan_packed_word_shuffle(colour_side.image->pixelFormat(), mode, true, packed_shuffle);
 	}
 
 	bool command_recorder::copy_typeless(command_recorder& cmd, const typeless_region& src, const typeless_region& dst)
@@ -1429,8 +1435,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		typeless_shuffle packed_to_host = typeless_shuffle::none;
 		typeless_shuffle packed_to_guest = typeless_shuffle::none;
 
-		if (!plan_packed_word_shuffle(colour_side.image->pixelFormat(), true, packed_to_host) ||
-			!plan_packed_word_shuffle(colour_side.image->pixelFormat(), false, packed_to_guest))
+		if (!plan_packed_word_shuffle(colour_side.image->pixelFormat(), mode, true, packed_to_host) ||
+			!plan_packed_word_shuffle(colour_side.image->pixelFormat(), mode, false, packed_to_guest))
 		{
 			rsx_log.error("Metal 4: a depth conversion reached the encoder without a packed-word plan");
 			cmd.resources().defer_release(depth_buffer);
@@ -2564,9 +2570,21 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				}
 			}
 
-			// Every label of the slot is now visible: the wait above was for the
-			// slot's last commit, which the serialized queue orders after them all.
-			slot.labels.clear();
+			// Every committed label of the slot is now visible: the wait above was
+			// for the slot's last commit, which the serialized queue orders after
+			// them all.  A label staged in the current slot's open buffer has not
+			// been committed yet, so that slot keeps it (R3-31).
+			if (index == m_slot)
+			{
+				const u32 committed = std::min<u32>(slot.committed_label_count,
+					static_cast<u32>(slot.labels.size()));
+				slot.labels.erase(slot.labels.begin(), slot.labels.begin() + committed);
+			}
+			else
+			{
+				slot.labels.clear();
+			}
+
 			slot.committed_label_count = 0;
 		}
 

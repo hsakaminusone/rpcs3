@@ -84,7 +84,9 @@ namespace mtl
 
 		// R3 step 2: the clause's index arrays and vertex streams, resolved before
 		// the first encoder opens.  The encode half only consumes the result.
-		void prepare_draw_phase();
+		// Stage the clause before its pass opens.  A hardware-instanced draw encodes
+		// only its first subdraw, so it prepares only that one (R3-14).
+		void prepare_draw_phase(bool first_subdraw_only = false);
 		bool resolve_sampler_state(rsx::flags32_t& invalidated_programs) override;
 
 		bool present_frame(const rsx::display_flip_info_t& info) override;
@@ -180,6 +182,11 @@ namespace mtl
 		// prepare_draw_phase() and read back by emit_geometry().
 		std::vector<prepared_subdraw> m_prepared_subdraws;
 
+		// The N4 emulation bits of the last draw's fragment key.  A draw-state
+		// group change does not touch the program cache hint, so a change of these
+		// bits has to invalidate the hinted fragment program explicitly (R3-8).
+		u32 m_last_emulation_bits = 0;
+
 		u64 m_present_queued = 0;
 		std::atomic<u64> m_present_completed{0};
 		// F4: flips dropped because the present side was behind past the bound.
@@ -245,6 +252,9 @@ namespace mtl
 		// once-per-second diagnostics clock.
 		u64 m_present_frame_count = 0;
 		std::chrono::steady_clock::time_point m_stats_log_deadline{};
+		// R3-26: the interpreter's refusal breakdown has its own once-per-second
+		// clock, so a continuing refusal does not print every frame.
+		std::chrono::steady_clock::time_point m_refusal_log_deadline{};
 		void note_draw_dropped(const char* ring);
 	};
 }

@@ -264,14 +264,6 @@ namespace mtl
 			return;
 		}
 
-		const u32 pixel_size = get_pixel_size(source.image->pixelFormat());
-
-		if (!pixel_size)
-		{
-			rsx_log.error("Metal: unsupported capture format 0x%x", static_cast<u32>(source.image->pixelFormat()));
-			return;
-		}
-
 		const u32 width = source.width ? std::min<u32>(source.width, static_cast<u32>(source.image->width())) : static_cast<u32>(source.image->width());
 		const u32 height = source.height ? std::min<u32>(source.height, static_cast<u32>(source.image->height())) : static_cast<u32>(source.image->height());
 
@@ -280,26 +272,21 @@ namespace mtl
 			return;
 		}
 
-		const u32 row_pitch = width * pixel_size;
-		const u64 length = static_cast<u64>(row_pitch) * height;
-
-		MTL::Buffer* buffer = m_resources->new_buffer(utils::align(length, 0x1000), MTL::StorageModeShared);
-
-		if (!buffer)
-		{
-			return;
-		}
-
-		m_resources->make_persistent(buffer);
-
 		MTL::Texture* image = source.image;
 
-		if (with_overlays && overlays && overlays->has_visible())
+		// R3-36: the delivered capture is 32-bit pixels, so a source that is not
+		// four bytes (an FP16 HDR frame) is composed into a BGRA8 target first.
+		// The overlay composite needs its own image for the same reason: the
+		// overlays must not touch the RSX output that the rest of the frame reads.
+		const bool composite = with_overlays && overlays && overlays->has_visible();
+		const bool convert = get_pixel_size(image->pixelFormat()) != 4;
+
+		if (composite || convert)
 		{
-			// The composited capture needs its own image: the overlays must not
-			// touch the RSX output that the rest of the frame still reads.
+			const MTL::PixelFormat capture_format = convert ? MTL::PixelFormat::PixelFormatBGRA8Unorm : image->pixelFormat();
+
 			if (!m_capture_target || m_capture_target->width() != width || m_capture_target->height() != height ||
-				m_capture_target->pixelFormat() != image->pixelFormat())
+				m_capture_target->pixelFormat() != capture_format)
 			{
 				if (m_capture_target)
 				{
@@ -309,7 +296,7 @@ namespace mtl
 
 				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
 				descriptor->setTextureType(MTL::TextureType2D);
-				descriptor->setPixelFormat(image->pixelFormat());
+				descriptor->setPixelFormat(capture_format);
 				descriptor->setWidth(width);
 				descriptor->setHeight(height);
 				descriptor->setUsage(MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
@@ -318,7 +305,6 @@ namespace mtl
 
 				if (!m_capture_target)
 				{
-					m_resources->defer_release(buffer);
 					return;
 				}
 
@@ -339,7 +325,6 @@ namespace mtl
 
 			if (!pass_encoder)
 			{
-				m_resources->defer_release(buffer);
 				return;
 			}
 
@@ -353,16 +338,39 @@ namespace mtl
 
 			m_scale.run(pass_encoder, constants, full, m_capture_target, image);
 
-			std::lock_guard lock(*overlays);
-
-			for (const auto& view : overlays->get_views())
+			if (composite)
 			{
-				m_ui.run(pass_encoder, constants, full, m_capture_target, *view);
+				std::lock_guard lock(*overlays);
+
+				for (const auto& view : overlays->get_views())
+				{
+					m_ui.run(pass_encoder, constants, full, m_capture_target, *view);
+				}
 			}
 
 			recorder.close_encoder();
 			image = m_capture_target;
 		}
+
+		const u32 pixel_size = get_pixel_size(image->pixelFormat());
+
+		if (!pixel_size)
+		{
+			rsx_log.error("Metal: unsupported capture format 0x%x", static_cast<u32>(image->pixelFormat()));
+			return;
+		}
+
+		const u32 row_pitch = width * pixel_size;
+		const u64 length = static_cast<u64>(row_pitch) * height;
+
+		MTL::Buffer* buffer = m_resources->new_buffer(utils::align(length, 0x1000), MTL::StorageModeShared);
+
+		if (!buffer)
+		{
+			return;
+		}
+
+		m_resources->make_persistent(buffer);
 
 		MTL4::ComputeCommandEncoder* encoder = recorder.open_compute();
 

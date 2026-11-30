@@ -187,10 +187,37 @@ namespace mtl
 		};
 		std::atomic<u8> link{compiling};
 
+		// The worker publishes the link state under this lock and notifies, so a
+		// bounded wait parks instead of spinning the RSX thread (R3-22).
+		void publish_link(u8 value)
+		{
+			{
+				std::lock_guard lock(m_link_mutex);
+				link.store(value, std::memory_order_release);
+			}
+
+			m_link_cv.notify_all();
+		}
+
+		bool wait_link(std::chrono::milliseconds timeout)
+		{
+			std::unique_lock lock(m_link_mutex);
+			m_link_cv.wait_for(lock, timeout, [this]
+			{
+				return link.load(std::memory_order_acquire) != compiling;
+			});
+
+			return link.load(std::memory_order_acquire) == ready;
+		}
+
 		interpreter_pipeline() = default;
 		~interpreter_pipeline();
 		interpreter_pipeline(const interpreter_pipeline&) = delete;
 		interpreter_pipeline& operator=(const interpreter_pipeline&) = delete;
+
+	private:
+		std::mutex m_link_mutex;
+		std::condition_variable m_link_cv;
 	};
 
 	// Why the interpreter stood aside for a draw (C18).  The counters are kept

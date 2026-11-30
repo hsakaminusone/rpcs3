@@ -768,10 +768,18 @@ namespace mtl
 		{
 			const bool emulate_depth_range = !!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
 			const depth_bounds bounds = capture_depth_bounds(m_ctx->draw_state.depth_stencil, emulate_depth_range);
+			// The mask is only meaningful on a multisampled target, and the
+			// program-key rewrite in prepare applies the same gate (R3-13).
+			const bool sample_mask_emulation =
+				m_ctx->draw_state.multisample.msaa_enabled &&
+				m_ctx->fb.layout.aa_mode != rsx::surface_antialiasing::center_1_sample &&
+				m_ctx->draw_state.multisample.sample_mask != 0xFFFF;
+
 			vec4_block& rasteriser_state = stipple[stipple_pattern_block_count];
 			rasteriser_state.v[0] = bounds.min;
 			rasteriser_state.v[1] = bounds.max;
-			rasteriser_state.v[2] = std::bit_cast<f32>(static_cast<u32>(m_ctx->draw_state.multisample.sample_mask));
+			rasteriser_state.v[2] = std::bit_cast<f32>(static_cast<u32>(
+				sample_mask_emulation ? m_ctx->draw_state.multisample.sample_mask : 0xFFFFu));
 			rasteriser_state.v[3] = 0.0f;
 		}
 
@@ -1415,14 +1423,10 @@ namespace mtl
 		// EXCISE-END literal-provenance-draw
 #endif // MTL_DEBUG_LOGS
 
-		RSX(m_ctx)->GRAPH_frontend().fill_vertex_layout_state(
-			frame.vertex_layout,
-			m_ctx->program.vp_metadata,
-			vertex_base,
-			vertex_count,
-			&params->attrib_data[0][0],
-			persistent_base,
-			volatile_base);
+		// The descriptor pairs were built while this subdraw's array offsets were
+		// current, because the fill reads those registers and the clause's later
+		// dependencies have since moved them (R3-2).
+		std::memcpy(&params->attrib_data[0][0], prepared.layout_data.data(), sizeof(params->attrib_data));
 
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 5; one subdraw as the GPU received it.  The record is
@@ -2007,8 +2011,10 @@ namespace mtl
 		argument_binds binds;
 		binds.vertex_context = frame.constants.vertex_context_address();
 		binds.vertex_constants = frame.constants.vertex_constants_address();
-		binds.vertex_persistent_stream = frame.constants.persistent_stream().resource_id();
-		binds.vertex_volatile_stream = frame.constants.volatile_stream().resource_id();
+		// The rings may have grown since this subdraw was staged.  Bind the buffer
+		// this subdraw's offsets were reserved in, not the clause's last one (R3-3).
+		binds.vertex_persistent_stream = MTL::ResourceID{ prepared.persistent_stream_id };
+		binds.vertex_volatile_stream = MTL::ResourceID{ prepared.volatile_stream_id };
 		binds.vertex_draw_parameters = frame.constants.draw_parameters_address();
 		binds.vertex_draw_params = frame.constants.vertex_draw_params_block_address();
 		binds.instancing_lookup = frame.instancing_lookup;
@@ -2385,7 +2391,9 @@ namespace mtl
 		if (input.has_index_buffer)
 		{
 			const MTL::IndexType index_type = get_index_type(input.index_type);
-			const MTL::GPUAddress index_address = frame.constants.index_ring().address() + input.index_offset;
+			// The index ring can grow between subdraws; the address is the one this
+			// subdraw's offset belongs to (R3-3).
+			const MTL::GPUAddress index_address = prepared.index_address + input.index_offset;
 			const u32 type_size = ::get_index_type_size(input.index_type);
 
 			if (draw_call.is_trivial_instanced_draw)

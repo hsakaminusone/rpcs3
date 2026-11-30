@@ -675,6 +675,16 @@ namespace mtl
 
 		if (depth_bounds_active)
 		{
+			// R3-32 known deviation: EXT_depth_bounds_test compares the depth
+			// value the fragment will store, after the depth test.  The surface is
+			// this pass's depth attachment, so a shader cannot sample it, and
+			// mirroring it like the emulated depth compare costs a full copy per
+			// draw.  The test therefore runs against the incoming fragment depth,
+			// which is exact when the bound surface's depth function is Always and
+			// conservative otherwise (a fragment the stored value would reject is
+			// only rejected once its own z is outside the bounds).  Snapshot the
+			// depth to R32F and sample that if a title is found to depend on the
+			// difference.
 			OS << "	float mtl_rasteriser_depth = gl_FragCoord.z;\n";
 
 			if (m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE)

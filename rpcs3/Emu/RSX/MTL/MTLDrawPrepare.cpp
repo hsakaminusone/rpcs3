@@ -851,11 +851,13 @@ namespace mtl
 					result.index_offset = list_offset;
 					result.index_length = list_length;
 					result.converted_to_list = true;
-					// The converted values already include the base, so the shader
-					// must not add it again; it still offsets the vertex id by the
-					// minimum (N28).
+					// The converted values already include the base: they are the
+					// guest vertex the strip named, masked to 20 bits.  The shader
+					// must therefore not add the base a second time (N28/R3-17).
+					// `index_rebase` still makes the shader offset the vertex id by
+					// the baked minimum, which is the start of the upload window.
 					result.index_rebase = true;
-					result.vertex_index_offset = index_base;
+					result.vertex_index_offset = 0;
 					return result;
 				}
 
@@ -1495,7 +1497,7 @@ u32 diagnostic_sampled_count = 0;
 	// as the encode used to, so the register state each subdraw sees is the one
 	// it would have seen.  What the encode gets back is the resolved result, not
 	// a re-derivation.
-	void MTLGSRender::prepare_draw_phase()
+	void MTLGSRender::prepare_draw_phase(bool first_subdraw_only)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "draw/prepare");
@@ -1515,6 +1517,20 @@ u32 diagnostic_sampled_count = 0;
 		m_profiler.start();
 
 		u32 sub_index = 0;
+
+		// A hardware-instanced draw encodes only subdraw 0, so preparing the rest
+		// would reserve ring space and advance the guest state for draws that never
+		// reach the GPU (R3-14).
+		const auto advance_subdraw = [&]() -> bool
+		{
+			if (first_subdraw_only)
+			{
+				draw_call.end();
+				return false;
+			}
+
+			return draw_call.next();
+		};
 
 		for (;;)
 		{
@@ -1552,11 +1568,10 @@ u32 diagnostic_sampled_count = 0;
 
 			if (vertex_state && !frame.vertex_layout.validate())
 			{
-				// No vertex inputs are enabled.  Nothing reaches the GPU, but the
+				// No vertex inputs are enabled.  Nothing reaches the GPU for this
+				// subdraw, but the subdraws already staged keep their work and the
 				// clause's remaining pipeline dependencies still have to run
-				// (VKDraw.cpp:1026-1034).
-				m_prepared_subdraws.clear();
-
+				// (VKDraw.cpp:1026-1034; R3-15).
 				while (draw_call.next())
 				{
 					draw_call.execute_pipeline_dependencies(m_ctx);
@@ -1574,6 +1589,10 @@ u32 diagnostic_sampled_count = 0;
 				draw_command_visitor{ *m_ctx, frame.constants.index_ring(), frame.vertex_layout, flat, index_ring_dropped },
 				RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state));
 
+			// The visitor may have grown the index ring, so the address is taken
+			// after it, while this subdraw's reservation is the current one (R3-3).
+			prepared.index_address = frame.constants.index_ring().address();
+
 			if (index_ring_dropped)
 			{
 				note_draw_dropped("index");
@@ -1586,7 +1605,7 @@ u32 diagnostic_sampled_count = 0;
 				m_prepared_subdraws.push_back(std::move(prepared));
 				++sub_index;
 
-				if (!draw_call.next())
+				if (!advance_subdraw())
 				{
 					break;
 				}
@@ -1599,7 +1618,10 @@ u32 diagnostic_sampled_count = 0;
 			prepared.vertex_count = (prepared.input.max_index - prepared.input.min_index) + 1;
 			prepared.vertex_base = prepared.input.min_index;
 
-			if (prepared.input.index_rebase)
+			// A converted strip already baked the base into every index, so its
+			// minimum is the guest vertex the upload starts at; adding the base
+			// again would move the window off the data (R3-17).
+			if (prepared.input.index_rebase && !prepared.input.converted_to_list)
 			{
 				prepared.vertex_base = rsx::get_index_from_base(prepared.vertex_base, m_ctx->register_state->vertex_data_base_index());
 			}
@@ -1620,7 +1642,7 @@ u32 diagnostic_sampled_count = 0;
 					m_prepared_subdraws.push_back(std::move(prepared));
 					++sub_index;
 
-					if (!draw_call.next())
+					if (!advance_subdraw())
 					{
 						break;
 					}
@@ -1636,11 +1658,12 @@ u32 diagnostic_sampled_count = 0;
 				if (!prepared.volatile_data)
 				{
 					// TODO(excise): level 2; see the persistent site.
+					note_draw_dropped("vertex-volatile");
 					MTL_PROBE_LATCH(2, "draw/skipped ring exhausted volatile");
 					m_prepared_subdraws.push_back(std::move(prepared));
 					++sub_index;
 
-					if (!draw_call.next())
+					if (!advance_subdraw())
 					{
 						break;
 					}
@@ -1666,17 +1689,104 @@ u32 diagnostic_sampled_count = 0;
 				prepared.layout.attribute_placement = frame.vertex_layout.attribute_placement;
 			}
 
-			// The transform constants this subdraw was staged with.  They are needed
-			// when this subdraw's own dependencies changed the file, and for the
-			// first subdraw of a clause whose later subdraws change it: the encode
-			// reads the registers, and by then they hold the last subdraw's file.
+			// The descriptor pairs are built from the live array offsets, which are
+			// this subdraw's only until the next decode.  Build them now; emit copies
+			// them (R3-2).
+			RSX(m_ctx)->GRAPH_frontend().fill_vertex_layout_state(
+				frame.vertex_layout,
+				m_ctx->program.vp_metadata,
+				prepared.vertex_base,
+				prepared.vertex_count,
+				prepared.layout_data.data(),
+				prepared.persistent_base,
+				prepared.volatile_base);
+
+			// The rings can grow between subdraws, so each subdraw carries the
+			// resource id and the index address its own reservation was made in
+			// (R3-3).  A retired ring lives until the next begin_frame.
+			prepared.persistent_stream_id = frame.constants.persistent_stream().resource_id()._impl;
+			prepared.volatile_stream_id = frame.constants.volatile_stream().resource_id()._impl;
+
+			// The transform constants this subdraw was staged with.  The encode
+			// reads the registers for a fallback, and by then they hold the last
+			// subdraw's file, so a multi-subdraw clause captures every subdraw's file
+			// (R3-16).
 			if ((dependencies & rsx::transform_constants_changed) ||
-				(sub_index == 0 && draw_call.pass_count() > 1))
+				draw_call.pass_count() > 1)
 			{
 				RSX(m_ctx)->GRAPH_frontend().copy_transform_constants(prepared.transform_constants);
 			}
 
 			m_ctx->stats.setup_time += m_profiler.duration();
+
+			// R3-1: the vertex copy reads the guest span of every interleaved
+			// block.  Those reads used to be resolved by one clause-wide scan in
+			// end_draw, from the first subdraw's array offsets and the largest index
+			// anywhere in the clause: the later subdraws' spans were missed and the
+			// first one was over-resolved, which flushed unrelated sections.  The
+			// range `calculate_required_range` returns is exactly the one the copy
+			// below will read, and this is the only point where this subdraw's own
+			// registers are live, so resolve it here, before the copy and before
+			// the pass opens.
+			if (prepared.persistent_data)
+			{
+				u32 resolved = 0;
+
+				// The range is cached on the block (`calculate_required_range`), so the
+				// pointer is non-const even though the walk only reads the result.
+				for (rsx::interleaved_range_info* block : frame.vertex_layout.interleaved_blocks)
+				{
+					if (!block->attribute_stride || !block->real_offset_address)
+					{
+						continue;
+					}
+
+					const auto range = block->calculate_required_range(prepared.vertex_base, prepared.vertex_count);
+
+					if (!range.second)
+					{
+						continue;
+					}
+
+					const u64 first_byte = static_cast<u64>(range.first) * block->attribute_stride;
+					const u64 copy_bytes = static_cast<u64>(range.second) * block->attribute_stride;
+					const u64 start_address = static_cast<u64>(block->real_offset_address) + first_byte;
+
+					if (start_address > 0xFFFFFFFFull)
+					{
+						continue;
+					}
+
+					const u32 address = static_cast<u32>(start_address);
+
+					// A masked guest address can name a span that wraps the 32-bit
+					// window.  Clamp to the bytes that remain and let the range's own
+					// validity decide whether to invalidate at all.
+					const u64 length = std::min<u64>(copy_bytes, 0xFFFFFFFFull - address);
+
+					if (!length)
+					{
+						continue;
+					}
+
+					const utils::address_range32 span =
+						utils::address_range32::start_length(address, static_cast<u32>(length));
+
+					if (!span.valid())
+					{
+						continue;
+					}
+
+					m_frame_resources->textures.invalidate_range(m_frame_resources->recorder, span,
+						rsx::invalidation_cause::read);
+
+					++resolved;
+				}
+
+				// TODO(excise): level 2; the count proves the prepare resolved a real
+				// draw's spans, which separates "no fault" from "no read".
+				MTL_PROBE_TOTAL(2, "draw/vertex ranges resolved", resolved);
+			}
 
 			if (prepared.persistent_data || prepared.volatile_data)
 			{
@@ -1692,7 +1802,7 @@ u32 diagnostic_sampled_count = 0;
 			m_prepared_subdraws.push_back(std::move(prepared));
 			++sub_index;
 
-			if (!draw_call.next())
+			if (!advance_subdraw())
 			{
 				break;
 			}
@@ -1726,6 +1836,28 @@ u32 diagnostic_sampled_count = 0;
 		// diagnostics and emit_geometry) needs the clause begun first.  begin()
 		// only resets the iterators; next()/end() still walk the ranges as before.
 		draw_call.begin();
+
+		// N14/R3-19: the core's bind_framebuffer fast path returns before calling
+		// on_framebuffer_bound when the context and the config are unchanged, so a
+		// blit into a bound target can leave `require_unresolve` set without the
+		// bind hook observing it.  Test the flag at draw begin, before any pass
+		// opens, exactly as VKDraw.cpp:1333-1342 does.  On the common path the
+		// barrier is a flag test.
+		if (frame.attachments.valid())
+		{
+			for (u32 index = 0; index < frame.attachments.color_count(); ++index)
+			{
+				if (mtl::surface* color = frame.attachments.color(index))
+				{
+					color->write_barrier(frame.recorder);
+				}
+			}
+
+			if (mtl::surface* depth = frame.attachments.depth())
+			{
+				depth->write_barrier(frame.recorder);
+			}
+		}
 
 		// The recorder can have ended the encoder since the previous draw: an
 		// upload, a resolve, a readback, a present, or a slot re-entry.  The cached
@@ -1780,157 +1912,7 @@ u32 diagnostic_sampled_count = 0;
 			// through resolve_sampler_state() before this call, so their guest reads
 			// already happen with no pass open.  The constants are host copies the
 			// register decoder maintains (`NV47/HW/context.h:18`), so they are not
-			// guest reads either.  The vertex copy is.
-			//
-			// write_vertex_data_to_memory() copies each interleaved block out of
-			// guest memory with the DMA manager, on this thread, while the pass is
-			// open.  The blocks are built from the arrays, so every byte the copy can
-			// read lies in one enabled array's own span.  Resolve those spans now;
-			// walking the clause here only advances the range iterator and reads the
-			// index slices the copy will read anyway, so no pipeline state is
-			// applied and the emit loop still starts where it did.
-			{
-				const u32 vertex_index_bias = m_ctx->register_state->vertex_data_base_index();
-				const auto& command = RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state);
-				const bool indexed = std::holds_alternative<rsx::draw_indexed_array_command>(command);
-
-				u64 last_index = 0;
-				bool bounded = true;
-
-				if (indexed)
-				{
-					// The largest vertex index the clause names.  The restart values
-					// are not vertices: a u32 array can legitimately hold 0xFFFFFFFF
-					// (D5), but a copy at that offset is outside the guest window, so
-					// that clause is left to the restart repair instead of invalidated
-					// against a 4 GB span.
-					const rsx::index_array_type type = m_ctx->register_state->index_type();
-					const u32 type_size = ::get_index_type_size(type);
-
-					draw_call.begin();
-
-					do
-					{
-						const auto& slice = std::get<rsx::draw_indexed_array_command>(
-							RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state)).raw_index_buffer;
-
-						const u8* data = reinterpret_cast<const u8*>(slice.data());
-						const u32 count = static_cast<u32>(slice.size() / type_size);
-
-						if (count && !data)
-						{
-							bounded = false;
-							break;
-						}
-
-						for (u32 element = 0; element < count; ++element)
-						{
-							u32 value = 0;
-
-							if (type_size == 2)
-							{
-								u16 narrow = 0;
-								std::memcpy(&narrow, data + element * 2, 2);
-								value = narrow;
-							}
-							else
-							{
-								std::memcpy(&value, data + element * 4, 4);
-							}
-
-							if (value == umax)
-							{
-								bounded = false;
-								break;
-							}
-
-							last_index = std::max<u64>(last_index, value);
-						}
-
-						if (!bounded)
-						{
-							break;
-						}
-					}
-					while (draw_call.next());
-
-					draw_call.begin();
-				}
-				else if (draw_call.command != rsx::draw_command::inlined_array && !draw_call.is_immediate_draw)
-				{
-					// An array draw names its vertices directly, so the clause's own
-					// ranges bound the copy.
-					draw_call.begin();
-
-					do
-					{
-						const auto& range = draw_call.get_range();
-						last_index = std::max<u64>(last_index, static_cast<u64>(range.first) + range.count);
-					}
-					while (draw_call.next());
-
-					draw_call.begin();
-				}
-				else
-				{
-					// An inlined or immediate draw reads its vertices from the push
-					// buffers, which are host memory: nothing to resolve.
-					bounded = false;
-				}
-
-				if (bounded)
-				{
-					last_index += vertex_index_bias;
-
-					const u32 base_offset = m_ctx->register_state->vertex_data_base_offset();
-					u64 resolved = 0;
-
-					for (u32 index = 0; index < rsx::limits::vertex_count; ++index)
-					{
-						const auto& info = m_ctx->register_state->vertex_arrays_info[index];
-
-						if (!info.size())
-						{
-							continue;
-						}
-
-						// The shared analysis masks the offset's low 31 bits and
-						// takes the top bit as the memory location; a stride of zero
-						// is the single-vertex form, whose block stride is one
-						// attribute wide (RSXDrawCommands.cpp:107-168).
-						const u32 base_address = info.offset() & 0x7FFFFFFF;
-						const u8 location = static_cast<u8>(info.offset() >> 31);
-						const u32 stride = info.stride()
-							? info.stride()
-							: rsx::get_vertex_type_size_on_host(info.type(), info.size());
-
-						const u32 address = rsx::get_address(m_ctx,
-							rsx::get_vertex_offset_from_base(base_offset, base_address), location);
-
-						if (!address)
-						{
-							continue;
-						}
-
-						const u64 length = std::min<u64>(static_cast<u64>(stride) * last_index, 0xFFFFFFFFull);
-
-						if (!length)
-						{
-							continue;
-						}
-
-						m_frame_resources->textures.invalidate_range(m_frame_resources->recorder,
-							utils::address_range32::start_length(address, static_cast<u32>(length)),
-							rsx::invalidation_cause::read);
-
-						++resolved;
-					}
-
-					// TODO(excise): level 2; the count proves the prepare ran for a
-					// real draw, which is what separates "no fault" from "no read".
-					MTL_PROBE_TOTAL(2, "draw/vertex ranges resolved", resolved);
-				}
-			}
+			// guest reads either.
 		}
 
 		// The core's resolve_scissor already intersected the viewport, clamped to the
@@ -2402,10 +2384,27 @@ u32 diagnostic_sampled_count = 0;
 		{
 			fragment_key.ctrl |= RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION;
 		}
+		// The guest bit can be set while the bound surface is still single-sample;
+		// a mask write on a one-sample target has no effect but still forces the
+		// shader variant and costs hidden-surface removal (R3-13).
 		if (m_ctx->draw_state.multisample.msaa_enabled &&
+			m_ctx->fb.layout.aa_mode != rsx::surface_antialiasing::center_1_sample &&
 			m_ctx->draw_state.multisample.sample_mask != 0xFFFF)
 		{
 			fragment_key.ctrl |= RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION;
+		}
+
+		// The hint returns the previously compiled fragment program without
+		// comparing keys, and a draw-state group change does not clear it.  The N4
+		// bits are not part of the guest program, so a toggle between draws has to
+		// invalidate it here or the old variant is reused (R3-8).
+		const u32 emulation_bits = fragment_key.ctrl &
+			(RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION | RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION);
+
+		if (emulation_bits != m_last_emulation_bits)
+		{
+			m_ctx->program.cache_hint.invalidate(rsx::fragment_program_dirty);
+			m_last_emulation_bits = emulation_bits;
 		}
 
 		const auto build_real = [&](bool allow_async)
@@ -2800,12 +2799,19 @@ u32 diagnostic_sampled_count = 0;
 			return false;
 		};
 
+		// R3 step 2: stage the whole clause before the first encoder opens.  The
+		// guest reads of the vertex and index copies, and the layout fill that reads
+		// the live array offsets, happen here, while the recorder has no pass this
+		// draw could invalidate (R3-14).
+		prepare_draw_phase(draw_call.is_trivial_instanced_draw && m_config.supports_hw_instanced_rendering);
+
 		// A copy or upload during texture resolution can have ended the encoder
 		// since the top of this function; the pointer is only valid while the
 		// recorder still owns it.  A copy, upload, readback, framebuffer change or a
 		// re-entered slot closes the encoder behind this pointer, so the recorder is
 		// the authority (C1).  The depth mirror above is one such close: it runs in
-		// its own encoder.
+		// its own encoder.  The prepare phase can fault too, so the check runs after
+		// it.
 		if (frame.encoder &&
 			static_cast<MTL4::CommandEncoder*>(frame.encoder) != frame.recorder.current_encoder())
 		{
@@ -3144,9 +3150,8 @@ u32 diagnostic_sampled_count = 0;
 		}
 #endif // MTL_DEBUG_LOGS
 
-		// R3 step 2: stage the whole clause before the first encoder opens.
-		prepare_draw_phase();
-
+		// The clause was staged before the pass opened (R3-14); this loop only
+		// encodes the prepared subdraws.
 		u32 sub_index = 0;
 		do
 		{

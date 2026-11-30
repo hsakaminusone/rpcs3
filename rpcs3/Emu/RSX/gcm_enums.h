@@ -456,7 +456,7 @@ namespace gcm
 
 		// Custom
 		RSX_SHADER_CONTROL_FLAT_SHADING             = 0x00000800, // Interpolate front/back colors using the provoking vertex
-		RSX_SHADER_CONTROL_LOGIC_OP                 = 0x00001000, // Emulate the logic op in the ROP, reading the destination colour
+		RSX_SHADER_CONTROL_LOGIC_OP                 = 0x00000100, // Emulate the logic op in the ROP, reading the destination colour (metal-only bit; R3-10)
 		RSX_SHADER_CONTROL_ATTRIBUTE_INTERPOLATION  = 0x00010000, // Rasterizing triangles and not lines or points
 		RSX_SHADER_CONTROL_INSTANCED_CONSTANTS      = 0x00020000, // Support instance ID offsets when loading constants
 		RSX_SHADER_CONTROL_INTERPRETER_MODEL        = 0x00040000, // Compile internals expecting interpreter
@@ -491,6 +491,65 @@ namespace gcm
 		RSX_SHADER_CONTROL_META_USES_DISCARD       = (RSX_SHADER_CONTROL_USES_KIL | RSX_SHADER_CONTROL_TEXTURE_ALPHA_KILL | RSX_SHADER_CONTROL_ALPHA_TEST | RSX_SHADER_CONTROL_POLYGON_STIPPLE | RSX_SHADER_CONTROL_ALPHA_TO_COVERAGE),
 		RSX_SHADER_CONTROL_META_GCM_FLAGS_MASK     = 0x000007ff, // Reserved range for GCM flags. We don't care about most GCM-specific flags.
 	};
+
+	// The custom shader-control bits share the guest control word with the GCM
+	// flags and the other backends, so an upstream addition can silently alias
+	// one of them (R3-10: LOGIC_OP collided with F16_FRAMEBUFFER).  Every
+	// single-bit custom value is listed here; the meta entries are unions and
+	// are intentionally absent.
+	constexpr u32 rsx_shader_control_custom_bits[] =
+	{
+		RSX_SHADER_CONTROL_FLAT_SHADING,
+		RSX_SHADER_CONTROL_LOGIC_OP,
+		RSX_SHADER_CONTROL_ATTRIBUTE_INTERPOLATION,
+		RSX_SHADER_CONTROL_INSTANCED_CONSTANTS,
+		RSX_SHADER_CONTROL_INTERPRETER_MODEL,
+		RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION,
+		RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION,
+		RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER,
+		RSX_SHADER_CONTROL_SRGB_FRAMEBUFFER,
+		RSX_SHADER_CONTROL_F16_FRAMEBUFFER,
+		RSX_SHADER_CONTROL_TEXTURE_ALPHA_KILL,
+		RSX_SHADER_CONTROL_ALPHA_TEST,
+		RSX_SHADER_CONTROL_POLYGON_STIPPLE,
+		RSX_SHADER_CONTROL_ALPHA_TO_COVERAGE,
+		RSX_SHADER_CONTROL_DISABLE_EARLY_Z,
+		RSX_SHADER_CONTROL_TEXTURE_FORMAT_CONVERT,
+		RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE,
+		RSX_SHADER_CONTROL_ROP_MULTISAMPLED,
+		RSX_SHADER_CONTROL_ROP_OUTPUT_REMAP,
+		RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING,
+		RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE,
+	};
+
+	constexpr bool rsx_shader_control_bits_are_distinct()
+	{
+		constexpr u32 count = sizeof(rsx_shader_control_custom_bits) / sizeof(rsx_shader_control_custom_bits[0]);
+
+		for (u32 i = 0; i < count; ++i)
+		{
+			const u32 bit = rsx_shader_control_custom_bits[i];
+
+			if (!bit || (bit & (bit - 1)))
+			{
+				return false;
+			}
+
+			for (u32 j = i + 1; j < count; ++j)
+			{
+				if (bit & rsx_shader_control_custom_bits[j])
+				{
+					return false;
+				}
+			}
+		}
+
+		return true;
+	}
+
+	static_assert(rsx_shader_control_bits_are_distinct(),
+		"The custom RSX shader-control bits must be single, distinct bits");
+
 
 	// GCM Reports
 	enum

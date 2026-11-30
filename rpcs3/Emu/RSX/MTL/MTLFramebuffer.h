@@ -52,8 +52,11 @@ namespace mtl
 		// pass: Metal refuses one without an attachment and counts no fragments in
 		// it, while a depth-only pass builds and counts normally (probe cases A and
 		// C).  The scratch image below is that attachment; it holds no guest data.
-		bool valid() const { return m_color_count != 0 || m_depth != nullptr || m_scratch_depth != nullptr; }
-		bool empty_pass() const { return m_color_count == 0 && m_depth == nullptr && m_scratch_depth != nullptr; }
+		// The scratch depth image is only an attachment when the bound set really
+		// has no guest attachment (R3-11).  The image outlives a reset so it can be
+		// reused, but the flag is what says the current set asked for it.
+		bool valid() const { return m_color_count != 0 || m_depth != nullptr || (m_use_scratch && m_scratch_depth != nullptr); }
+		bool empty_pass() const { return m_color_count == 0 && m_depth == nullptr && m_use_scratch && m_scratch_depth != nullptr; }
 		u8 color_count() const { return m_color_count; }
 		u8 sample_count() const { return m_sample_count; }
 		bool has_depth() const { return m_depth != nullptr; }
@@ -95,6 +98,7 @@ namespace mtl
 		u16 m_scratch_width = 0;
 		u16 m_scratch_height = 0;
 		u8 m_scratch_samples = 0;
+		bool m_use_scratch = false;
 		MTL::Buffer* m_visibility = nullptr;
 		rsx::framebuffer_layout m_layout{};
 		pass_key m_pass_key{};

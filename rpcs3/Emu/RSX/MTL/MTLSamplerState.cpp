@@ -225,12 +225,16 @@ namespace mtl
 			{
 				state.border_value = border;
 
-				if (texture.wrap_s() == rsx::texture_wrap_mode::border)
+				// R3-33: a cube map is sampled with a direction vector, whose
+				// components are outside [0, 1] for most faces.  The shader's
+				// per-axis test would classify those faces as border, so the S/T
+				// bits are only meaningful on a 1D/2D/3D texture.
+				if (!texture.cubemap() && texture.wrap_s() == rsx::texture_wrap_mode::border)
 				{
 					state.border_axis_mask |= (1u << rsx::texture_control_bits::BORDER_S);
 				}
 
-				if (texture.dimension() != rsx::texture_dimension::dimension1d &&
+				if (!texture.cubemap() && texture.dimension() != rsx::texture_dimension::dimension1d &&
 					texture.wrap_t() == rsx::texture_wrap_mode::border)
 				{
 					state.border_axis_mask |= (1u << rsx::texture_control_bits::BORDER_T);

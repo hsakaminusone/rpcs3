@@ -1505,6 +1505,15 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 	EnhanceCheckBox(emu_settings_type::DisableMSLFastMath, ui->disableMslFastMath, tooltips.settings.disable_msl_fast_math);
 	EnhanceCheckBox(emu_settings_type::MetalInvariance, ui->metalInvariance, tooltips.settings.metal_invariance);
 	EnhanceComboBox(emu_settings_type::MetalMathMode, ui->metalMathMode, tooltips.settings.metal_math_mode);
+
+	// Disabling fast math forces Safe at compile time, so the mode combo cannot
+	// change the generated shader while it is checked; grey it out rather than
+	// let it show a value the compiler ignores (R3-27).
+	connect(ui->disableMslFastMath, &QCheckBox::checkStateChanged, this, [this](Qt::CheckState state)
+	{
+		ui->metalMathMode->setEnabled(state == Qt::Unchecked);
+	});
+	ui->metalMathMode->setEnabled(ui->disableMslFastMath->checkState() == Qt::Unchecked);
 	EnhanceComboBox(emu_settings_type::MetalInterpreterMode, ui->metalInterpreterMode, tooltips.settings.metal_interpreter_mode);
 	EnhanceCheckBox(emu_settings_type::MetalPipelineArchive, ui->metalPipelineArchive, tooltips.settings.metal_pipeline_archive);
 	EnhanceCheckBox(emu_settings_type::MetalDiagnostics, ui->metalDiagnostics, tooltips.settings.metal_diagnostics);
@@ -1517,6 +1526,9 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 	m_emu_settings->EnhanceSpinBox(ui->metalCaptureFrame, emu_settings_type::MetalCaptureFrame);
 	SubscribeTooltip(ui->metalCaptureFrame, tooltips.settings.metal_capture_frame);
 	m_emu_settings->EnhanceDoubleSpinBox(ui->metalDepthBiasScale, emu_settings_type::MetalDepthBiasScale);
+	// The useful range of a depth-bias multiplier is fine-grained; a 1.0 step over
+	// 0-16 could not express the default value's neighbours (R3-27).
+	ui->metalDepthBiasScale->setSingleStep(0.05);
 	SubscribeTooltip(ui->metalDepthBiasScale, tooltips.settings.metal_depth_bias_scale);
 #ifndef __APPLE__
 	ui->disableMslFastMath->setVisible(false);

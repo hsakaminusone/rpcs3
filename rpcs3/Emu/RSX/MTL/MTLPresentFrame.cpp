@@ -29,6 +29,7 @@
 #include "util/video_provider.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <mutex>
@@ -280,6 +281,13 @@ namespace mtl
 			encoder->copyFromTexture(tex, 0, 0, MTL::Origin::Make(0, 0, 0),
 				MTL::Size::Make(convert_width, convert_height, 1),
 				staging, 0, row_pitch, row_pitch * convert_height);
+
+			// Metal 4 does not order two commands inside one compute encoder, and
+			// the staging buffer is the middle of a texture→buffer→texture chain.
+			// Without this edge the second copy can observe rows the first has not
+			// written, which blacks both the compose and the F12 source (R3-12).
+			emit_barrier(encoder, barrier_spec{ MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false });
+
 			encoder->copyFromBuffer(staging, 0, row_pitch, row_pitch * convert_height,
 				MTL::Size::Make(convert_width, convert_height, 1),
 				convert, 0, 0, MTL::Origin::Make(0, 0, 0));
@@ -505,10 +513,43 @@ namespace mtl
 
 		const u32 copy_bytes = std::min(row_bytes, pitch);
 
+		// R3-30: the guest window is big-endian.  Vulkan presents the 32-bit
+		// formats through be_t<u32> and the FP16 ones word by word, so the CPU
+		// fallback has to exchange the same units; a raw memcpy handed BGRA8 the
+		// byte-reversed colour.
+		const u32 swap_size = (pixel_size == 8) ? 2u : ((pixel_size == 2) ? 2u : ((pixel_size == 4) ? 4u : 1u));
+
 		for (u32 row = 0; row < height; ++row)
 		{
 			const u64 offset = static_cast<u64>(row) * row_bytes;
 			std::memcpy(host + offset, guest + (static_cast<u64>(row) * pitch), copy_bytes);
+
+			if (swap_size > 1)
+			{
+				u8* const row_data = host + offset;
+				const u32 swapped_bytes = copy_bytes & ~(swap_size - 1);
+
+				if (swap_size == 4)
+				{
+					for (u32 byte = 0; byte < swapped_bytes; byte += 4)
+					{
+						u32 word = 0;
+						std::memcpy(&word, row_data + byte, 4);
+						word = std::byteswap(word);
+						std::memcpy(row_data + byte, &word, 4);
+					}
+				}
+				else
+				{
+					for (u32 byte = 0; byte < swapped_bytes; byte += 2)
+					{
+						u16 word = 0;
+						std::memcpy(&word, row_data + byte, 2);
+						word = std::byteswap(word);
+						std::memcpy(row_data + byte, &word, 2);
+					}
+				}
+			}
 
 			if (copy_bytes < row_bytes)
 			{
@@ -1059,8 +1100,6 @@ namespace mtl
 		request.target_height = target_height;
 		const bool result = submit_present_request(std::move(request));
 
-		mtl::capture_end_frame(m_present_frame_count);
-
 		// R7: the diagnostics overlay's source, once per second at notice level.  A
 		// run without the setting pays one clock read per frame and nothing else.
 		if (g_cfg.video.metal_diagnostics)
@@ -1093,27 +1132,29 @@ namespace mtl
 			}
 		}
 
-		// C18: the reasons the interpreter stood aside, per reason, while the
-		// overlay is on.  The single total says the interpreter is being skipped;
-		// the breakdown says whether the title is held back by a texture state the
-		// ubershader does not model or by something cheap to add next.
+		// EXCISE-BEGIN interpreter-refusal-breakdown
+		// TODO(excise): level 2; the C18 reason breakdown.  The single total says
+		// the interpreter is being skipped; the breakdown says whether a title is
+		// held back by a texture state the ubershader does not model.  It prints
+		// on its own one-second clock, not per frame, and the release scrub
+		// removes it (R3-26).
 		if (g_cfg.video.metal_diagnostics && m_frame_resources)
 		{
-			const auto refusals = m_frame_resources->interpreter.refusal_counts();
-			u64 refused = 0;
+			const auto now = std::chrono::steady_clock::now();
 
-			for (const u64 count : refusals)
+			if (now >= m_refusal_log_deadline)
 			{
-				refused += count;
-			}
+				const auto refusals = m_frame_resources->interpreter.refusal_counts();
+				u64 refused = 0;
 
-			if (refused)
-			{
-				static u64 diagnostic_refusal_total = 0;
-
-				if (refused != diagnostic_refusal_total)
+				for (const u64 count : refusals)
 				{
-					diagnostic_refusal_total = refused;
+					refused += count;
+				}
+
+				if (refused)
+				{
+					m_refusal_log_deadline = now + std::chrono::seconds(1);
 					rsx_log.notice("Metal 4 interpreter: refused vertex textures %llu, fragment control %llu, "
 						"texture state %llu, no output %llu, alpha never %llu",
 						static_cast<unsigned long long>(refusals[0]), static_cast<unsigned long long>(refusals[1]),
@@ -1122,6 +1163,7 @@ namespace mtl
 				}
 			}
 		}
+		// EXCISE-END interpreter-refusal-breakdown
 
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 1; the watchdog's clock.  It advances after the
@@ -1148,6 +1190,10 @@ namespace mtl
 					m_present_dropped.load(std::memory_order_relaxed) >= m_present_queued;
 			});
 		}
+
+		// R3-35: the capture stops after the composition it is meant to include.
+		// Ending it before the wait below cut the compose out of the capture.
+		mtl::capture_end_frame(m_present_frame_count);
 
 		// The overlays the frame retired lose their temporary images here, and the
 		// manager then frees them (GLPresent.cpp:283).
@@ -1288,7 +1334,14 @@ namespace mtl
 				// N36: the completion counter is published under the same mutex the
 				// waiter tests its predicate under, so the increment and the
 				// notification cannot land between that test and the block.
+				//
+				// R3-38: this runs with exceptions disabled, so the composition
+				// cannot throw out of the thread: every return path falls through to
+				// the publish below.  Keep the publish unconditional rather than
+				// wrapping the call in a handler the build does not have.  A
+				// composition that faults is a crash, which no catch could recover.
 				present_compose(*request);
+
 				pool->release();
 
 				lock.lock();

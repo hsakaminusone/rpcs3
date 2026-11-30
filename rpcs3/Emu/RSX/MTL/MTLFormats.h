@@ -41,9 +41,9 @@ namespace mtl
 
 	// Whether a texture in this format can be sampled through an sRGB view.  The
 	// gamma unit takes such a view of a bound colour image (MTLTextureCache.cpp,
-	// the format_ex decision), and Metal only allows a view that changes the
-	// pixel format on a texture created with MTLTextureUsagePixelFormatView, so
-	// every creation site asks this.
+	// the format_ex decision).  The view changes the encoding, not the component
+	// layout, so Apple does not require MTLTextureUsagePixelFormatView for it and
+	// the image keeps lossless compression (R3-39).
 	inline bool has_srgb_view(MTL::PixelFormat format)
 	{
 		return to_srgb(format) != MTL::PixelFormat::PixelFormatInvalid;
@@ -191,12 +191,13 @@ namespace mtl
 	bool plan_typeless_shuffle(MTL::PixelFormat src, MTL::PixelFormat dst,
 		typeless_shuffle& first, typeless_shuffle& second);
 
-	// Plan the 16-bit word pass of a depth <-> colour conversion.  `to_host` is
-	// true when the packed buffer is about to be written into the colour texture,
-	// false when it was just read from it.  `op` is `none` for a plain 16-bit
-	// format, which already carries the guest word.  False when the colour format
-	// has no defined 16-bit guest word.
-	bool plan_packed_word_shuffle(MTL::PixelFormat colour, bool to_host, typeless_shuffle& op);
+	// Plan the word pass of a depth <-> colour conversion.  `mode` is the guest
+	// depth pack: 0 and 1 produce a 32-bit word (so a plain group-4 colour side
+	// needs no shuffle), 2 and 3 produce a 16-bit word.  `to_host` is true when
+	// the packed buffer is about to be written into the colour texture, false
+	// when it was just read from it.  `op` is `none` when the colour side
+	// already carries the guest word.  False when the format cannot carry it.
+	bool plan_packed_word_shuffle(MTL::PixelFormat colour, u32 mode, bool to_host, typeless_shuffle& op);
 
 	// Decode guest packed 16-bit colour words into the Metal packed plane: the inverse
 	// of encode_packed16_plane.  dst rows are width * 2 bytes; src rows are src_pitch

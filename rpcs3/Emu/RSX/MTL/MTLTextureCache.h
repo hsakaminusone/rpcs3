@@ -408,20 +408,14 @@ namespace mtl
 			// every format the cache creates, compressed ones included, and a
 			// texture only becomes a pass's attachment when a transfer asks for it.
 			//
-			// The channel-swizzle view (MTLHandles.cpp, get_view) keeps the pixel
-			// format, so it needs no extra usage.  The gamma unit's view does not:
-			// it reinterprets the same bytes as sRGB, which is a different pixel
-			// format, and Metal refuses that view unless the texture was created
-			// with PixelFormatView.  A format with no sRGB counterpart can never
-			// take such a view, so it keeps the lossless compression C20 bought.
-			MTL::TextureUsage usage = MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget;
-
-			if (has_srgb_view(format))
-			{
-				usage |= MTL::TextureUsagePixelFormatView;
-			}
-
-			descriptor->setUsage(usage);
+			// Neither view this cache takes needs PixelFormatView: the channel
+			// swizzle (MTLHandles.cpp, get_view) keeps the pixel format, and Apple
+			// states that an sRGB conversion is not a component-layout change and
+			// must not set the flag ("Don't set PixelFormatView if all you need is
+			// components swizzle or sRGB conversion", WWDC21 10153).  The flag also
+			// disables lossless compression on Apple GPUs, so a texture that never
+			// changes its component layout keeps it off (R3-39).
+			descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
 			return descriptor;
 		}
 
