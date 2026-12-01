@@ -44,7 +44,8 @@ namespace mtl::capture
 	frame_target_table& frame_targets();
 	u32& frame_target_count();
 
-	// MTL_PROBE_VARIANT=freeze-present[=<frames>]: latch the present source for a
+	// The freeze-present variant arm (`freeze-present[=<frames>]`): latch the
+	// present source for a
 	// fixed number of presents.  A screen that still alternates while the latched
 	// source is constant has the defect after the sample, not in the world.
 	bool freeze_present_armed();

@@ -585,6 +585,15 @@ namespace mtl
 				// TODO(excise): level 1; the shader registry did not drain.
 				MTL_PROBE_LATCH(1, "session/archive skipped after abort");
 				rsx_log.error("Metal: shader jobs did not drain; leaking the frame resources and device");
+
+				// L-14: the present ring is independent of the shader registry, so it
+				// can still be drained here.  Leaving it open alongside the leaked
+				// device would keep its completion event and buffers alive too.
+				if (m_present_resources)
+				{
+					m_present_resources->recorder.shutdown();
+				}
+
 				m_frame_resources.release();
 				m_device.release();
 				destroy_frame_context();
@@ -721,6 +730,18 @@ namespace mtl
 			return;
 		}
 
+		// F-6: the present side runs on its own queue, so the RSX queue must not
+		// reach the resources the previous composition still reads.  Wait for the
+		// last submitted present commit before any RSX commit of this frame; the
+		// wait is GPU-side, so it never blocks the CPU, and it is already satisfied
+		// in the steady state.
+		if (m_present_thread && m_present_resources)
+		{
+			m_frame_resources->recorder.wait_for_event(
+				m_present_resources->recorder.completion_event(),
+				m_present_gpu_value.load(std::memory_order_acquire));
+		}
+
 		// The ring's slot is only reusable after its previous frame has completed,
 		// so begin_frame waits on the commit feedback before it resets the
 		// allocator (HLD-04 §3.2).  A timeout is device loss: recording stops and
@@ -787,6 +808,16 @@ namespace mtl
 		if (!m_frame_resources)
 		{
 			return;
+		}
+
+		// A view retired since the previous draw may be the image a unit resolved.
+		// The unit's registers need not change, so mark every unit dirty once per
+		// view change (F-2).
+		if (const u64 generation = mtl::texture_view_generation.load(std::memory_order_acquire);
+			generation != m_sampler_view_generation)
+		{
+			m_sampler_view_generation = generation;
+			invalidate_samplers();
 		}
 
 		// Publish a link that completed since the previous clause.  This is the only
@@ -1826,6 +1857,12 @@ namespace mtl
 		m_frame_resources->cache.set_context(ctx);
 		m_frame_resources->textures.set_context(ctx);
 		m_frame_resources->attachments.reset();
+
+			
+		// L-17: the emulation-bit tracker describes the bound context.  A
+		// different context starts with its own value, or the first draw would
+		// compare against the previous context's bits and reuse its variant.
+		m_last_emulation_bits = 0;
 	}
 
 	void MTLGSRender::on_unbind_context(rsx::context*)
@@ -2078,6 +2115,14 @@ namespace mtl
 		if (cause == rsx::invalidation_cause::unmap && data.violation_handled)
 		{
 			m_frame_resources->textures.purge_unreleased_sections();
+		}
+
+		// A section this call invalidated can be the image a unit resolved on an
+		// earlier draw.  The unit's registers did not change, so the cached binding
+		// would keep the destroyed image (VKGSRender.cpp:1054-1057).
+		if (data.invalidate_samplers || (cause == rsx::invalidation_cause::unmap && data.violation_handled))
+		{
+			invalidate_samplers();
 		}
 	}
 

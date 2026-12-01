@@ -109,12 +109,6 @@ namespace mtl
 		return false;
 	}
 
-	[[noreturn]] void die(const std::string& err)
-	{
-		rsx_log.fatal("%s", err);
-		fmt::throw_exception("Metal 4: %s", err);
-	}
-
 	std::unique_ptr<device> device::create()
 	{
 		// init creates many autoreleased framework objects on the RSX thread, which
@@ -134,6 +128,10 @@ namespace mtl
 
 	device::~device()
 	{
+		// M-14: the archive writer owns every serializer it was handed, so it must
+		// finish before the generations and the device are released.
+		stop_flush_worker();
+
 		if (m_removal_observer)
 		{
 			NS::NotificationCenter::defaultCenter()->removeObserver(m_removal_observer);
@@ -282,7 +280,11 @@ namespace mtl
 		m_queue = m_device->newMTL4CommandQueue();
 		if (!m_queue)
 		{
-			die("MTL4 command queue creation failed");
+			// L-15: init reports failure; it does not abort the process.  The
+			// renderer's on_init translates this into a normal backend failure.
+			rsx_log.error("Metal 4: MTL4 command queue creation failed");
+			m_lost.store(true, std::memory_order_release);
+			return false;
 		}
 
 		// N40: a second queue for the present side.  A drawable wait is a queue-wide
@@ -292,7 +294,11 @@ namespace mtl
 		m_present_queue = m_device->newMTL4CommandQueue();
 		if (!m_present_queue)
 		{
-			die("MTL4 present queue creation failed");
+			// L-15: a second queue is an optimisation, never a requirement.  Fall
+			// back to the RSX queue, where queue order already provides the
+			// ordering the present thread's event wait would have given.
+			rsx_log.error("Metal 4: MTL4 present queue creation failed; presenting on the RSX queue");
+			m_present_queue = m_queue;
 		}
 
 		// The L3 driver pipeline cache (HLD-07 §4.2).  The prefix carries the GPU,
@@ -385,7 +391,9 @@ namespace mtl
 		generation.compiler = m_device->newCompiler(descriptor, nullptr);
 		if (!generation.compiler)
 		{
-			die("MTL4 compiler creation failed");
+			rsx_log.error("Metal 4: MTL4 compiler creation failed");
+			m_lost.store(true, std::memory_order_release);
+			return false;
 		}
 
 		m_generations.push_back(generation);
@@ -398,7 +406,10 @@ namespace mtl
 		m_features.metal4_family = true;
 		m_features.compiler_ok = true;
 
-		import_guest_window();
+		if (!import_guest_window())
+		{
+			return false;
+		}
 
 #if MTL_DIAGNOSTICS
 		// TODO(excise): level 2; the session classifier.  The device and the archive
@@ -597,25 +608,108 @@ namespace mtl
 			return false;
 		}
 
+		// M-14: hand the serializer to the writer.  The path is fixed here, on the
+		// RSX thread, so the numbering follows the flush order; the destructive
+		// write itself no longer stalls a frame.
+		const std::string path = fmt::format("%s%s-%u.bin", m_archive_prefix, m_session_stamp, m_flush_index);
+
+		generation.flushed = true;
+		++m_flush_index;
+
+		flush_task task;
+		task.serializer = generation.serializer;
+		task.path = path;
+		generation.serializer = nullptr;
+
+		start_flush_worker();
+
+		{
+			std::lock_guard lock(m_flush_mutex);
+			m_flush_queue.push_back(std::move(task));
+		}
+
+		m_flush_wake.notify_one();
+		return true;
+	}
+
+	void device::start_flush_worker()
+	{
+		std::lock_guard lock(m_flush_mutex);
+
+		if (m_flush_worker.joinable())
+		{
+			return;
+		}
+
+		m_flush_stop = false;
+		m_flush_worker = std::thread([this]
+		{
+			for (;;)
+			{
+				flush_task task;
+
+				{
+					std::unique_lock lock(m_flush_mutex);
+					m_flush_wake.wait(lock, [this] { return m_flush_stop || !m_flush_queue.empty(); });
+
+					if (m_flush_queue.empty())
+					{
+						if (m_flush_stop)
+						{
+							return;
+						}
+
+						continue;
+					}
+
+					task = std::move(m_flush_queue.back());
+					m_flush_queue.pop_back();
+				}
+
+				run_flush_task(task);
+			}
+		});
+	}
+
+	void device::stop_flush_worker()
+	{
+		{
+			std::lock_guard lock(m_flush_mutex);
+			m_flush_stop = true;
+		}
+
+		m_flush_wake.notify_all();
+
+		if (m_flush_worker.joinable())
+		{
+			m_flush_worker.join();
+		}
+	}
+
+	void device::run_flush_task(flush_task& task)
+	{
+		if (!task.serializer)
+		{
+			return;
+		}
+
 		// TODO(excise): level 4; block timer.
 		MTL_PERF_SCOPE(4, "archive/flush");
 
-		// The flush builds URLs, strings and error objects on the RSX thread, which
-		// has no autorelease pool (L6).
+		// The flush builds URLs, strings and error objects; the worker has no
+		// autorelease pool of its own (L6).
 		NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
-
-		const std::string path = fmt::format("%s%s-%u.bin", m_archive_prefix, m_session_stamp, m_flush_index);
 
 		// N48: write beside the final name and rename only after the driver has
 		// closed the file.  A crash mid-write then leaves a `.tmp` the next boot
 		// deletes, not a truncated `.bin` it loads and rejects.
-		const std::string temporary = path + ".tmp";
+		const std::string temporary = task.path + ".tmp";
 
 		std::error_code error_code;
-		std::filesystem::create_directories(std::filesystem::path(path).parent_path(), error_code);
+		std::filesystem::create_directories(std::filesystem::path(task.path).parent_path(), error_code);
 
 		NS::Error* error = nullptr;
-		if (!generation.serializer->serializeAsArchiveAndFlushToURL(
+		if (!task.serializer->serializeAsArchiveAndFlushToURL(
 				NS::URL::fileURLWithPath(NS::String::string(temporary.c_str(), NS::UTF8StringEncoding)), &error))
 		{
 			// The flush is destructive, so a second call reports "nothing to
@@ -623,27 +717,26 @@ namespace mtl
 			rsx_log.error("Metal: the pipeline archive %s was not written: %s", temporary, archive_error_text(error));
 			std::filesystem::remove(temporary, error_code);
 			pool->release();
-			return false;
+			task.serializer->release();
+			return;
 		}
 
 		pool->release();
 
-		std::filesystem::rename(temporary, path, error_code);
+		std::filesystem::rename(temporary, task.path, error_code);
 
 		if (error_code)
 		{
-			rsx_log.error("Metal: the pipeline archive %s could not be moved into place: %s", path, error_code.message());
+			rsx_log.error("Metal: the pipeline archive %s could not be moved into place: %s", task.path, error_code.message());
 			std::filesystem::remove(temporary, error_code);
-			return false;
+			task.serializer->release();
+			return;
 		}
-
-		generation.flushed = true;
-		++m_flush_index;
 
 		// TODO(excise): level 2; the archive was written.
 		MTL_PROBE_LATCH(2, "session/archive written");
-		rsx_log.notice("Metal: pipeline archive written to %s", path);
-		return true;
+		rsx_log.notice("Metal: pipeline archive written to %s", task.path);
+		task.serializer->release();
 	}
 
 	void device::flush_pipeline_archive()
@@ -658,13 +751,38 @@ namespace mtl
 
 	void device::maybe_rotate_archive(u64 compiled_pipelines, bool jobs_idle)
 	{
-		if (!m_rotation_enabled || !jobs_idle || m_generations.empty())
+		if (!m_rotation_enabled || m_generations.empty())
 		{
 			return;
 		}
 
+		if (!jobs_idle)
+		{
+			// M-14: only a continuous idle window flushes the boot generation.
+			m_idle_since = {};
+			return;
+		}
+
+		const auto now = std::chrono::steady_clock::now();
+
+		if (!m_boot_archive_flushed)
+		{
+			if (m_idle_since == std::chrono::steady_clock::time_point{})
+			{
+				m_idle_since = now;
+			}
+			else if (now - m_idle_since >= std::chrono::seconds(5))
+			{
+				// Generation zero stays current: the interpreter and the fixed
+				// pipelines cached its pointer at init.  Flushing its serializer in
+				// place puts the boot storm on disk without swapping the compiler.
+				flush_generation(m_generations.front());
+				m_boot_archive_flushed = true;
+			}
+		}
+
 		const bool count_reached = compiled_pipelines >= m_pipelines_at_rotation + 256;
-		const bool time_reached = std::chrono::steady_clock::now() >= m_next_rotation;
+		const bool time_reached = now >= m_next_rotation;
 
 		if (!count_reached && !time_reached)
 		{
@@ -732,7 +850,7 @@ namespace mtl
 		}
 	}
 
-	void device::import_guest_window()
+	bool device::import_guest_window()
 	{
 		// HLD-02 §2.1.  Import the unprotected mirror, not the guest view: the no-copy
 		// import requires every page of the range writable (Metal returns nil otherwise),
@@ -746,10 +864,13 @@ namespace mtl
 		m_window.buffer = m_device->newBuffer(vm::g_sudo_addr, guest_address_space, MTL::ResourceStorageModeShared, nullptr);
 		if (!m_window.buffer)
 		{
-			die(fmt::format("guest memory import failed (%llu bytes)", guest_address_space));
+			rsx_log.error("Metal 4: guest memory import failed (%llu bytes)", guest_address_space);
+			m_lost.store(true, std::memory_order_release);
+			return false;
 		}
 
 		m_window.gpu_address = m_window.buffer->gpuAddress();
+		return true;
 	}
 
 	rsx::problem_severity device::memory_load_severity() const

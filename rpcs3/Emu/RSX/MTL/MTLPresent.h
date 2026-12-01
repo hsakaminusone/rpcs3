@@ -54,6 +54,12 @@ namespace mtl
 		MTL::Event* wait_event = nullptr;
 		u64 wait_value = 0;
 
+		// F-6: the RSX resource manager that owns the source backing and the flip
+		// temporaries.  The worker settles this manager's external fence with the
+		// present commit before it publishes the composition, so a release in
+		// flight waits for both timelines.  Null when the flip encoded nothing.
+		resource_manager* release_fence = nullptr;
+
 		// The diagnostics indices of the flip.  They are captured here because the
 		// flip increments them on the RSX thread and the composition reads them on
 		// the present thread.

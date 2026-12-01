@@ -31,6 +31,7 @@ namespace vk
 		using viewable_image_type     = vk::viewable_image*;
 
 		static constexpr bool requires_feedback_loop_copy = false;
+		static constexpr bool requires_page_aligned_protection = false;
 	};
 
 	class cached_texture_section : public rsx::cached_texture_section<vk::cached_texture_section, vk::texture_cache_traits>

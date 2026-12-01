@@ -49,6 +49,13 @@ if(HAS_MEMORY_BREAKPOINTS)
     target_compile_definitions(rpcs3_emu PRIVATE RPCS3_HAS_MEMORY_BREAKPOINTS)
 endif()
 
+# M-17: a clean A/B build turns the Metal 4 diagnostics off in one place.  The
+# instrumentation header maps this option onto its umbrella switch, which then
+# forces both families off.
+if(NOT RPCS3_METAL_DIAGNOSTICS)
+    target_compile_definitions(rpcs3_emu PRIVATE RPCS3_METAL_DIAGNOSTICS=0)
+endif()
+
 # For stdafx.h
 target_include_directories(rpcs3_emu
     PUBLIC

@@ -208,13 +208,36 @@ namespace mtl
 		// object created now.
 		void set_open_commit_value(u64 value) { m_open_commit_value = value; }
 
+		// F-6: a second fence for objects the present queue reads.  The RSX timeline
+		// alone cannot say when the present queue has finished a composition, and a
+		// release collected by an RSX commit that does not write the object would
+		// otherwise free it under the composition.
+		//
+		// `hold_external` marks the hand-over before the request is queued, so no
+		// release slips out between the queue push and the composition's commit.
+		// `settle_external` installs the present timeline value the composition
+		// signals; collection resumes only once both that event and the RSX
+		// timeline have reached their values.  A dropped request abandons its hold
+		// without a value, because nothing reads its resources.
+		void hold_external();
+		void settle_external(MTL::SharedEvent* event, u64 value);
+		void abandon_external();
+		bool external_fence_ready() const;
+
 		// Release every queued object whose stamp the completion timeline has
 		// reached.  Called by the recorder after a commit and at a frame begin.
+		// Nothing leaves while a present composition is queued or still running.
 		void collect_releases(u64 signaled_value);
 
 		void garbage_collect();
 
 	private:
+		// F-6's external fence.  The counters are read by the present thread's
+		// commit callback, so they are atomic; the event itself outlives both.
+		std::atomic<u32> m_external_holds{0};
+		std::atomic<MTL::SharedEvent*> m_external_event{nullptr};
+		std::atomic<u64> m_external_value{0};
+
 		// The heap span of one allocation, so a release returns it to its pool.  The
 		// block index is the pool's own list entry, which outlives the allocation.
 		struct allocation_span

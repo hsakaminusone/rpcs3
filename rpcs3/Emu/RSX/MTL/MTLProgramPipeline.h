@@ -145,6 +145,12 @@ namespace mtl
 		// Clear a latched library failure so a soft retry recompiles it (C27).
 		void reset_library_latch() const;
 
+		// M-19: a job holds its programs without owning them, because the program
+		// cache stores them by value.  The count turns a future eviction into a
+		// loud assertion instead of a use-after-free in a completion handler.
+		void add_job_ref() const { m_job_refs.fetch_add(1, std::memory_order_acq_rel); }
+		void release_job_ref() const { m_job_refs.fetch_sub(1, std::memory_order_acq_rel); }
+
 		// Create the library once.  One MTL4::Compiler per device (workaround
 		// W11).  `ensure_library` waits for an in-flight async compile, so the
 		// synchronous preload path remains correct after a draw submitted the same
@@ -159,6 +165,7 @@ namespace mtl
 		// creation must happen once (HLD-07 §4.3); the slot's own mutex serializes
 		// it and is not held across the compiler call.
 		mutable std::shared_ptr<library_slot> m_library_slot = std::make_shared<library_slot>();
+		mutable std::atomic<u32> m_job_refs{0};
 	};
 
 	// The vertex program also carries the constant relocation table that the
@@ -347,6 +354,25 @@ namespace mtl
 
 		struct job
 		{
+			job() = default;
+			job(const job&) = delete;
+			job& operator=(const job&) = delete;
+			job(job&&) = delete;
+			job& operator=(job&&) = delete;
+
+			~job()
+			{
+				if (vertex)
+				{
+					vertex->release_job_ref();
+				}
+
+				if (fragment)
+				{
+					fragment->release_job_ref();
+				}
+			}
+
 			key id;
 			const vertex_program* vertex = nullptr;
 			const fragment_program* fragment = nullptr;

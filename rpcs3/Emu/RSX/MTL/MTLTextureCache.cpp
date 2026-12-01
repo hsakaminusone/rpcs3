@@ -695,25 +695,49 @@ namespace mtl
 					target = readback_helper.get();
 				}
 			}
-			else if (cmd.get_blitter() &&
-				target->pixel_format() != MTL::PixelFormat::PixelFormatDepth32Float_Stencil8)
+			else if (cmd.get_blitter())
 			{
-				// N12: the depth image cannot be a colour attachment, so its scaled
-				// copy runs as a depth pass into a pooled image of the guest size.
-				// The combined format keeps the old refusal: that pass cannot write
-				// the stencil plane, and encoding zeros would corrupt it.
-				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
-					target->pixel_format(), readback_width, readback_height, false);
-				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
-				MTL::Texture* image = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
-				descriptor->release();
+				// N12/F-4: the depth image cannot be a colour attachment, so its
+				// scaled copy runs as a depth pass into a pooled image of the guest
+				// size.  A combined format also needs the source's stencil view, which
+				// the pass exports to the destination stencil attachment.
+				const bool combined = target->pixel_format() == MTL::PixelFormat::PixelFormatDepth32Float_Stencil8;
+				MTL::Texture* stencil_source = nullptr;
 
-				if (image)
+				if (combined && context == rsx::texture_upload_context::framebuffer_storage)
 				{
-					readback_helper = std::make_unique<texture>(&cmd.resources());
-					readback_helper->assign(image);
-					cmd.get_blitter()->scale_depth_image(cmd, target->value(), image);
-					target = readback_helper.get();
+					if (auto* surf = static_cast<surface*>(vram_texture); surf && surf->stencil_view())
+					{
+						stencil_source = surf->stencil_view()->value();
+					}
+				}
+
+				if (!combined || stencil_source)
+				{
+					MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
+						target->pixel_format(), readback_width, readback_height, false);
+					descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+					MTL::Texture* image = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
+					descriptor->release();
+
+					if (image)
+					{
+						readback_helper = std::make_unique<texture>(&cmd.resources());
+						readback_helper->assign(image);
+
+						if (cmd.get_blitter()->scale_depth_image(cmd, target->value(), image, stencil_source))
+						{
+							target = readback_helper.get();
+						}
+						else
+						{
+							readback_helper.reset();
+						}
+					}
+				}
+				else
+				{
+					rsx_log.error("Metal 4: a combined depth read-back has no stencil view to scale");
 				}
 			}
 			else
@@ -739,10 +763,35 @@ namespace mtl
 
 		const texture_readback_region region = get_texture_readback_region(
 			readback_width, readback_height, rsx_pitch, block_size, compressed, transfer_offset, transfer_tail);
-		const u32 transfer_width = region.width;
-		const u32 transfer_height = region.height;
-		const u32 transfer_x = region.x;
-		const u32 transfer_y = region.y;
+		u32 transfer_width = region.width;
+		u32 transfer_height = region.height;
+		u32 transfer_x = region.x;
+		u32 transfer_y = region.y;
+
+		// F-4: a host image that is smaller than the guest grid (an unscaled
+		// temporary, a declined depth scale, a failed allocation) must not be read
+		// past its extent: copyFromTexture is undefined outside the texture.  Clamp
+		// the rectangle and zero the staging rows below, so the guest sees a safe
+		// partial copy instead of an API violation.
+		{
+			const u32 source_width = static_cast<u32>(target->width());
+			const u32 source_height = static_cast<u32>(target->height());
+			const u32 clamped_x = std::min(transfer_x, source_width);
+			const u32 clamped_y = std::min(transfer_y, source_height);
+			const u32 clamped_w = std::min(transfer_width, source_width - clamped_x);
+			const u32 clamped_h = std::min(transfer_height, source_height - clamped_y);
+
+			if (clamped_x != transfer_x || clamped_y != transfer_y ||
+				clamped_w != transfer_width || clamped_h != transfer_height)
+			{
+				rsx_log.warning("Metal 4: read-back rectangle %ux%u at %u,%u exceeds the %ux%u host image; clamping",
+					transfer_width, transfer_height, transfer_x, transfer_y, source_width, source_height);
+				transfer_x = clamped_x;
+				transfer_y = clamped_y;
+				transfer_width = clamped_w;
+				transfer_height = clamped_h;
+			}
+		}
 
 		// A trimmed region can be empty: the section's confirmed range may not
 		// intersect the rectangle at all.  There is nothing to copy to guest memory,
@@ -784,6 +833,20 @@ namespace mtl
 		// The staging buffer keeps the guest row pitch, so the base imp_flush is a
 		// straight memcpy (texture_cache_utils.h:1612).
 		const u32 dst_offset = region.byte_offset;
+
+		// F-4: zero the rows this copy owns before it writes them.  A clamped copy
+		// leaves the right-hand columns (and any short rows) at a defined value
+		// rather than at whatever the pooled staging buffer held.
+		if (void* staging = m_staging->value()->contents())
+		{
+			const u64 length = m_staging->value()->length();
+
+			if (dst_offset < length)
+			{
+				std::memset(static_cast<u8*>(staging) + dst_offset, 0,
+					std::min<u64>(static_cast<u64>(rsx_pitch) * transfer_height, length - dst_offset));
+			}
+		}
 
 		MTL::Texture* source = target->value();
 		const MTL::PixelFormat format = source->pixelFormat();
@@ -1207,6 +1270,7 @@ namespace mtl
 					static_cast<s32>(slice.dst_x + slice.dst_w), static_cast<s32>(slice.dst_y + slice.dst_h)};
 				dst_region.level = slice.level;
 				dst_region.slice = static_cast<u32>(dst_slice);
+				dst_region.z = static_cast<u32>(dst_z);
 				dst_region.depth = is_depth_format(dst_format);
 				dst_region.depth_format = depth_format_of(dst_image, dst_format);
 
@@ -1217,7 +1281,11 @@ namespace mtl
 				// region is skipped rather than used as if it were converted.
 				if (!cmd.copy_typeless(cmd, src_region, dst_region))
 				{
-					if (src_texel && dst_texel && !is_depth_format(src_format) && !is_depth_format(dst_format))
+					// M-5(a): a resample preserves neither the format nor the bit
+					// pattern, so it is only a recovery for two images of the same
+					// format class.  A cross-class replacement changes the data.
+					if (src_texel && dst_texel && !is_depth_format(src_format) && !is_depth_format(dst_format) &&
+						slice.src->format_class() == dst_image->format_class())
 					{
 						m_blitter.scale_image(cmd, slice.src->value(), dst_image->value(),
 							areai{ static_cast<s32>(src_x), static_cast<s32>(src_y),
@@ -1229,8 +1297,19 @@ namespace mtl
 					}
 					else
 					{
-						rsx_log.error("Metal 4: a texture typeless copy between formats %u and %u was refused",
-							static_cast<u32>(src_format), static_cast<u32>(dst_format));
+						// M-5(b): the pooled temporary still holds its previous user's
+						// pixels.  Clearing the destination is defined and keeps the
+						// stale image from being sampled as if it were the conversion.
+						clear_texture(cmd, dst_image, dst_image->get_guest_format(),
+							static_cast<u8>(slice.level), 1);
+
+						const u64 refusal_key = (static_cast<u64>(src_format) << 32) | static_cast<u32>(dst_format);
+
+						if (m_scale_refusals.insert(refusal_key).second)
+						{
+							rsx_log.error("Metal 4: a texture typeless copy between formats %u and %u was refused",
+								static_cast<u32>(src_format), static_cast<u32>(dst_format));
+						}
 					}
 				}
 				continue;
@@ -1262,6 +1341,44 @@ namespace mtl
 				// attachment, so a resample of it has no route here.
 				rsx_log.error("Metal 4: scaled texture copy of format %u is not supported",
 					static_cast<u32>(src_format));
+				continue;
+			}
+
+			if (is_depth_format(src_format))
+			{
+				// M-5(f): a depth image cannot be a colour attachment, so the
+				// resample runs as the depth pass.  That pass scales two whole
+				// images, so only a region that covers both is exact.
+				MTL::Texture* source_image = slice.src->value();
+				MTL::Texture* target_image = dst_image->value();
+				const bool covers =
+					src_x == 0 && src_y == 0 &&
+					slice.dst_x == 0 && slice.dst_y == 0 &&
+					static_cast<u32>(src_x + src_w) == source_image->width() &&
+					static_cast<u32>(src_y + src_h) == source_image->height() &&
+					static_cast<u32>(slice.dst_x + slice.dst_w) == target_image->width() &&
+					static_cast<u32>(slice.dst_y + slice.dst_h) == target_image->height();
+
+				MTL::Texture* stencil = nullptr;
+
+				if (auto* source_surface = dynamic_cast<surface*>(slice.src))
+				{
+					if (texture* view = source_surface->stencil_view())
+					{
+						stencil = view->value();
+					}
+				}
+
+				const bool combined = target_image->pixelFormat() == MTL::PixelFormat::PixelFormatDepth32Float_Stencil8;
+
+				if (!covers || combined != (stencil != nullptr) ||
+					!m_blitter.scale_depth_image(cmd, source_image, target_image, stencil))
+				{
+					rsx_log.error("Metal 4: scaled texture copy of depth format %u was declined",
+						static_cast<u32>(src_format));
+				}
+
+				encoder = nullptr;
 				continue;
 			}
 
@@ -1363,7 +1480,7 @@ namespace mtl
 
 			if (srgb_format != MTL::PixelFormat::PixelFormatInvalid && srgb_format != image->pixel_format())
 			{
-				if (texture* view = image->get_format_view(srgb_format))
+				if (texture* view = image->get_format_view(srgb_format); view && view->value())
 				{
 					image = view;
 					desc->format_ex.texel_remap_control &= ~rsx::texture_control_bits::GAMMA_CTRL_MASK;

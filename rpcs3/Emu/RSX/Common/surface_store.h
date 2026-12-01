@@ -1306,7 +1306,8 @@ namespace rsx
 			u32 required_height,
 			u32 required_pitch,
 			u8 required_bpp,
-			rsx::surface_access access)
+			rsx::surface_access access,
+			bool synchronise = true)
 		{
 			rsx::simple_array<surface_overlap_info> result;
 			rsx::simple_array<utils::pair<u32, bool>> dirty;
@@ -1399,11 +1400,16 @@ namespace rsx
 					// We need to track if this surface is reloaded from CPU during this next step.
 					const bool needs_reload = surface->needs_cpu_upload();
 
-					// Delay this as much as possible to avoid side-effects of spamming barrier
-					if (surface->memory_barrier(cmd, access); !surface->test())
+					// Delay this as much as possible to avoid side-effects of spamming barrier.
+					// A diagnostics-only caller passes synchronise = false: the scan must
+					// not flush or invalidate a surface (M-17).
+					if (synchronise)
 					{
-						dirty.emplace_back(range.start, is_depth);
-						continue;
+						if (surface->memory_barrier(cmd, access); !surface->test())
+						{
+							dirty.emplace_back(range.start, is_depth);
+							continue;
+						}
 					}
 
 					surface_overlap_info info;

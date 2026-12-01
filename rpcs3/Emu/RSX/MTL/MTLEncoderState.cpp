@@ -64,9 +64,10 @@ namespace mtl
 
 		state.depth_stencil = capture_depth_stencil_state(ctx.draw_state.depth_stencil);
 
-		// N47: a guest z24s8 float target is the one the backend stores as
-		// Depth32Float_Stencil8 whose bias unit is an ulp.
-		state.depth_bias_float_target = ctx.fb.layout.depth_format == rsx::surface_depth_format2::z24s8_float;
+		// N47/M-13: the fixed-point z24s8 guest format has a constant bias unit,
+		// while the backend stores it as Depth32Float_Stencil8 whose bias unit is
+		// an ulp.  That is the format the compat scale exists for.
+		state.depth_bias_guest_fixed = ctx.fb.layout.depth_format == rsx::surface_depth_format2::z24s8_uint;
 
 		return state;
 	}
@@ -100,11 +101,11 @@ namespace mtl
 		// primitive's maximum depth rather than D24's constant step, so a title that
 		// z-fights can scale the guest factor here (D3).
 		//
-		// N47: only the constant term has a different unit, and only on a
-		// float-backed z24s8 target.  Scaling the slope factor as well, or scaling
+		// N47/M-13: only the constant term has a different unit, and only on the
+		// fixed-point guest target.  Scaling the slope factor as well, or scaling
 		// for a target the setting does not describe, changed offsets on every
 		// format (GLDraw.cpp:263-279, VKDraw.cpp:222-236).
-		const f32 bias_scale = state.depth_bias_float_target ? g_cfg.video.metal_depth_bias_scale.get() : 1.0f;
+		const f32 bias_scale = state.depth_bias_guest_fixed ? g_cfg.video.metal_depth_bias_scale.get() : 1.0f;
 		encoder->setDepthBias(state.depth_bias * bias_scale, state.depth_slope_scale, 0.0f);
 
 		encoder->setStencilReferenceValues(state.stencil_front, state.stencil_back);

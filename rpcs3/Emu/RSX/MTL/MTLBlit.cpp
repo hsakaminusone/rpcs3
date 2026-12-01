@@ -27,6 +27,7 @@ namespace mtl
 		// the shader and this file cannot drift apart.
 		constexpr u32 blit_values_slot = 0;
 		constexpr u32 blit_source_slot = 0;
+		constexpr u32 blit_stencil_slot = 1;
 		constexpr u32 blit_sampler_slot = 0;
 
 		// One triangle over the clip square, so no vertex buffer is bound.  `corner`
@@ -82,6 +83,29 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
     out.depth = source.read(coord);
     return out;
 }
+
+// The combined z24s8 read-back scales both planes in one pass: the depth
+// attachment carries the depth and the stencil attachment exports the source
+// stencil view.  Apple GPUs from A13/M1 onward support stencil export.
+struct blit_depth_stencil_output
+{
+    float depth [[depth(any)]];
+    uint stencil [[stencil]];
+};
+
+fragment blit_depth_stencil_output blit_depth_stencil_fragment(
+    depth2d<float, access::read> source [[texture(BLIT_SOURCE_SLOT)]],
+    texture2d<uint, access::read> source_stencil [[texture(BLIT_STENCIL_SLOT)]],
+    constant blit_values& values [[buffer(BLIT_VALUES_SLOT)]],
+    float4 position [[position]])
+{
+    const uint2 limit = uint2(source.get_width() - 1, source.get_height() - 1);
+    const uint2 coord = min(uint2(position.xy * values.src_uv.zw), limit);
+    blit_depth_stencil_output out;
+    out.depth = source.read(coord);
+    out.stencil = source_stencil.read(coord).x;
+    return out;
+}
 )";
 
 		std::string build_blit_source()
@@ -101,6 +125,7 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 
 			replace("BLIT_VALUES_SLOT", blit_values_slot);
 			replace("BLIT_SOURCE_SLOT", blit_source_slot);
+			replace("BLIT_STENCIL_SLOT", blit_stencil_slot);
 			replace("BLIT_SAMPLER_SLOT", blit_sampler_slot);
 			return source;
 		}
@@ -143,6 +168,12 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 		depth_write.depth_compare = rsx::comparison_function::always;
 		depth_write.depth_write = true;
 		m_depth_write = create_depth_stencil_state(m_device, depth_write);
+
+		// The combined variant also exports [[stencil]], which a replace stores.
+		depth_write.front = { rsx::comparison_function::always, rsx::stencil_op::keep,
+			rsx::stencil_op::keep, rsx::stencil_op::replace, 0xff, 0xff };
+		depth_write.back = depth_write.front;
+		m_depth_stencil_write = create_depth_stencil_state(m_device, depth_write);
 
 		// A scaled copy must not blend in texels outside the source rectangle, so
 		// both filters clamp.  The mip filter is off: the source of a transfer is a
@@ -200,6 +231,12 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 		}
 
 		m_depth_pipelines.clear();
+
+		if (m_depth_stencil_write)
+		{
+			m_depth_stencil_write->release();
+			m_depth_stencil_write = nullptr;
+		}
 
 		if (m_depth_write)
 		{
@@ -288,9 +325,9 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 		return state;
 	}
 
-	MTL::RenderPipelineState* blit_pass::depth_pipeline(MTL::PixelFormat depth_format)
+	MTL::RenderPipelineState* blit_pass::depth_pipeline(MTL::PixelFormat depth_format, bool with_stencil)
 	{
-		const u64 key = static_cast<u64>(depth_format);
+		const u64 key = static_cast<u64>(depth_format) | (with_stencil ? (1ull << 63) : 0ull);
 
 		if (const auto it = m_depth_pipelines.find(key); it != m_depth_pipelines.end())
 		{
@@ -303,7 +340,8 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 
 		MTL4::LibraryFunctionDescriptor* fragment_function = MTL4::LibraryFunctionDescriptor::alloc()->init();
 		fragment_function->setLibrary(m_library);
-		fragment_function->setName(NS::String::string("blit_depth_fragment", NS::UTF8StringEncoding));
+		fragment_function->setName(NS::String::string(
+			with_stencil ? "blit_depth_stencil_fragment" : "blit_depth_fragment", NS::UTF8StringEncoding));
 
 		MTL4::RenderPipelineDescriptor* descriptor = MTL4::RenderPipelineDescriptor::alloc()->init();
 		descriptor->setVertexFunctionDescriptor(vertex_function);
@@ -330,20 +368,23 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 		return state;
 	}
 
-	void blit_pass::scale_depth_image(command_recorder& cmd, MTL::GPUAddress values,
-		MTL::Texture* src, MTL::Texture* dst)
+	bool blit_pass::scale_depth_image(command_recorder& cmd, MTL::GPUAddress values,
+		MTL::Texture* src, MTL::Texture* dst, MTL::Texture* src_stencil)
 	{
 		if (!m_library || !m_depth_write || !src || !dst || !values)
 		{
-			return;
+			return false;
 		}
 
 		const MTL::PixelFormat format = dst->pixelFormat();
+		const bool combined = format == MTL::PixelFormat::PixelFormatDepth32Float_Stencil8;
 
-		if (format == MTL::PixelFormat::PixelFormatDepth32Float_Stencil8)
+		// A combined destination needs the source's stencil view; without it the
+		// depth pass would export an undefined stencil plane.
+		if (combined != (src_stencil != nullptr))
 		{
-			rsx_log.error("Metal 4: scaled depth blit declined a combined depth/stencil image");
-			return;
+			rsx_log.error("Metal 4: scaled depth blit needs a stencil view exactly for a combined image");
+			return false;
 		}
 
 		if (src->sampleCount() != 1 || dst->sampleCount() != 1 ||
@@ -351,15 +392,16 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 			src->textureType() != MTL::TextureType2D || dst->textureType() != MTL::TextureType2D)
 		{
 			rsx_log.error("Metal 4: scaled depth blit declined an image pair it cannot address");
-			return;
+			return false;
 		}
 
-		MTL::RenderPipelineState* state = depth_pipeline(format);
-		MTL4::ArgumentTable* table = cmd.blit_table();
+		MTL::DepthStencilState* const state_write = combined ? m_depth_stencil_write : m_depth_write;
+		MTL::RenderPipelineState* const state = depth_pipeline(format, combined);
+		MTL4::ArgumentTable* const table = cmd.blit_table();
 
-		if (!state || !table)
+		if (!state_write || !state || !table)
 		{
-			return;
+			return false;
 		}
 
 		MTL4::RenderPassDescriptor* descriptor = MTL4::RenderPassDescriptor::alloc()->init();
@@ -371,23 +413,38 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 		depth->setLoadAction(MTL::LoadActionDontCare);
 		depth->setStoreAction(MTL::StoreActionStore);
 
+		if (combined)
+		{
+			MTL::RenderPassStencilAttachmentDescriptor* stencil = descriptor->stencilAttachment();
+			stencil->setTexture(dst);
+			stencil->setLoadAction(MTL::LoadActionDontCare);
+			stencil->setStoreAction(MTL::StoreActionStore);
+		}
+
 		MTL4::RenderCommandEncoder* encoder = cmd.open_pass(descriptor);
 		descriptor->release();
 
 		if (!encoder)
 		{
-			return;
+			return false;
 		}
 
 		table->setTexture(src->gpuResourceID(), blit_source_slot);
+
+		if (combined)
+		{
+			table->setTexture(src_stencil->gpuResourceID(), blit_stencil_slot);
+		}
+
 		table->setAddress(values, blit_values_slot);
 		encoder->setRenderPipelineState(state);
 		encoder->setArgumentTable(table, MTL::RenderStageVertex);
 		encoder->setArgumentTable(table, MTL::RenderStageFragment);
-		encoder->setDepthStencilState(m_depth_write);
+		encoder->setDepthStencilState(state_write);
 		encoder->setCullMode(MTL::CullModeNone);
 		encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
 		encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
+		return true;
 	}
 
 	void blit_pass::scale_image(command_recorder& cmd, MTL::GPUAddress values,
@@ -669,11 +726,12 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 		m_pass->scale_image(cmd, values, src, dst, dst_area, interpolate, level, slice, depth_plane);
 	}
 
-	void blitter::scale_depth_image(command_recorder& cmd, MTL::Texture* src, MTL::Texture* dst) const
+	bool blitter::scale_depth_image(command_recorder& cmd, MTL::Texture* src, MTL::Texture* dst,
+		MTL::Texture* src_stencil) const
 	{
 		if (!m_pass || !m_constants || !src || !dst)
 		{
-			return;
+			return false;
 		}
 
 		// src_uv.zw is the read step: one destination texel maps to this many
@@ -685,10 +743,10 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
 		if (!values)
 		{
 			rsx_log.error("Metal 4: depth blit value ring exhausted");
-			return;
+			return false;
 		}
 
-		m_pass->scale_depth_image(cmd, values, src, dst);
+		return m_pass->scale_depth_image(cmd, values, src, dst, src_stencil);
 	}
 
 	void blitter::scale_image(command_recorder& cmd, texture* src, texture* dst,

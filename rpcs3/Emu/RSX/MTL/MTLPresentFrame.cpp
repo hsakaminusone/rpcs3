@@ -365,8 +365,19 @@ namespace mtl
 							const u32 average_w = target->width();
 							const u32 average_h = target->height();
 
+							// M-8: a packed 16-bit format cannot be a shader-write target, so
+							// the average lands in RGBA8 and the output pass samples that.
+							// The packed bits are decoded to float by the read, so the stored
+							// colour is unchanged; only the container differs.
+							MTL::PixelFormat average_format = image->pixelFormat();
+
+							if (get_packed_word_layout(average_format) != packed_word_layout::none)
+							{
+								average_format = MTL::PixelFormat::PixelFormatRGBA8Unorm;
+							}
+
 							if (!average || average->width() != average_w || average->height() != average_h ||
-								average->pixelFormat() != image->pixelFormat())
+								average->pixelFormat() != average_format)
 							{
 								if (average)
 								{
@@ -376,7 +387,7 @@ namespace mtl
 
 								MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
 								descriptor->setTextureType(MTL::TextureType2D);
-								descriptor->setPixelFormat(image->pixelFormat());
+								descriptor->setPixelFormat(average_format);
 								descriptor->setWidth(average_w);
 								descriptor->setHeight(average_h);
 								descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
@@ -611,6 +622,7 @@ namespace mtl
 		++mtl::diagnostic_present_index;
 #endif
 
+		// TODO(excise): level 1; the GPUTrace capture window of this flip.
 		mtl::capture_begin_frame(m_present_frame_count, m_device->dev(), m_device->queue());
 
 		// §8.6: the device's memory budget is checked periodically, before any pass
@@ -635,7 +647,11 @@ namespace mtl
 			{
 				mtl::stats::get().memory_pressure_events.fetch_add(1, std::memory_order_relaxed);
 
-				m_frame_resources->textures.handle_memory_pressure(severity);
+				if (m_frame_resources->textures.handle_memory_pressure(severity))
+				{
+					// The cache dropped host copies a unit may still have resolved.
+					invalidate_samplers();
+				}
 
 				if (severity >= rsx::problem_severity::fatal)
 				{
@@ -645,10 +661,14 @@ namespace mtl
 					if (m_frame_resources->textures.evict_unused({}))
 					{
 						mtl::stats::get().section_evictions.fetch_add(1, std::memory_order_relaxed);
+						invalidate_samplers();
 					}
 				}
 
-				m_frame_resources->cache.handle_memory_pressure(m_frame_resources->recorder, severity);
+				if (m_frame_resources->cache.handle_memory_pressure(m_frame_resources->recorder, severity))
+				{
+					invalidate_samplers();
+				}
 			}
 		}
 
@@ -1124,7 +1144,7 @@ namespace mtl
 				mtl::stats& counters = mtl::stats::get();
 				rsx_log.notice("Metal 4 stats: renders %llu, computes %llu, commits %llu, waits %llu (%llu us), restarts %llu, "
 							   "ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B, readback %llu B, "
-							   "pressure %llu evictions %llu, allocated %llu B",
+							   "pressure %llu evictions %llu, freed surfaces %llu, allocated %llu B",
 					static_cast<unsigned long long>(counters.render_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.compute_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.commits.load(std::memory_order_relaxed)),
@@ -1140,6 +1160,7 @@ namespace mtl
 					static_cast<unsigned long long>(counters.readback_bytes.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.memory_pressure_events.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.section_evictions.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.surfaces_freed.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(m_device->dev()->currentAllocatedSize()));
 			}
 		}
@@ -1185,10 +1206,13 @@ namespace mtl
 
 		// R6: the composition runs on the present thread, but the overlay manager
 		// and the texture cache are the RSX thread's, and the composition reads
-		// both.  The flip therefore waits for the frame it just handed over, which
-		// is a wait for its own composition and never for a drawable: the acquire
-		// that can block is the present thread's, and the presenter already fetches
-		// drawables ahead on its own thread.
+		// both.  The flip therefore waits for the frame it just handed over.
+		//
+		// It is a wait for the composition to be committed, not executed: the
+		// completion counter advances right after the present queue submit.  GPU
+		// execution is ordered by the present→RSX wait in open_frame and by the
+		// external release fence, so a flipped frame's resources stay alive while
+		// the composition runs even though the CPU has moved on.
 		if (m_present_thread)
 		{
 			std::unique_lock lock(m_present_mutex);
@@ -1196,15 +1220,33 @@ namespace mtl
 			// the idle test counts it with the completed ones; otherwise the first
 			// drop would make this wait unsatisfiable and stall the RSX thread for
 			// good.
-			m_present_idle.wait(lock, [this]
+			const bool composed = m_present_idle.wait_for(lock, std::chrono::seconds(2), [this]
 			{
 				return m_present_completed.load(std::memory_order_acquire) +
 					m_present_dropped.load(std::memory_order_relaxed) >= m_present_queued;
 			});
+
+			if (!composed)
+			{
+				// L-20: the composition has not committed after two seconds.  The
+				// present side may be stuck on the drawable, and the RSX thread must
+				// not wait forever.  Escalate to device loss so the core stops the
+				// session instead of hanging; the flip returns without touching the
+				// resources its composition may still read.
+				rsx_log.error("Metal 4: the present composition did not commit within 2 s; marking the device lost");
+
+				if (m_device)
+				{
+					m_device->lost_flag().store(true, std::memory_order_release);
+				}
+
+				return false;
+			}
 		}
 
 		// R3-35: the capture stops after the composition it is meant to include.
 		// Ending it before the wait below cut the compose out of the capture.
+		// TODO(excise): level 1; end the GPUTrace capture window of this flip.
 		mtl::capture_end_frame(m_present_frame_count);
 
 		// The overlays the frame retired lose their temporary images here, and the
@@ -1227,6 +1269,17 @@ namespace mtl
 			// The cache retires the temporary subresources and the predictor state of
 			// the frame that just ended (GLPresent.cpp:535).
 			resources.textures.on_frame_end();
+
+			// M-1: drop invalidated surfaces whose last GPU user finished and that
+			// have been unused for a few frames, then let the store trim itself
+			// under pressure.  Vulkan trims every flip (VKPresent.cpp:199); without
+			// this the list only ever grows.
+			resources.cache.trim(resources.recorder, rsx::problem_severity::moderate);
+
+			// trim_sections and purge_unreleased_sections can destroy the image a
+			// unit resolved before the flip; the unit's registers did not change, so
+			// its next draw would bind the destroyed image (VKPresent.cpp:204).
+			invalidate_samplers();
 		}
 
 #if MTL_DEBUG_LOGS
@@ -1295,6 +1348,14 @@ namespace mtl
 			if (!m_present_space.wait_for(lock, present_back_pressure_timeout,
 				[this] { return m_present_quit || m_present_queue.size() < 2; }))
 			{
+				// The dropped composition never reads its source, so its fence hold is
+				// abandoned without a value; leaving it held would stall releases.
+				if (mtl::present_request* const dropped = m_present_queue.front().get();
+					dropped && dropped->release_fence)
+				{
+					dropped->release_fence->abandon_external();
+				}
+
 				m_present_queue.pop_front();
 				m_present_dropped.fetch_add(1, std::memory_order_relaxed);
 				// The dropped request will never be composed, so a flip already waiting
@@ -1310,6 +1371,14 @@ namespace mtl
 						static_cast<unsigned long long>(present_back_pressure_timeout.count()));
 				}
 				// EXCISE-END present-drop-notice
+			}
+
+			// F-6: hold the frame's releases from the moment the request is queued.
+			// The composition settles the hold with its own timeline value.
+			if (m_frame_resources)
+			{
+				request.release_fence = &m_frame_resources->resources;
+				request.release_fence->hold_external();
 			}
 
 			m_present_queue.push_back(std::make_unique<mtl::present_request>(std::move(request)));
@@ -1353,6 +1422,26 @@ namespace mtl
 				// wrapping the call in a handler the build does not have.  A
 				// composition that faults is a crash, which no catch could recover.
 				present_compose(*request);
+
+				// F-6: publish the present queue's timeline value once the composition
+				// is committed, so the RSX queue can wait on it before it reuses a
+				// resource the composition reads.
+				if (m_present_resources)
+				{
+					m_present_gpu_value.store(m_present_resources->recorder.last_committed_value(),
+						std::memory_order_release);
+
+					if (request->release_fence)
+					{
+						request->release_fence->settle_external(
+							m_present_resources->recorder.completion_event(),
+							m_present_resources->recorder.last_committed_value());
+					}
+				}
+				else if (request->release_fence)
+				{
+					request->release_fence->abandon_external();
+				}
 
 				pool->release();
 
@@ -1409,7 +1498,9 @@ namespace mtl
 
 		// The diagnostics indices of this flip, which the composition reads
 		// instead of the RSX thread's counters.
+		// TODO(excise): level 5; the flip indices the dump lines below carry.
 		[[maybe_unused]] const u64 diagnostic_present_index = request.present_index;
+		// TODO(excise): level 5; the frame index the dump lines below carry.
 		[[maybe_unused]] const u64 diagnostic_frame_index = request.frame_index;
 
 		// N40: the composition may run on its own queue, where queue order alone

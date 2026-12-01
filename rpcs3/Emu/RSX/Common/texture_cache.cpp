@@ -47,7 +47,7 @@ namespace rsx
 		ensure(locked_range.is_page_range());
 	}
 
-	void buffered_section::reset(const address_range32& memory_range)
+	void buffered_section::reset(const address_range32& memory_range, bool requires_page_aligned_protection)
 	{
 		ensure(memory_range.valid() && locked == false);
 
@@ -65,9 +65,10 @@ namespace rsx
 		// typical 4 KB guest unit share its host page with a neighbour.  On a 4 KB
 		// host page most read-only sections would otherwise move to hash
 		// protection, which is a full-range hash per lookup on every backend
-		// (R3-7).  Gate it on the page size the workaround is for.
+		// (R3-7).  M-16: the Metal texture-cache traits own the condition, so a
+		// Vulkan or GL backend on the same host keeps the upstream strategy.
 		if (memory_range.length() < min_lockable_data_size ||
-			(utils::get_page_size() > 4096 && !covers_host_pages(memory_range)))
+			(requires_page_aligned_protection && !covers_host_pages(memory_range)))
 		{
 			protection_strat = section_protection_strategy::hash;
 			mem_hash = 0;

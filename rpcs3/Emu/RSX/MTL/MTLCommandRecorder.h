@@ -91,7 +91,7 @@ namespace mtl
 		// TODO(excise): level 4; the CPU commit time used by the feedback timings.
 		// It is written on the RSX thread and read on the driver's feedback
 		// callback thread, so it is atomic like the generation beside it.
-		std::atomic<f64> debug_commit_time{0.0};
+		std::atomic<f64> diagnostic_commit_time{0.0};
 	};
 
 	// The command recorder (HLD-01 C4, HLD-04 §3.1).  It is the single chokepoint
@@ -234,6 +234,10 @@ namespace mtl
 			areai rect{};
 			u32 level = 0;
 			u32 slice = 0;
+			// The texel coordinate inside a 3D image.  A texture-cache copy can
+			// target a depth slice above zero, so the destination origin needs it
+			// (M-5).
+			u32 z = 0;
 			bool depth = false;
 			rsx::surface_depth_format2 depth_format = rsx::surface_depth_format2::z24s8_uint;
 		};
@@ -420,14 +424,14 @@ namespace mtl
 			u32 pad1;
 		};
 
-					enum class resolve_kind : u32
-			{
-				resolve_color,
-				present_average,
-				// N16: a single-sample colour render pass.  The packed 16-bit formats
-				// are render targets but not shader-writable textures, so their resolve
-				// cannot run as a compute kernel.
-				resolve_color_render,
+		enum class resolve_kind : u32
+		{
+			resolve_color,
+			present_average,
+			// N16: a single-sample colour render pass.  The packed 16-bit formats
+			// are render targets but not shader-writable textures, so their resolve
+			// cannot run as a compute kernel.
+			resolve_color_render,
 			unresolve_color,
 			resolve_depth,
 			resolve_depth_stencil,
@@ -439,6 +443,9 @@ namespace mtl
 		MTL::ComputePipelineState* resolve_compute_pipeline(resolve_kind kind);
 
 		MTL::Device* m_device = nullptr;
+		// L-16: the task options carry the archive serializer, so pipelines built
+		// through this recorder are archived like the draw pipelines.
+		MTL4::CompilerTaskOptions* m_task_options = nullptr;
 		MTL4::CommandQueue* m_queue = nullptr;
 		MTL4::Compiler* m_compiler = nullptr;
 		resource_manager* m_resources = nullptr;

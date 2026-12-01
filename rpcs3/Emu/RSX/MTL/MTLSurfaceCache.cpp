@@ -2,6 +2,8 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+#include "MTLStats.h"
+
 namespace mtl
 {
 	namespace
@@ -311,6 +313,45 @@ namespace mtl
 	}
 
 	template surface_cache_traits::buffer_object_storage_type surface_cache_traits::merge_bo_list<0x400000>(command_list_type, const std::vector<buffer_object_type>&);
+
+	void surface_cache::trim(command_recorder& cmd, rsx::problem_severity severity)
+	{
+		// A present composition that is still queued or running reads surfaces this
+		// store owns, so a trim waits for the external fence (F-6).
+		if (!cmd.resources().external_fence_ready())
+		{
+			return;
+		}
+
+		// Three completed frames of disuse: the slot guard alone would let a surface
+		// go the instant its own commit finished, while a later, still-recording
+		// frame can still reference it through a bind group the cache handed out.
+		constexpr u64 trim_age = 3;
+		const u64 current_frame = cmd.resources().frame_serial();
+		u64 freed = 0;
+
+		for (auto it = invalidated_resources.begin(); it != invalidated_resources.end();)
+		{
+			surface* const candidate = it->get();
+
+			if (candidate->has_refs() || !candidate->is_reusable_now() ||
+				current_frame < candidate->frame_tag + trim_age)
+			{
+				++it;
+				continue;
+			}
+
+			it = invalidated_resources.erase(it);
+			++freed;
+		}
+
+		if (freed)
+		{
+			stats::get().surfaces_freed.fetch_add(freed, std::memory_order_relaxed);
+		}
+
+		run_cleanup_internal(cmd, severity, 300, [](command_recorder&) {});
+	}
 }
 
 #endif // RSX_ENABLE_METAL4

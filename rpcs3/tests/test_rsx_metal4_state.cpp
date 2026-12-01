@@ -465,7 +465,11 @@ TEST(MTLPassSchedulerLifetime, CyclicReferenceQueuesOneTextureBarrier)
 	cache.insert_texture_barrier(recorder, nullptr, true);
 	cache.insert_texture_barrier(recorder, nullptr, false);
 
+	// TODO(excise): level 1; the counter is a dev-only observation of the same
+	// production request path.
+#if MTL_DEBUG_LOGS
 	EXPECT_EQ(cache.diagnostic_texture_barriers, 2u);
+#endif
 	EXPECT_TRUE(cache.consume_texture_barrier_request());
 	EXPECT_FALSE(cache.consume_texture_barrier_request());
 

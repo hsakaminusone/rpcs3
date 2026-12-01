@@ -492,6 +492,12 @@ namespace gcm
 		RSX_SHADER_CONTROL_META_GCM_FLAGS_MASK     = 0x000007ff, // Reserved range for GCM flags. We don't care about most GCM-specific flags.
 	};
 
+	// L-19: both emulation bits live in the part of the control word the guest owns
+	// and `META_GCM_FLAGS_MASK` (0xCE is the guest-writable subset) preserves, so
+	// they must not collide with it.  `static_assert` cannot sit inside the enum.
+	static_assert((RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION & 0xCE) == 0);
+	static_assert((RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION & 0xCE) == 0);
+
 	// The custom shader-control bits share the guest control word with the GCM
 	// flags and the other backends, so an upstream addition can silently alias
 	// one of them (R3-10: LOGIC_OP collided with F16_FRAMEBUFFER).  Every

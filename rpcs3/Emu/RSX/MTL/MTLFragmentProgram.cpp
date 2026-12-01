@@ -43,7 +43,7 @@ namespace mtl
 
 				if (end && end != value + start && parsed == id)
 				{
-					m_force_output = true;
+					m_diag_force_output = true;
 					break;
 				}
 
@@ -55,7 +55,7 @@ namespace mtl
 				start = static_cast<usz>(end - value) + 1;
 			}
 
-			if (m_force_output)
+			if (m_diag_force_output)
 			{
 				MTL_WARN(1, "Metal 4: diagnostic, the colour output of fp id %u is forced magenta and its discard is cleared (MTL_PROBE_VARIANT=force-fp)", id);
 			}
@@ -67,7 +67,7 @@ namespace mtl
 		// number of textures its state enables survives a different route into the
 		// frame.  The video overlay is the only program of the title frame that
 		// enables three.
-		if (!m_force_output)
+		if (!m_diag_force_output)
 		{
 			if (const std::string force = probe::variant_arg("force-fp-tex"); !force.empty())
 			{
@@ -84,7 +84,7 @@ namespace mtl
 
 				if (requested && enabled == requested)
 				{
-					m_force_output = true;
+					m_diag_force_output = true;
 					MTL_WARN(1, "Metal 4: diagnostic, the colour output of fp id %u is forced magenta because its state enables %u textures and its discard is cleared (MTL_PROBE_VARIANT=force-fp-tex)", id, enabled);
 				}
 			}
@@ -141,7 +141,7 @@ namespace mtl
 		OS << "#extension GL_ARB_separate_shader_objects: enable\n\n";
 
 		// EXCISE-BEGIN force-output-define
-		if (m_force_output)
+		if (m_diag_force_output)
 		{
 			// TODO(excise): diagnostic, MTL_PROBE_VARIANT=force-fp; RSXROPEpilogue.glsl
 			// carries the two sites this switches on.
@@ -396,7 +396,7 @@ namespace mtl
 		}
 #endif
 #if MTL_DEBUG_LOGS
-		if (m_force_output)
+		if (m_diag_force_output)
 		{
 			// TODO(excise): diagnostic, MTL_PROBE_VARIANT=force-fp.  The forced output sits
 			// after the epilogue, so the tests that discard before it are off as

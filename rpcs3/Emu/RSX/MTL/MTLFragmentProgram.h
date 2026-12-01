@@ -41,7 +41,7 @@ namespace mtl
 		// of the named fragment programs, and clears their discard, so the write
 		// stage of one draw is observed on its own.  Read once, when the program
 		// is built, so the run needs a cold archive.
-		bool m_force_output = false;
+		bool m_diag_force_output = false;
 
 		void Task();
 

@@ -86,13 +86,18 @@ DELETE_FILES = {
     # The tool itself: a release checkout is the input, not another dev tree.
     ".metal4-release-scrub.py",
     "rpcs3/Emu/RSX/MTL/MTLInstrumentation.h",
+    "rpcs3/Emu/RSX/MTL/MTLCapture.cpp",
+    "rpcs3/Emu/RSX/MTL/MTLCapture.h",
+    "rpcs3/Emu/RSX/MTL/MTLDiagnosticState.h",
+    "rpcs3/Emu/RSX/MTL/MTLFrameCapture.cpp",
+    "rpcs3/Emu/RSX/MTL/MTLFrameCapture.h",
+    "rpcs3/Emu/RSX/MTL/MTLWindowDiagnostics.h",
     "rpcs3/Emu/RSX/Core/RSXProgramWriteWatch.h",
     "rpcs3/Emu/RSX/Common/rsx_surface_diag.h",
     # Tests whose authority is the dev inventory, not the production contract.
+    # The state, mapping and interpreter suites test shipped code and ship with
+    # it; only the dial inventory is dev-only (F-5).
     "rpcs3/tests/test_rsx_metal4_dials.cpp",
-    "rpcs3/tests/test_rsx_metal4_interpreter.cpp",
-    "rpcs3/tests/test_rsx_metal4_mapping.cpp",
-    "rpcs3/tests/test_rsx_metal4_state.cpp",
     "rpcs3/tests/rsx_metal4_dial_list.inc",
 }
 
@@ -104,9 +109,6 @@ DELETE_PREFIXES = (
 # Test sources removed above, also removed from CMakeLists.
 DELETED_TEST_LINES = (
     "test_rsx_metal4_dials.cpp",
-    "test_rsx_metal4_interpreter.cpp",
-    "test_rsx_metal4_mapping.cpp",
-    "test_rsx_metal4_state.cpp",
     "rsx_metal4_dial_list.inc",
 )
 
@@ -817,7 +819,10 @@ def collect_include_spans(text: str, path: str) -> list[Span]:
     spans: list[Span] = []
     lines = text.splitlines(True)
     offsets = line_offsets(text)
-    for m in re.finditer(r'(?m)^[ \t]*#\s*include\s*"MTLInstrumentation\.h"[ \t]*\n?', text):
+    for m in re.finditer(r'(?m)^[ \t]*#\s*include\s*"(?:MTLInstrumentation|RSXProgramWriteWatch|MTLCapture|MTLDiagnosticState|MTLFrameCapture|MTLWindowDiagnostics)\.h"[ \t]*\n?', text):
+        begin = _comment_block_start(lines, line_of(text, m.start()) - 1)
+        spans.append((offsets[begin], m.end(), "include"))
+    for m in re.finditer(r'(?m)^[ \t]*using\s+namespace\s+mtl::capture\s*;[ \t]*\n?', text):
         begin = _comment_block_start(lines, line_of(text, m.start()) - 1)
         spans.append((offsets[begin], m.end(), "include"))
     return spans
@@ -849,6 +854,17 @@ DECL_RE = re.compile(
     r"(?:auto|bool|u8|u16|u32|u64|s32|s64|f32|f64|usz|void|[A-Za-z_]\w*(?:::\w+)*)"
     r"\s*(?:[*&]\s*)*([A-Za-z_]\w*)\s*(?:[=({;:,\[])"
 )
+# A unit that is exactly a data declaration, anchored at its start.  A call, an
+# assignment to an existing object and a function declaration do not match: the
+# declarator must be followed by `=`, `;`, `[`, `{` or `,`, never by `(`.
+DECL_UNIT_RE = re.compile(
+    r"^\s*(?:(?:const|static|constexpr|volatile|inline|mutable|extern|thread_local)\s+)*"
+    r"(?:auto|bool|u8|u16|u32|u64|s32|s64|f32|f64|usz|std::\w+|[A-Za-z_]\w*(?:::\w+)*)"
+    r"(?:<[^;{}()]*>)?"
+    r"(?:[*&]+\s*|\s+)"
+    r"([A-Za-z_]\w*)\s*(?==|;|\[|\{|,)",
+)
+
 ASSIGN_RE = re.compile(
     r"(?:(?P<obj>[A-Za-z_]\w*)\s*(?:\.|->)\s*)?"
     r"(?P<name>[A-Za-z_]\w*)\s*(?:=(?!=)|<<=|>>=|[+\-*/%&|^]=|\+\+|--)")
@@ -940,6 +956,21 @@ def validate_code_unit(unit: Unit) -> str | None:
     masked = mask_noncode(unit.code)
     if re.search(r"\b(return|break|continue|goto)\b", masked):
         return "control transfer inside diagnostic unit"
+
+    # L232: a declaration is not an assignment, so `production_writes` cannot
+    # see it.  A marked declaration of production state would leave every use
+    # in place and break the release build, so it needs an explicit range (or
+    # it is not diagnostic state and must be unmarked).  Declarations of
+    # diagnostic state are allowed, and so are declarations inside a function
+    # body, because their uses are excised with them.
+    if unit.kind == "statement":
+        declared = DECL_UNIT_RE.match(masked.strip())
+        if declared:
+            name = declared.group(1)
+            if not DIAG_WORD_RE.match(name):
+                return (f"declares non-diagnostic '{name}' outside a diagnostic "
+                        "body; a declaration is not diagnostic state")
+
     writes = production_writes(unit.code)
     if writes:
         return f"writes non-diagnostic variable '{writes[0]}'"
@@ -999,8 +1030,9 @@ def transform_cmake(text: str, path: str) -> Result:
         offsets.append(pos)
         pos += len(line)
     offsets.append(pos)
+    deleted_names = tuple({Path(entry).name for entry in DELETE_FILES})
     for idx, line in enumerate(text.splitlines(True)):
-        if any(name in line for name in DELETED_TEST_LINES) or "RPCS3_SOURCE_DIR=${CMAKE_SOURCE_DIR}" in line:
+        if any(name in line for name in DELETED_TEST_LINES) or any(name in line for name in deleted_names) or "RPCS3_SOURCE_DIR=${CMAKE_SOURCE_DIR}" in line:
             spans.append((offsets[idx], offsets[idx + 1], "cmake"))
     result.text = apply_spans(text, spans, path, result.edits)
     return result
@@ -1217,7 +1249,7 @@ def build_plan(root: Path) -> tuple[dict[str, str], dict[str, str], set[str], li
             continue
         if rel not in original:
             continue
-        if rel == "rpcs3/CMakeLists.txt":
+        if rel == "rpcs3/CMakeLists.txt" or rel.endswith("CMakeLists.txt"):
             r = transform_cmake(original[rel], rel)
         elif rel.endswith(SOURCE_SUFFIXES) or rel.endswith(".inc"):
             r = transform_source(rel, original[rel])
@@ -1553,6 +1585,24 @@ int b;
     check("empty body not created",
           repr(empty_control_bodies("if (x)\n{\n    a();\n}\nint b = {};\n")),
           "[]")
+
+    # L232: a marked declaration of production state is a production change,
+    # even though it assigns nothing at the point it is removed.
+    src = """// TODO(excise): level 1; the A/B switch
+bool m_upstream_semantics = false;
+int b;
+"""
+    r = transform_source("t.cpp", src)
+    check("production declaration kept", r.text, "bool m_upstream_semantics = false;\nint b;\n")
+    check("production declaration reviewed", str(len(r.reviews)), "1")
+
+    # A declaration inside a marked diagnostic unit goes with the unit.
+    src = """// TODO(excise): level 1; only this statement
+const u32 diagnostic_count = probe::count();
+int b;
+"""
+    r = transform_source("t.cpp", src)
+    check("diagnostic declaration", r.text, "int b;\n")
 
     # A surviving use of an externally declared symbol is not an orphan.
     check(

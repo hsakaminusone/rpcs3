@@ -426,7 +426,13 @@ namespace mtl
 		return m_library_state.load(std::memory_order_acquire);
 	}
 
-	shader_program::~shader_program() = default;
+	shader_program::~shader_program()
+	{
+		// M-19: the cache owns programs by value, so a job cannot keep one alive.
+		// This assertion is the contract: no eviction or cache teardown may run
+		// while a compile job still names the program.
+		ensure(m_job_refs.load(std::memory_order_acquire) == 0);
+	}
 
 	shader_program::shader_program(shader_program&& other) noexcept
 		: spv(std::move(other.spv)), msl(std::move(other.msl)), color_output_mask(other.color_output_mask), constant_offsets(std::move(other.constant_offsets)), m_library_slot(std::move(other.m_library_slot))
@@ -729,6 +735,8 @@ namespace mtl
 		work->id = id;
 		work->vertex = &vertex;
 		work->fragment = &fragment;
+		vertex.add_job_ref();
+		fragment.add_job_ref();
 		work->context = context;
 		work->callback = std::move(callback);
 		m_lost_flag = context.device_lost;
@@ -985,11 +993,14 @@ namespace mtl
 						work->fragment->reset_library_latch();
 						work->phase.store(job_phase::libraries, std::memory_order_release);
 					}
-					else if (libraries_done)
+					else if ((hard || work->attempts >= 3) && libraries_done)
 					{
-						// A second library can still be compiling after the first one
-						// failed.  Keep the job in the registry so teardown cannot destroy
-						// the program under a live completion handler.
+						// M-6: only a hard MSL error or an exhausted retry budget is a
+						// publishable failure.  A soft failure before its backoff has
+						// elapsed stays in link_failed and is retried when retry_at
+						// arrives; publishing it here is what latched C27 forever.
+						// Keep the job in the registry so teardown cannot destroy the
+						// program under a live completion handler.
 						publish.push_back(work);
 					}
 				}

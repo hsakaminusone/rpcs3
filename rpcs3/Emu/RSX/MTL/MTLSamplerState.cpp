@@ -346,6 +346,25 @@ namespace mtl
 		descriptor->setBorderColor(state.border_color);
 		descriptor->setNormalizedCoordinates(!state.unnormalized_coords);
 
+		if (state.unnormalized_coords)
+		{
+			// M-2: Apple requires a non-normalized sampler to use clamp address
+			// modes, no mip filter, equal min and mag filters and anisotropy 1
+			// (Metal Shading Language spec, sampler state).  Enforcing it here
+			// covers vertex and fragment samplers; the guest's wrap modes apply to
+			// the normalized case only, because an unnormalized fetch outside the
+			// image is defined as the edge texel by Metal.
+			descriptor->setSAddressMode(MTL::SamplerAddressModeClampToEdge);
+			descriptor->setTAddressMode(MTL::SamplerAddressModeClampToEdge);
+			descriptor->setRAddressMode(MTL::SamplerAddressModeClampToEdge);
+			descriptor->setMinFilter(MTL::SamplerMinMagFilterNearest);
+			descriptor->setMagFilter(MTL::SamplerMinMagFilterNearest);
+			descriptor->setMipFilter(MTL::SamplerMipFilterNotMipmapped);
+			descriptor->setMaxAnisotropy(1);
+			descriptor->setLodMinClamp(0.0f);
+			descriptor->setLodMaxClamp(0.0f);
+		}
+
 		if (state.depth_compare)
 		{
 			// The sampler sees the reference first, the RSX compares the texel first,

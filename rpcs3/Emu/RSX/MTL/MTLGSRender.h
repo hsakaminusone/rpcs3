@@ -189,6 +189,10 @@ namespace mtl
 
 		u64 m_present_queued = 0;
 		std::atomic<u64> m_present_completed{0};
+
+		// F-6: the present queue's last committed timeline value.  The RSX queue
+		// waits on it before a frame reuses present-read resources.
+		std::atomic<u64> m_present_gpu_value{0};
 		// F4: flips dropped because the present side was behind past the bound.
 		// A flip that never blocks the RSX thread is worth a stale display frame.
 		std::atomic<u64> m_present_dropped{0};
@@ -200,6 +204,9 @@ namespace mtl
 
 		// Mark every texture unit dirty so the next draw re-resolves it.
 		void invalidate_samplers();
+
+		// The texture-view generation the last draw observed (F-2).
+		u64 m_sampler_view_generation = 0;
 
 		// Record the open pass's hazard set and emit the barriers it needs.  The
 		// attachment set is the pass's write and the resolved units its read, so a

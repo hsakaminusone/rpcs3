@@ -16,7 +16,10 @@ namespace mtl
 	// packing.  Bump it only for those; it is deliberately not the generated-code
 	// key, because the list holds guest pipeline descriptions rather than MSL
 	// (N23).  The binary archive still uses code_generation_key().
-	constexpr u32 MTL_PIPELINE_LIST_VERSION = 1;
+	// L-18: bumped for the packed-resolve pipelines and the interpreter block
+	// changes; an old list can name a pipeline state the current code no longer
+	// produces.
+	constexpr u32 MTL_PIPELINE_LIST_VERSION = 2;
 
 	// The PSO-relevant state of one draw: the Metal backend's
 	// `backend_traits::pipeline_properties` (Program/ProgramStateCache.h:165,174-179).

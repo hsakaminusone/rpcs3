@@ -18,12 +18,13 @@ Companion documents (authoritative, do not duplicate their internals here):
 
 ## 1. One-paragraph state
 
-The Part 2 remediation batch is committed and pushed on `metal4-dev`
-(`6afa59eb3`, clean tree, identical to `origin/metal4-dev`). All 13
-high-severity findings are closed; 48 of 52 Part 2 items are fully closed and 4
-are partial (N12 combined depth/stencil scale, N48, N50, N52). The four items
-that were blocked on hardware/API confirmation (N16, N22, N40, N42) were
-unblocked by device probes and fixed in the working tree. The tree builds and `build-tests/bin/rpcs3_test` passes
+The Part 2 remediation batch is committed and pushed on `metal4-dev` at
+`31d28b9d1`. **`docs/research/review/METAL4-BACKEND-REVIEW-FINAL.md` is the
+authoritative status for that commit**, not the counts below: the final review
+reopened N12 as High F-4 and N40 as High F-6 (a present-queue use-after-free),
+and found additional medium and low items. F-1, F-2, F-4 and F-6, M-1 to M-4,
+M-6, M-8, M-11, M-19 and a first batch of low findings are fixed in the working
+tree. The counts in this document describe the earlier commit. The tree builds and `build-tests/bin/rpcs3_test` passes
 **704/704 (2 disabled)**. The one live product blocker is Demon's Souls: the
 emulator runs (audio, input, FPS all move) but the picture is **entirely black**
 because key fragment shaders fail to compile. Two root causes have been fixed

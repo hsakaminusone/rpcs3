@@ -131,7 +131,25 @@ namespace mtl
 		// fragment the pool.
 		if (size * 2 > m_block_size)
 		{
-			MTL::Heap* dedicated = create_heap(size);
+			// M-7: an empty dedicated heap of the same size class already completed
+			// its last user, so reuse it before growing the pool again.
+			MTL::Heap* dedicated = nullptr;
+
+			for (auto it = m_empty_heaps.begin(); it != m_empty_heaps.end(); ++it)
+			{
+				if ((*it)->size() == size)
+				{
+					dedicated = *it;
+					m_empty_heaps.erase(it);
+					break;
+				}
+			}
+
+			if (!dedicated)
+			{
+				dedicated = create_heap(size);
+			}
+
 			if (!dedicated)
 			{
 				return nullptr;
@@ -916,9 +934,53 @@ namespace mtl
 		retire(allocation);
 	}
 
+	void resource_manager::hold_external()
+	{
+		m_external_holds.fetch_add(1, std::memory_order_acq_rel);
+	}
+
+	void resource_manager::settle_external(MTL::SharedEvent* event, u64 value)
+	{
+		m_external_event.store(event, std::memory_order_release);
+		m_external_value.store(value, std::memory_order_release);
+
+		// The composition is committed; its timeline value is what the collects
+		// below test.  A failed composition commits nothing, so the value it
+		// reports is already reached.
+		m_external_holds.fetch_sub(1, std::memory_order_acq_rel);
+	}
+
+	void resource_manager::abandon_external()
+	{
+		m_external_holds.fetch_sub(1, std::memory_order_acq_rel);
+	}
+
+	bool resource_manager::external_fence_ready() const
+	{
+		if (m_external_holds.load(std::memory_order_acquire) != 0)
+		{
+			return false;
+		}
+
+		if (MTL::SharedEvent* const event = m_external_event.load(std::memory_order_acquire))
+		{
+			return event->signaledValue() >= m_external_value.load(std::memory_order_acquire);
+		}
+
+		return true;
+	}
+
 	void resource_manager::collect_releases(u64 signaled_value)
 	{
 		if (!signaled_value || m_pending_releases.empty())
+		{
+			return;
+		}
+
+		// F-6: objects the present queue reads must survive both timelines.  A
+		// hand-over that has not committed yet holds every release; a committed one
+		// holds them until its present commit has actually run.
+		if (!external_fence_ready())
 		{
 			return;
 		}
