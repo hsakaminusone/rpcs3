@@ -717,8 +717,12 @@ namespace mtl
 		// Attribute interpolation is intentionally absent: it is normal triangle
 		// state, not an interpreter limitation (R20).  Alpha kill is implemented
 		// by the shared body (C18), so it is no longer a refusal.
+		// M-12: the depth-bounds test is emulated in the compiled fragment stage and
+		// reads the depth mirror, which this body does not declare.  Refusing keeps a
+		// draw from running without the test; the compiled path takes it instead.
 		if (fragment.ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE |
 			RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE |
+			RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION |
 			RSX_SHADER_CONTROL_TEXTURE_FORMAT_CONVERT |
 			RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING |
 			RSX_SHADER_CONTROL_LOGIC_OP))

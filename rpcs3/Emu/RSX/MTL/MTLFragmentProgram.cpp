@@ -128,7 +128,8 @@ namespace mtl
 		// combined image samplers, so they are read with an unfiltered texel fetch
 		// (REVIEW-FINDINGS.md, A9).  The extension also carries textureSize and
 		// textureSamples on a separate texture.
-		if (properties.redirected_sampler_mask || (m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE))
+		if (properties.redirected_sampler_mask ||
+			(m_prog.ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE | RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION)))
 		{
 			OS << "#extension GL_EXT_samplerless_texture_functions: require\n";
 		}
@@ -211,10 +212,11 @@ namespace mtl
 			}
 		}
 
-		if (m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)
+		if (m_prog.ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE | RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION))
 		{
 			// A separate texture, for the same reason as the mirror (REVIEW-FINDINGS.md
-			// A9): the shared ROP epilogue already reads it with texelFetch.
+			// A9): the shared ROP epilogue and the depth-bounds test (M-12) both read
+			// it with texelFetch, so it carries no sampler.
 			const auto frag_depth_type = (m_prog.ctrl & RSX_SHADER_CONTROL_ROP_MULTISAMPLED)
 				? "texture2DMS"
 				: "texture2D";
@@ -675,36 +677,33 @@ namespace mtl
 
 		if (depth_bounds_active)
 		{
-			// R3-32 known deviation: EXT_depth_bounds_test compares the depth
-			// value the fragment will store, after the depth test.  The surface is
-			// this pass's depth attachment, so a shader cannot sample it, and
-			// mirroring it like the emulated depth compare costs a full copy per
-			// draw.  The test therefore runs against the incoming fragment depth,
-			// which is exact when the bound surface's depth function is Always and
-			// conservative otherwise (a fragment the stored value would reject is
-			// only rejected once its own z is outside the bounds).  Snapshot the
-			// depth to R32F and sample that if a title is found to depend on the
-			// difference.
-			OS << "	float mtl_rasteriser_depth = gl_FragCoord.z;\n";
-
-			if (m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE)
-			{
-				// The epilogue wrote this same encoded value to gl_FragDepth.
-				OS << "	mtl_rasteriser_depth = emulated_depth;\n";
-			}
-			else if ((m_prog.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT) &&
-				m_parr.HasParam(PF_PARAM_NONE, "vec4", "r1"))
-			{
-				// The same value the depth export above wrote.
-				OS << "	mtl_rasteriser_depth = r1.z;\n";
-			}
+			// M-12: EXT_depth_bounds_test compares the depth value stored at the
+			// location given by the fragment (x, y), and it has no dependency on the
+			// fragment window-space depth (EXT_depth_bounds_test overview; the Vulkan
+			// depth bounds test reads z_a from the depth/stencil attachment at the
+			// fragment coordinates, and D3D12 says the same).  Testing
+			// gl_FragCoord.z, as this used to, is a different operation: a
+			// shadow-volume fragment would be kept whenever the surface behind it is
+			// inside the bounds, whatever depth the fragment itself carries.
+			//
+			// The pass cannot read its own depth attachment, so prepare copies it to
+			// the same mirror the emulated depth compare uses (frame.depth_input).  The
+			// mirror holds the stored value as of the draw start, which is exact for
+			// the depth-bounds case: a pass that tests against a depth buffer it does
+			// not write.
+			OS <<
+				"#ifdef _ENABLE_ROP_OUTPUT_MULTISAMPLED\n"
+				"\tconst float mtl_stored_depth = texelFetch(frag_depth, ivec2(gl_FragCoord.xy), gl_SampleID).r;\n"
+				"#else\n"
+				"\tconst float mtl_stored_depth = texelFetch(frag_depth, ivec2(gl_FragCoord.xy), 0).r;\n"
+				"#endif\n";
 
 			OS <<
-				"	if (mtl_rasteriser_depth < uintBitsToFloat(mtl_rasteriser_state.x) ||\n"
-				"		mtl_rasteriser_depth > uintBitsToFloat(mtl_rasteriser_state.y))\n"
-				"	{\n"
-				"		discard;\n"
-				"	}\n\n";
+				"\tif (mtl_stored_depth < uintBitsToFloat(mtl_rasteriser_state.x) ||\n"
+				"\t\tmtl_stored_depth > uintBitsToFloat(mtl_rasteriser_state.y))\n"
+				"\t{\n"
+				"\t\tdiscard;\n"
+				"\t}\n\n";
 		}
 
 		if (sample_mask_active)
