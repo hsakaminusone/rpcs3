@@ -2392,8 +2392,11 @@ u32 diagnostic_sampled_count = 0;
 		// program key carries a bit for each only when this draw needs it (N4).
 		// The copy is the cache key; the shared guest program is left untouched.
 		RSXFragmentProgram fragment_key = m_ctx->program.fragment_program;
-		if (m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled)
+		if (m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled && frame.attachments.has_depth())
 		{
+			// M-12: the emulated test reads the *stored* depth from the depth mirror,
+			// so the draw needs a depth attachment to mirror.  With none the hardware
+			// test leaves the coverage mask untouched, which is what happens here.
 			fragment_key.ctrl |= RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION;
 		}
 		// The guest bit can be set while the bound surface is still single-sample;
@@ -2688,13 +2691,15 @@ u32 diagnostic_sampled_count = 0;
 			use_interpreter, m_ctx->fb.layout, surface);
 #endif // MTL_DEBUG_LOGS
 
-		// The emulated depth compare samples the depth surface, which this pass also
-		// holds as its depth attachment.  A render pass cannot read its own
-		// attachment, so the surface is copied to a mirror in its own encoder first
-		// and the shader reads the mirror (REALISATION.md, "The depth/stencil-as-
-		// texture cluster").
+		// The emulated depth compare and the emulated depth-bounds test (M-12) both
+		// read the depth surface, which this pass also holds as its depth attachment.
+		// A render pass cannot read its own attachment, so the surface is copied to a
+		// mirror in its own encoder first and the shader reads the mirror
+		// (REALISATION.md, "The depth/stencil-as-texture cluster").  The bounds test
+		// compares that stored value, not the fragment's own depth.
 		frame.depth_input = {};
-		if ((m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE) && frame.attachments.has_depth())
+		if (((m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE) ||
+			m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled) && frame.attachments.has_depth())
 		{
 			const MTL::ResourceID mirror = frame.attachments.depth()->mirror_depth(frame.recorder);
 			MTL::SamplerState* sampler = frame.samplers.get(stencil_mirror_sampler());
