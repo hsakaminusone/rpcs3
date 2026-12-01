@@ -819,6 +819,14 @@ namespace mtl
 			invalidate_samplers();
 		}
 
+		// L-28: a fault on a guest thread sets the flag at once, so the invalidation
+		// is applied here rather than after the flush queue reaches the RSX thread.
+		// A fault that never gets a flush still loses the resolved sampler.
+		if (m_samplers_dirty.exchange(false, std::memory_order_acq_rel))
+		{
+			invalidate_samplers();
+		}
+
 		// Publish a link that completed since the previous clause.  This is the only
 		// drain point inside the draw loop, and it does not wait.
 		m_frame_resources->jobs.advance();

@@ -655,14 +655,23 @@ namespace mtl
 
 				if (severity >= rsx::problem_severity::fatal)
 				{
-					// The shared sweep marks every eligible section dirty and drops its
-					// host copy; the next draw that samples one uploads it again.  No
-					// texture is bound at a flip, so there is no exclusion list.
-					if (m_frame_resources->textures.evict_unused({}))
+					// L-13: "fatal" is a threshold, not an event.  A scene whose steady
+					// state sits above the budget would otherwise drop every eligible
+					// section every 30 frames and re-upload them all, so the sweep waits
+					// for two consecutive readings.  The shared sweep marks each section
+					// dirty and drops its host copy; the next draw that samples one
+					// uploads it again.  No texture is bound at a flip, so there is no
+					// exclusion list.
+					if (++m_fatal_memory_readings >= 2 &&
+						m_frame_resources->textures.evict_unused({}))
 					{
 						mtl::stats::get().section_evictions.fetch_add(1, std::memory_order_relaxed);
 						invalidate_samplers();
 					}
+				}
+				else
+				{
+					m_fatal_memory_readings = 0;
 				}
 
 				if (m_frame_resources->cache.handle_memory_pressure(m_frame_resources->recorder, severity))

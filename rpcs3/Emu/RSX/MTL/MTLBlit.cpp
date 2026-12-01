@@ -217,6 +217,15 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		pipeline(MTL::PixelFormatRGBA8Unorm);
 		pipeline(MTL::PixelFormatBGRA8Unorm_sRGB);
 		pipeline(MTL::PixelFormatRGBA8Unorm_sRGB);
+		pipeline(MTL::PixelFormatRGBA16Float);
+
+		// L-4: the scaled depth copy is the one that was still built lazily.  A
+		// depth read-back or a depth typeless copy at a scale other than 100% is
+		// the common case for the three depth formats below, so they are linked
+		// here rather than on the draw that first needs one.
+		depth_pipeline(MTL::PixelFormatDepth16Unorm, false);
+		depth_pipeline(MTL::PixelFormatDepth32Float, false);
+		depth_pipeline(MTL::PixelFormatDepth32Float_Stencil8, true);
 	}
 
 	void blit_pass::shutdown()

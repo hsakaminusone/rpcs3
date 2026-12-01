@@ -210,6 +210,11 @@ namespace mtl
 		// The texture-view generation the last draw observed (F-2).
 		u64 m_sampler_view_generation = 0;
 
+		// L-28: a guest-thread fault sets this immediately, and the next begin_draw
+		// applies it, so a resolved sampler never outlives its section while the
+		// flush queue is still pending.
+		std::atomic<bool> m_samplers_dirty{false};
+
 		// Record the open pass's hazard set and emit the barriers it needs.  The
 		// attachment set is the pass's write and the resolved units its read, so a
 		// resource the frame already touched becomes a queue barrier (HLD-03 §2.4).
@@ -260,6 +265,12 @@ namespace mtl
 		// R7: the presented-frame serial the GPU capture compares against, and the
 		// once-per-second diagnostics clock.
 		u64 m_present_frame_count = 0;
+
+		// L-13: the number of consecutive memory-pressure readings at the device's
+		// over-allocation level.  The section sweep runs on the second one, so a
+		// scene that sits just above the budget does not re-upload everything every
+		// check, and any reading below it resets the count.
+		u32 m_fatal_memory_readings = 0;
 		std::chrono::steady_clock::time_point m_stats_log_deadline{};
 		// R3-26: the interpreter's refusal breakdown has its own once-per-second
 		// clock, so a continuing refusal does not print every frame.

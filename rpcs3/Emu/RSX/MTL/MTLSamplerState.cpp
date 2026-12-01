@@ -264,6 +264,15 @@ namespace mtl
 		                      (format_ex.texel_remap_control & rsx::texture_control_bits::SEXT_MASK) != 0 ||
 		                      gamma_in_shader;
 
+		// L-27: `force_nearest` also switches the mip filter to nearest, so the
+		// bias must be quantised for that filter and not for the guest's, or a
+		// gamma or signed-channel texture keeps a half-step offset it never asked
+		// for.  The clamp inside the helper applies either way.
+		if (state.force_nearest)
+		{
+			state.lod_bias = get_sampler_lod_bias(rsx::texture_minify_filter::nearest_nearest, texture.bias());
+		}
+
 		return state;
 	}
 

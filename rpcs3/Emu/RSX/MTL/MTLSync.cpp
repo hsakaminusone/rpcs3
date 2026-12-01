@@ -393,6 +393,15 @@ namespace mtl
 
 		const bool should_invalidate_samplers = result.invalidate_samplers;
 
+		// L-28: a resolved sampler can outlive the section that backed it, so the
+		// invalidation is published now, on the faulting thread, and consumed at the
+		// next draw.  The queued request still carries the flush; this only removes
+		// the wait for it.
+		if (should_invalidate_samplers)
+		{
+			m_samplers_dirty.store(true, std::memory_order_release);
+		}
+
 		// The deferred path keeps sections_to_flush only when the RSX thread has to
 		// write them back; every other handled fault unprotects in place, so an empty
 		// set means the page is already writable and the faulting instruction can be
