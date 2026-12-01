@@ -99,6 +99,14 @@ namespace mtl
 			return false;
 		}
 
+		// L32: optional.  A frame that cannot allocate the region falls back to a
+		// fresh buffer per resolve, which is correct, just slower.
+		m_resolve_params = resources.new_buffer(static_cast<u64>(frame_slot_count) * resolve_params_bytes, MTL::StorageModeShared);
+		if (!m_resolve_params)
+		{
+			rsx_log.warning("Metal 4: the resolve parameter region could not be allocated");
+		}
+
 #if MTL_DEBUG_LOGS
 		// EXCISE-BEGIN label-probe-buffer
 		// TODO(excise): level 2; probe word per slot.
@@ -915,6 +923,39 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return state;
 	}
 
+	command_recorder::resolve_params_block command_recorder::alloc_resolve_params()
+	{
+		resolve_params_block block;
+		frame_slot& slot = m_slots[m_slot];
+		const u64 size = utils::align<u64>(sizeof(resolve_params), 16);
+
+		if (m_resolve_params && static_cast<u64>(slot.resolve_params_offset) + size <= resolve_params_bytes)
+		{
+			// The slot has completed every commit that read its region, so the next
+			// 16 bytes are free to write.  The GPU reads the block at execution
+			// time, which is why the region is per slot and reset with it.
+			const u64 offset = static_cast<u64>(m_slot) * resolve_params_bytes + slot.resolve_params_offset;
+			slot.resolve_params_offset += static_cast<u32>(size);
+			block.buffer = m_resolve_params;
+			block.contents = static_cast<u8*>(m_resolve_params->contents()) + offset;
+			block.address = m_resolve_params->gpuAddress() + offset;
+			return block;
+		}
+
+		// The region is spent (or was never allocated).  A fresh buffer keeps the
+		// resolve correct; it is released with the commit that reads it, exactly
+		// as the per-call allocation was.
+		block.buffer = m_resources->new_buffer(size, MTL::StorageModeShared);
+		if (block.buffer)
+		{
+			block.contents = block.buffer->contents();
+			block.address = block.buffer->gpuAddress();
+			m_resources->defer_release(block.buffer);
+		}
+
+		return block;
+	}
+
 	bool command_recorder::resolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic)
 	{
 		if (!multisampled || !mosaic)
@@ -936,14 +977,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				return false;
 			}
 
-			MTL::Buffer* params_buffer = m_resources->new_buffer(sizeof(resolve_params), MTL::StorageModeShared);
-			if (!params_buffer)
+			const resolve_params_block block = alloc_resolve_params();
+			if (!block.buffer)
 			{
 				rsx_log.error("Metal 4: the MSAA packed colour resolve constant buffer could not be created");
 				return false;
 			}
 
-			auto* params = static_cast<resolve_params*>(params_buffer->contents());
+			auto* params = static_cast<resolve_params*>(block.contents);
 			params->grid_x = std::max<u32>(static_cast<u32>(mosaic->width() / multisampled->width()), 1);
 			params->grid_y = std::max<u32>(static_cast<u32>(mosaic->height() / multisampled->height()), 1);
 			params->pad0 = 0;
@@ -963,19 +1004,17 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			if (!encoder)
 			{
-				m_resources->defer_release(params_buffer);
 				return false;
 			}
 
 			blit_table()->setTexture(multisampled->gpuResourceID(), 0);
-			blit_table()->setAddress(params_buffer->gpuAddress(), 0);
+			blit_table()->setAddress(block.address, 0);
 			encoder->setRenderPipelineState(state);
 			encoder->setArgumentTable(blit_table(), MTL::RenderStageFragment);
 			encoder->setCullMode(MTL::CullModeNone);
 			encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
 			encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
 
-			m_resources->defer_release(params_buffer);
 			return true;
 		}
 
@@ -1050,14 +1089,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return false;
 		}
 
-		MTL::Buffer* params_buffer = m_resources->new_buffer(sizeof(resolve_params), MTL::StorageModeShared);
-		if (!params_buffer)
+		const resolve_params_block block = alloc_resolve_params();
+		if (!block.buffer)
 		{
 			rsx_log.error("Metal 4: the MSAA depth resolve constant buffer could not be created");
 			return false;
 		}
 
-		auto* params = static_cast<resolve_params*>(params_buffer->contents());
+		auto* params = static_cast<resolve_params*>(block.contents);
 		params->grid_x = grid_x;
 		params->grid_y = grid_y;
 		params->pad0 = 0;
@@ -1085,7 +1124,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (!encoder)
 		{
-			m_resources->defer_release(params_buffer);
 			return false;
 		}
 
@@ -1097,7 +1135,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				blit_table()->setTexture(multisampled_stencil->gpuResourceID(), 1);
 			}
 
-			blit_table()->setAddress(params_buffer->gpuAddress(), 0);
+			blit_table()->setAddress(block.address, 0);
 			encoder->setRenderPipelineState(state);
 			encoder->setArgumentTable(blit_table(), MTL::RenderStageFragment);
 			encoder->setDepthStencilState(m_resolve_depth_state);
@@ -1106,7 +1144,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
 		}
 
-		m_resources->defer_release(params_buffer);
 
 		return true;
 	}
@@ -1126,14 +1163,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return false;
 		}
 
-		MTL::Buffer* params_buffer = m_resources->new_buffer(sizeof(resolve_params), MTL::StorageModeShared);
-		if (!params_buffer)
+		const resolve_params_block block = alloc_resolve_params();
+		if (!block.buffer)
 		{
 			rsx_log.error("Metal 4: the MSAA colour unresolve constant buffer could not be created");
 			return false;
 		}
 
-		auto* params = static_cast<resolve_params*>(params_buffer->contents());
+		auto* params = static_cast<resolve_params*>(block.contents);
 		params->grid_x = grid_x;
 		params->grid_y = grid_y;
 		params->pad0 = 0;
@@ -1153,13 +1190,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (!encoder)
 		{
-			m_resources->defer_release(params_buffer);
 			return false;
 		}
 
 		{
 			blit_table()->setTexture(mosaic->gpuResourceID(), 0);
-			blit_table()->setAddress(params_buffer->gpuAddress(), 0);
+			blit_table()->setAddress(block.address, 0);
 			encoder->setRenderPipelineState(state);
 			encoder->setArgumentTable(blit_table(), MTL::RenderStageFragment);
 			encoder->setCullMode(MTL::CullModeNone);
@@ -1167,7 +1203,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
 		}
 
-		m_resources->defer_release(params_buffer);
 
 		return true;
 	}
@@ -1188,14 +1223,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return false;
 		}
 
-		MTL::Buffer* params_buffer = m_resources->new_buffer(sizeof(resolve_params), MTL::StorageModeShared);
-		if (!params_buffer)
+		const resolve_params_block block = alloc_resolve_params();
+		if (!block.buffer)
 		{
 			rsx_log.error("Metal 4: the MSAA depth unresolve constant buffer could not be created");
 			return false;
 		}
 
-		auto* params = static_cast<resolve_params*>(params_buffer->contents());
+		auto* params = static_cast<resolve_params*>(block.contents);
 		params->grid_x = grid_x;
 		params->grid_y = grid_y;
 		params->pad0 = 0;
@@ -1223,7 +1258,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (!encoder)
 		{
-			m_resources->defer_release(params_buffer);
 			return false;
 		}
 
@@ -1235,7 +1269,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				blit_table()->setTexture(mosaic_stencil->gpuResourceID(), 1);
 			}
 
-			blit_table()->setAddress(params_buffer->gpuAddress(), 0);
+			blit_table()->setAddress(block.address, 0);
 			encoder->setRenderPipelineState(state);
 			encoder->setArgumentTable(blit_table(), MTL::RenderStageFragment);
 			encoder->setDepthStencilState(m_resolve_depth_state);
@@ -1244,7 +1278,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
 		}
 
-		m_resources->defer_release(params_buffer);
 
 		return true;
 	}
@@ -1968,6 +2001,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				m_label_staging = nullptr;
 			}
 
+			if (m_resolve_params)
+			{
+				m_resources->defer_release(m_resolve_params);
+				m_resolve_params = nullptr;
+			}
+
 			// The queue would signal a released event on a late commit.
 			if (m_completion_event)
 			{
@@ -2293,6 +2332,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		slot.buffer_index = 0;
 		slot.buffer_open = false;
 		slot.label_staging_offset = 0;
+		slot.resolve_params_offset = 0;
 		slot.labels.clear();
 		slot.committed_label_count = 0;
 		return true;
