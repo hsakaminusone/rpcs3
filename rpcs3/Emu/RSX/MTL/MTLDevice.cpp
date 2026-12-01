@@ -450,6 +450,12 @@ namespace mtl
 		// The session stamp is `<time>-<pid>`, and a second instance writing the
 		// same cache directory has a live PID: deleting its in-progress archive
 		// would abort that session's flush.
+		// L-21: a PID is reused, so a lock-free "is the process alive" probe alone
+		// would keep a dead run's `.tmp` for as long as some other process holds
+		// its number.  The stamp's own time separates two runs that share a PID.
+		const std::string current_time = m_session_stamp.substr(0, m_session_stamp.find('-'));
+		const long current_pid = static_cast<long>(::getpid());
+
 		const auto session_is_live = [&](const std::string& name)
 		{
 			std::string rest = name.substr(file_prefix.size());
@@ -459,6 +465,8 @@ namespace mtl
 			{
 				return false;
 			}
+
+			const std::string session_time = rest.substr(0, time_dash);
 
 			rest.erase(0, time_dash + 1);
 			const auto pid_end = rest.find('-');
@@ -482,6 +490,13 @@ namespace mtl
 			}
 
 			if (pid <= 0)
+			{
+				return false;
+			}
+
+			// L-21: this process's own PID with another start time is an earlier run
+			// that was killed, not a live writer.
+			if (pid == current_pid && session_time != current_time)
 			{
 				return false;
 			}

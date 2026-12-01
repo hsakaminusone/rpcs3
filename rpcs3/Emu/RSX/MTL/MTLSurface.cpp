@@ -439,6 +439,9 @@ namespace mtl
 		bool optimize_copy = true;
 		bool copied = false;
 		bool refused_cover = false;
+		// L-12: a refused covering copy leaves the destination undefined even when
+		// some other copy succeeded, so the cover's own outcome is tracked.
+		bool covered = false;
 
 		for (u32 index = first; index < old_contents.size(); ++index)
 		{
@@ -494,6 +497,7 @@ namespace mtl
 			{
 				// A covering copy defines the whole image, stencil included
 				// (VKRenderTargets.cpp:1078-1080).
+				covered = true;
 				stencil_init_flags = source->stencil_init_flags;
 			}
 
@@ -504,8 +508,10 @@ namespace mtl
 
 		// The predicate pass above believed a covering source would supply the
 		// image, but its copy was refused at encode time.  The target still holds
-		// placement-heap garbage, so clear it rather than mark it valid (N5).
-		if (refused_cover && !copied)
+		// placement-heap garbage, so clear it rather than mark it valid (N5).  A
+		// partial copy does not rescue the region the cover would have written,
+		// so only a covering copy that succeeded suppresses the clear (L-12).
+		if (refused_cover && !covered)
 		{
 			// The background is only missing when the predicate pass did not
 			// install it; clearing twice would discard a valid image (R3-18).
