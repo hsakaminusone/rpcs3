@@ -1204,7 +1204,8 @@ namespace mtl
 		mtl::capture::watchdog_stamp();
 #endif
 
-		// R6: the composition runs on the present thread, but the overlay manager
+		// R6: the composition runs on the present queue (on the present thread, or
+		// inline on this thread with the thread off, M-10), but the overlay manager
 		// and the texture cache are the RSX thread's, and the composition reads
 		// both.  The flip therefore waits for the frame it just handed over.
 		//
@@ -1245,7 +1246,8 @@ namespace mtl
 		}
 
 		// R3-35: the capture stops after the composition it is meant to include.
-		// Ending it before the wait below cut the compose out of the capture.
+		// Ending it before the hand-over wait above cut the compose out of the
+		// capture.
 		// TODO(excise): level 1; end the GPUTrace capture window of this flip.
 		mtl::capture_end_frame(m_present_frame_count);
 
@@ -1324,8 +1326,8 @@ namespace mtl
 
 	bool MTLGSRender::submit_present_request(mtl::present_request&& request)
 	{
-		// R6: with the present thread off, the flip composes its own drawable, as
-		// it did before the thread existed.
+		// R6/M-10: with the present thread off the flip composes its own drawable
+		// inline, on the present recorder and therefore on the present queue.
 		if (!m_present_thread)
 		{
 			return present_compose(request);

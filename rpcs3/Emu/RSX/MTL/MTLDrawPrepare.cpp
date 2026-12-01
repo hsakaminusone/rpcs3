@@ -1876,8 +1876,8 @@ u32 diagnostic_sampled_count = 0;
 		// ends the encoder and forces the restart path.  Resolve those guest ranges
 		// now, before any pass opens: the texture cache flushes any CPU-written
 		// section while the boundary is still clean, and the reads below cannot
-		// fault.  The vertex attributes are bound no-copy and read by the GPU, so
-		// they are not part of this set.
+		// fault.  The vertex attributes are copied into a ring before the pass
+		// opens, so they are not part of this set either.
 		{
 			const auto pre_invalidate = [&](const void* data, usz size)
 			{

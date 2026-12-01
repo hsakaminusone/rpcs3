@@ -433,11 +433,13 @@ namespace mtl
 		// the frame runs without a present (C7).
 		if (GSFrameBase* frame = m_frame)
 		{
-			// N40: the layer's queue is the one the presenter signals the drawable on.
-			// With the present thread on that is the present queue; with it off the
-			// flip composes on the RSX recorder and the RSX queue.
-			MTL4::CommandQueue* const present_queue = g_cfg.video.metal_present_thread
-				? m_device->present_queue() : m_device->queue();
+			// N40/M-10: the layer's queue is always the present queue.  The drawable
+			// wait then never sits in front of an RSX commit, whether the composition
+			// is encoded inline on the RSX thread or by the present thread; the two
+			// timelines are ordered by the request's wait and by the external release
+			// fence (F-6).  `present_queue()` falls back to the RSX queue when the
+			// device has no second queue, so this is safe in every configuration.
+			MTL4::CommandQueue* const present_queue = m_device->present_queue();
 			m_frame_resources->present.init(*m_device, frame->handle(), present_queue);
 		}
 
@@ -452,12 +454,11 @@ namespace mtl
 		// composition of a drawable is encoded into this ring, on the same queue,
 		// so the RSX thread's slot is never touched by the present side.
 		m_present_resources = std::make_unique<present_resources>();
-		// N40: the present side's arena and residency live on its own queue, so a
-		// drawable wait on that queue cannot stall an RSX commit.  With the thread
-		// off the present composes on the RSX recorder, so it stays on the RSX
-		// queue and this ring is unused.
-		MTL4::CommandQueue* const present_queue = g_cfg.video.metal_present_thread
-			? m_device->present_queue() : m_device->queue();
+		// N40/M-10: the present side's arena and residency live on the present queue
+		// in every configuration, so a drawable wait there cannot stall an RSX
+		// commit.  The recorder below is used whether the composition runs on the
+		// present thread or inline on the RSX thread.
+		MTL4::CommandQueue* const present_queue = m_device->present_queue();
 		m_present_resources->resources.init(*m_device, active_frame_slot_count(), present_queue);
 
 		if (!m_present_resources->recorder.init(*m_device, m_present_resources->resources, present_queue))
@@ -466,13 +467,11 @@ namespace mtl
 			return false;
 		}
 
-		// N40: the composition samples the RSX surfaces, which live in the RSX
+		// N40/M-10: the composition samples the RSX surfaces, which live in the RSX
 		// arena.  The present queue therefore needs that residency set too, or a
-		// commit that reads a surface can find its heap evicted.
-		if (g_cfg.video.metal_present_thread)
-		{
-			m_frame_resources->resources.attach_residency(m_device->present_queue());
-		}
+		// commit that reads a surface can find its heap evicted.  This holds for the
+		// inline composition as well as the present thread.
+		m_frame_resources->resources.attach_residency(m_device->present_queue());
 
 		m_present_resources->constants.init(m_present_resources->resources, frame_slot_count);
 

@@ -548,12 +548,14 @@ TEST(MTLMapTextureFormat, TextureFormatFollowsTheGcmTextureFormat)
 		{ CELL_GCM_TEXTURE_D8R8G8B8,                  MTL::PixelFormat::PixelFormatBGRA8Unorm },         // 0x9E (gcm_enums.h:159); VKFormats.cpp:232
 #if !defined(__APPLE__) || !defined(ARCH_X64)
 		// The uploader keeps a packed format packed here (TextureUtils.cpp), so the
-		// host format is the packed one that matches the guest bits.
+		// host format is the packed one that matches the guest bits.  F-3: Metal
+		// names a packed format from the least significant field, so the match is
+		// the host name read backwards from the guest name.
 		{ CELL_GCM_TEXTURE_R5G6B5,                    MTL::PixelFormat::PixelFormatB5G6R5Unorm },         // 0x84 (gcm_enums.h:137); VKFormats.cpp:201
-		{ CELL_GCM_TEXTURE_A1R5G5B5,                  MTL::PixelFormat::PixelFormatA1BGR5Unorm },         // 0x82 (gcm_enums.h:135); VKFormats.cpp:205
+		{ CELL_GCM_TEXTURE_A1R5G5B5,                  MTL::PixelFormat::PixelFormatBGR5A1Unorm },         // 0x82 (gcm_enums.h:135); VKFormats.cpp:205
 		{ CELL_GCM_TEXTURE_A4R4G4B4,                  MTL::PixelFormat::PixelFormatABGR4Unorm },          // 0x83 (gcm_enums.h:136); VKFormats.cpp:206
-		{ CELL_GCM_TEXTURE_R5G5B5A1,                  MTL::PixelFormat::PixelFormatBGR5A1Unorm },         // 0x97 (gcm_enums.h:152); VKFormats.cpp:203
-		{ CELL_GCM_TEXTURE_D1R5G5B5,                  MTL::PixelFormat::PixelFormatA1BGR5Unorm },         // 0x9D (gcm_enums.h:158); VKFormats.cpp:204
+		{ CELL_GCM_TEXTURE_R5G5B5A1,                  MTL::PixelFormat::PixelFormatA1BGR5Unorm },         // 0x97 (gcm_enums.h:152); VKFormats.cpp:203
+		{ CELL_GCM_TEXTURE_D1R5G5B5,                  MTL::PixelFormat::PixelFormatBGR5A1Unorm },         // 0x9D (gcm_enums.h:158); VKFormats.cpp:204
 #if defined(__APPLE__)
 		// Apple arm64 expands the upload to BGRA8, like the Intel build (TextureUtils.cpp).
 		{ CELL_GCM_TEXTURE_R6G5B5,                    MTL::PixelFormat::PixelFormatBGRA8Unorm },         // 0x8F (gcm_enums.h:145)
@@ -623,8 +625,9 @@ TEST(MTLMapTextureFormat, PackedFormatsUseTheGuestBitOrderWithAPermutedRead)
 	// The uploader keeps a packed format packed on this target (TextureUtils.cpp),
 	// so the host texture holds the guest bits unchanged.  Vulkan names the guest bit
 	// order on the same target (VKFormats.cpp:200-205).  Metal names its packed format
-	// from the most significant field, so the host channel order differs and the
-	// component layout must permute the read back to the guest channels.  R6G5B5 is
+	// from the least significant field (F-3), so B5G6R5, BGR5A1 and A1BGR5 hold the
+	// guest channels in guest order and the read is the identity; only ABGR4Unorm
+	// moves the fields, and the component layout rotates the read back.  R6G5B5 is
 	// the exception on Apple: it expands to BGRA8, like the Intel build.
 	EXPECT_EQ(CELL_GCM_TEXTURE_R5G6B5, 0x84u);   // gcm_enums.h:137
 	EXPECT_EQ(CELL_GCM_TEXTURE_R6G5B5, 0x8Fu);   // gcm_enums.h:145
@@ -638,10 +641,14 @@ TEST(MTLMapTextureFormat, PackedFormatsUseTheGuestBitOrderWithAPermutedRead)
 	};
 
 #if !defined(__APPLE__) || !defined(ARCH_X64)
-	constexpr std::array<MTL::TextureSwizzle, 4> one_bgr = {
-		MTL::TextureSwizzleOne, MTL::TextureSwizzleBlue, MTL::TextureSwizzleGreen, MTL::TextureSwizzleRed };
-	constexpr std::array<MTL::TextureSwizzle, 4> alpha_bgr = {
-		MTL::TextureSwizzleAlpha, MTL::TextureSwizzleBlue, MTL::TextureSwizzleGreen, MTL::TextureSwizzleRed };
+	constexpr std::array<MTL::TextureSwizzle, 4> one_rgb = {
+		MTL::TextureSwizzleOne, MTL::TextureSwizzleRed, MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue };
+	constexpr std::array<MTL::TextureSwizzle, 4> alpha_rgb = {
+		MTL::TextureSwizzleAlpha, MTL::TextureSwizzleRed, MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue };
+	// ABGR4Unorm holds guest A in host R, so each output channel reads its
+	// neighbour: guest A <- host R, R <- G, G <- B, B <- A.
+	constexpr std::array<MTL::TextureSwizzle, 4> rotate_abgr4 = {
+		MTL::TextureSwizzleRed, MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue, MTL::TextureSwizzleAlpha };
 #if defined(__APPLE__)
 	// Apple arm64 expands the R6G5B5 upload to BGRA8, like the Intel build below.
 	constexpr std::array<MTL::TextureSwizzle, 4> argb = {
@@ -649,18 +656,18 @@ TEST(MTLMapTextureFormat, PackedFormatsUseTheGuestBitOrderWithAPermutedRead)
 #endif
 
 	const packed_row packed[] = {
-		{ CELL_GCM_TEXTURE_R5G6B5,   MTL::PixelFormat::PixelFormatB5G6R5Unorm, one_bgr },   // VKFormats.cpp:201
+		{ CELL_GCM_TEXTURE_R5G6B5,   MTL::PixelFormat::PixelFormatB5G6R5Unorm, one_rgb },   // VKFormats.cpp:201
 #if defined(__APPLE__)
 		// Apple arm64 expands the upload to BGRA8, like the Intel build (TextureUtils.cpp);
 		// the guest channels already sit in the A-R-G-B order.
 		{ CELL_GCM_TEXTURE_R6G5B5,   MTL::PixelFormat::PixelFormatBGRA8Unorm, argb },
 #else
-		{ CELL_GCM_TEXTURE_R6G5B5,   MTL::PixelFormat::PixelFormatB5G6R5Unorm, one_bgr },   // VKFormats.cpp:202
+		{ CELL_GCM_TEXTURE_R6G5B5,   MTL::PixelFormat::PixelFormatB5G6R5Unorm, one_rgb },   // VKFormats.cpp:202
 #endif
-		{ CELL_GCM_TEXTURE_R5G5B5A1, MTL::PixelFormat::PixelFormatBGR5A1Unorm, alpha_bgr }, // VKFormats.cpp:203
-		{ CELL_GCM_TEXTURE_A1R5G5B5, MTL::PixelFormat::PixelFormatA1BGR5Unorm, alpha_bgr }, // VKFormats.cpp:205
-		{ CELL_GCM_TEXTURE_D1R5G5B5, MTL::PixelFormat::PixelFormatA1BGR5Unorm, one_bgr },   // VKFormats.cpp:204
-		{ CELL_GCM_TEXTURE_A4R4G4B4, MTL::PixelFormat::PixelFormatABGR4Unorm,  alpha_bgr }, // VKFormats.cpp:206
+		{ CELL_GCM_TEXTURE_R5G5B5A1, MTL::PixelFormat::PixelFormatA1BGR5Unorm, alpha_rgb }, // VKFormats.cpp:203
+		{ CELL_GCM_TEXTURE_A1R5G5B5, MTL::PixelFormat::PixelFormatBGR5A1Unorm, alpha_rgb }, // VKFormats.cpp:205
+		{ CELL_GCM_TEXTURE_D1R5G5B5, MTL::PixelFormat::PixelFormatBGR5A1Unorm, one_rgb },   // VKFormats.cpp:204
+		{ CELL_GCM_TEXTURE_A4R4G4B4, MTL::PixelFormat::PixelFormatABGR4Unorm,  rotate_abgr4 }, // VKFormats.cpp:206
 	};
 #else
 	// The Intel uploader expands every packed format to BGRA8 (TextureUtils.cpp),
@@ -694,11 +701,11 @@ TEST(MTLMapTextureFormat, PackedFormatsUseTheGuestBitOrderWithAPermutedRead)
 
 TEST(MTLMapSurfaceFormat, PackedSurfaceFormatsUseTheNativeSizedFormat)
 {
-	// Metal has no R5G6B5 or A1R5G5B5, so a packed surface uses the nearest native
-	// format.  The fragment output and the clear write the guest channels in the
-	// host order, and the surface read uses the identity layout, so the image is
-	// consistent inside Metal.  The guest memory boundary needs the permutation
-	// recorded in REVIEW-RSX-NATIVE.md R2.
+	// Metal has no R5G6B5 or A1R5G5B5 in the guest's field order as named from the
+	// top, so a packed surface uses the host format whose LSB-first name matches
+	// (F-3).  B5G6R5Unorm already holds R[15:11] G[10:5] B[4:0], and BGR5A1Unorm
+	// holds A[15] R[14:10] G[9:5] B[4:0], so the fragment output, the clear and the
+	// guest-memory boundary all agree without a permutation.
 	EXPECT_EQ(mtl::get_surface_color_format(rsx::surface_color_format::r5g6b5), MTL::PixelFormat::PixelFormatB5G6R5Unorm);
 	EXPECT_EQ(mtl::get_surface_color_format(rsx::surface_color_format::x1r5g5b5_z1r5g5b5), MTL::PixelFormat::PixelFormatBGR5A1Unorm);
 	EXPECT_EQ(mtl::get_surface_color_format(rsx::surface_color_format::x1r5g5b5_o1r5g5b5), MTL::PixelFormat::PixelFormatBGR5A1Unorm);

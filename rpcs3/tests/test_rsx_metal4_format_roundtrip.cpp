@@ -161,10 +161,12 @@ TEST(MTLFormatRoundTrip, Packed16ColourSurvivesTheUploadAndReadback)
 	}
 }
 
-TEST(MTLFormatRoundTrip, R5G6B5TradesTheRedAndBlueFields)
+TEST(MTLFormatRoundTrip, R5G6B5KeepsTheGuestWord)
 {
-	// Guest r5g6b5 is R[15:11] G[10:5] B[4:0]; the host word is B5G6R5Unorm, so
-	// pure guest red becomes pure host blue and vice versa.
+	// F-3: Metal names a packed format from the least significant field, so
+	// B5G6R5Unorm stores R[15:11] G[10:5] B[4:0], which is the guest r5g6b5
+	// layout exactly.  Pure guest red stays pure host red; only the byte order
+	// of the word changes, and the plane helper has already applied that.
 	const std::array<u16, 2> guest = { 0xF800u, 0x001Fu };
 	std::array<u8, 4> data{};
 	std::array<u8, 4> plane{};
@@ -180,8 +182,33 @@ TEST(MTLFormatRoundTrip, R5G6B5TradesTheRedAndBlueFields)
 	const u16 host_red = static_cast<u16>(plane[0] | (plane[1] << 8));
 	const u16 host_blue = static_cast<u16>(plane[2] | (plane[3] << 8));
 
-	EXPECT_EQ(host_red, 0x001Fu);
-	EXPECT_EQ(host_blue, 0xF800u);
+	EXPECT_EQ(host_red, 0xF800u);
+	EXPECT_EQ(host_blue, 0x001Fu);
+}
+
+TEST(MTLFormatRoundTrip, ThePackedWordPermutationIsTheIdentityExceptForABGR4)
+{
+	// F-3: the guest word and the host word are the same bits for every packed
+	// layout but ABGR4, whose fields sit one place off.  Every word must survive
+	// host -> guest -> host unchanged.
+	for (const u32 value : { 0x0000u, 0x1234u, 0x8001u, 0xFFFFu, 0xF00Fu })
+	{
+		for (const auto layout : { mtl::packed_word_layout::none,
+			mtl::packed_word_layout::r5g6b5,
+			mtl::packed_word_layout::bgr5a1,
+			mtl::packed_word_layout::a1bgr5,
+			mtl::packed_word_layout::abgr4 })
+		{
+			const u16 guest = static_cast<u16>(value);
+			const u16 host = mtl::packed_word_to_host(guest, layout);
+			EXPECT_EQ(mtl::packed_word_to_guest(host, layout), guest)
+				<< "word " << value << " layout " << static_cast<u32>(layout);
+		}
+	}
+
+	// ABGR4 rotates the fields: guest A4R4G4B4 (A high) -> ABGR4Unorm (A low).
+	EXPECT_EQ(mtl::packed_word_to_host(0xA123u, mtl::packed_word_layout::abgr4), 0x123Au);
+	EXPECT_EQ(mtl::packed_word_to_guest(0x123Au, mtl::packed_word_layout::abgr4), 0xA123u);
 }
 
 TEST(MTLFormatRoundTrip, OnlyThePacked16ColourFormatsNeedAFullConvert)

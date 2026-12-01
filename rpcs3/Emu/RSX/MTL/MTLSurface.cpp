@@ -528,9 +528,11 @@ namespace mtl
 		// using the stale pointer (R3-4).
 		if (copied)
 		{
-			encoder = cmd.open_compute();
-
-			if (encoder)
+			// L-25: only a copy that is still in the open compute encoder needs the
+			// producer barrier.  `scale_image` renders through a pass, which closed
+			// the encoder and carries the barrier itself, so opening an encoder that
+			// holds nothing but the barrier would add a pass for no ordering.
+			if ((encoder = cmd.current_compute()))
 			{
 				emit_content_barrier(encoder, *this, "copy in");
 			}

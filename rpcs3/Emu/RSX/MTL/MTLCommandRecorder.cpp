@@ -145,37 +145,16 @@ kernel void rsx_swap_16(device uint* data [[buffer(0)]], uint i [[thread_positio
 	data[i] = (value << 16) | (value >> 16);
 }
 
-kernel void rsx_permute_r5g6b5(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
+kernel void rsx_permute_abgr4_to_host(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
 {
 	const ushort value = data[i];
-	data[i] = ((value & 0x001Fu) << 11) | (value & 0x07E0u) | ((value >> 11) & 0x001Fu);
+	data[i] = (value << 4) | (value >> 12);
 }
 
-kernel void rsx_permute_x1r5g5b5_to_host(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
+kernel void rsx_permute_abgr4_to_guest(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
 {
 	const ushort value = data[i];
-	data[i] = ((value >> 15) & 0x0001u) | (((value >> 10) & 0x001Fu) << 1) |
-		(((value >> 5) & 0x001Fu) << 6) | ((value & 0x001Fu) << 11);
-}
-
-kernel void rsx_permute_x1r5g5b5_to_guest(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
-{
-	const ushort value = data[i];
-	data[i] = ((value & 0x0001u) << 15) | (((value >> 1) & 0x001Fu) << 10) |
-		(((value >> 6) & 0x001Fu) << 5) | ((value >> 11) & 0x001Fu);
-}
-
-kernel void rsx_permute_a1bgr5(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
-{
-	const ushort value = data[i];
-	data[i] = (value & 0x8000u) | ((value & 0x001Fu) << 10) |
-		(value & 0x03E0u) | ((value >> 10) & 0x001Fu);
-}
-
-kernel void rsx_permute_abgr4(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
-{
-	const ushort value = data[i];
-	data[i] = (value & 0xF0F0u) | ((value & 0x000Fu) << 8) | ((value >> 8) & 0x000Fu);
+	data[i] = (value >> 4) | (value << 12);
 }
 )";
 	} // namespace
@@ -235,11 +214,8 @@ kernel void rsx_permute_abgr4(device ushort* data [[buffer(0)]], uint i [[thread
 		m_bswap16 = make_pipeline("rsx_bswap16");
 		m_bswap32 = make_pipeline("rsx_bswap32");
 		m_swap_16 = make_pipeline("rsx_swap_16");
-		m_permute_r5g6b5 = make_pipeline("rsx_permute_r5g6b5");
-		m_permute_x1r5g5b5_to_host = make_pipeline("rsx_permute_x1r5g5b5_to_host");
-		m_permute_x1r5g5b5_to_guest = make_pipeline("rsx_permute_x1r5g5b5_to_guest");
-		m_permute_a1bgr5 = make_pipeline("rsx_permute_a1bgr5");
-		m_permute_abgr4 = make_pipeline("rsx_permute_abgr4");
+		m_permute_abgr4_to_host = make_pipeline("rsx_permute_abgr4_to_host");
+		m_permute_abgr4_to_guest = make_pipeline("rsx_permute_abgr4_to_guest");
 	}
 
 	MTL::ComputePipelineState* command_recorder::shuffle_pipeline(typeless_shuffle op) const
@@ -249,11 +225,8 @@ kernel void rsx_permute_abgr4(device ushort* data [[buffer(0)]], uint i [[thread
 		case typeless_shuffle::bswap16: return m_bswap16;
 		case typeless_shuffle::bswap32: return m_bswap32;
 		case typeless_shuffle::swap_16: return m_swap_16;
-		case typeless_shuffle::r5g6b5: return m_permute_r5g6b5;
-		case typeless_shuffle::x1r5g5b5_to_host: return m_permute_x1r5g5b5_to_host;
-		case typeless_shuffle::x1r5g5b5_to_guest: return m_permute_x1r5g5b5_to_guest;
-		case typeless_shuffle::a1bgr5: return m_permute_a1bgr5;
-		case typeless_shuffle::abgr4: return m_permute_abgr4;
+		case typeless_shuffle::abgr4_to_host: return m_permute_abgr4_to_host;
+		case typeless_shuffle::abgr4_to_guest: return m_permute_abgr4_to_guest;
 		case typeless_shuffle::none:
 		default: return nullptr;
 		}
@@ -2017,8 +1990,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// N10: the field-permutation kernels share the swap library, so each
 		// pipeline object is released here as well.
-		for (MTL::ComputePipelineState** state : { &m_swap_16, &m_permute_r5g6b5,
-			&m_permute_x1r5g5b5_to_host, &m_permute_x1r5g5b5_to_guest, &m_permute_a1bgr5, &m_permute_abgr4 })
+		for (MTL::ComputePipelineState** state : { &m_swap_16, &m_permute_abgr4_to_host,
+			&m_permute_abgr4_to_guest })
 		{
 			if (*state)
 			{
