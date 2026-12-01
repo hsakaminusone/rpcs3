@@ -128,11 +128,13 @@ namespace mtl
 		void get_present_source(u32 address, u32& width, u32& height, u32 pitch, u32 format, u8 eye,
 			MTL::Texture*& image);
 
-		// The presentation half of a flip (R6).  `present_compose` runs on the
-		// present thread: it acquires the drawable, runs the upscale and the
-		// compose into it, and submits.  `submit_present_request` is what the RSX
-		// thread calls; with `metal_present_thread` off it forwards synchronously,
-		// which is the pre-R6 behaviour.
+		// The presentation half of a flip (R6).  `present_compose` acquires the
+		// drawable, runs the upscale and the compose into it, and submits; it always
+		// encodes on the present recorder, so it always runs on the present queue
+		// (M-10).  `submit_present_request` is what the RSX thread calls; with
+		// `metal_present_thread` off it calls `present_compose` inline, so the RSX
+		// thread waits for its own composition but the drawable wait never sits in
+		// front of an RSX commit.
 		bool present_compose(const present_request& request);
 		bool submit_present_request(present_request&& request);
 

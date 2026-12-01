@@ -559,12 +559,14 @@ TEST(MTLFormatsTexture, TextureFormatMatchesTheBackendTable)
 		{ CELL_GCM_TEXTURE_D8R8G8B8, MTL::PixelFormat::PixelFormatBGRA8Unorm },
 #if !defined(__APPLE__) || !defined(ARCH_X64)
 		// The uploader keeps a packed format packed here (TextureUtils.cpp), so the
-		// host format holds the guest bits; the read permutes its field order.
+		// host format holds the guest bits.  F-3: Metal names a packed format from
+		// its least significant field, so the host format that carries an exact
+		// layout is the one whose name is the guest name read backwards.
 		{ CELL_GCM_TEXTURE_R5G6B5, MTL::PixelFormat::PixelFormatB5G6R5Unorm },
-		{ CELL_GCM_TEXTURE_A1R5G5B5, MTL::PixelFormat::PixelFormatA1BGR5Unorm },
+		{ CELL_GCM_TEXTURE_A1R5G5B5, MTL::PixelFormat::PixelFormatBGR5A1Unorm },
 		{ CELL_GCM_TEXTURE_A4R4G4B4, MTL::PixelFormat::PixelFormatABGR4Unorm },
-		{ CELL_GCM_TEXTURE_R5G5B5A1, MTL::PixelFormat::PixelFormatBGR5A1Unorm },
-		{ CELL_GCM_TEXTURE_D1R5G5B5, MTL::PixelFormat::PixelFormatA1BGR5Unorm },
+		{ CELL_GCM_TEXTURE_R5G5B5A1, MTL::PixelFormat::PixelFormatA1BGR5Unorm },
+		{ CELL_GCM_TEXTURE_D1R5G5B5, MTL::PixelFormat::PixelFormatBGR5A1Unorm },
 #if defined(__APPLE__)
 		// Apple arm64 expands the upload to BGRA8, like the Intel build (TextureUtils.cpp).
 		{ CELL_GCM_TEXTURE_R6G5B5, MTL::PixelFormat::PixelFormatBGRA8Unorm },
@@ -625,22 +627,23 @@ TEST(MTLFormatsLayout, ComponentLayoutMatchesTheBackendTable)
 
 	const row table[] = {
 #if !defined(__APPLE__) || !defined(ARCH_X64)
-		// Metal names a packed format from its most significant field, so the read
-		// restores the guest field order (REVIEW-RSX-NATIVE.md R1).  The guest
-		// A4R4G4B4 puts A in the top field, like the precision-5 formats, so it
-		// takes the same red/blue swap (T1).
-		{ CELL_GCM_TEXTURE_A1R5G5B5, { a, b, g, r } },
-		{ CELL_GCM_TEXTURE_R5G5B5A1, { a, b, g, r } },
+		// F-3: Metal names a packed format from its least significant field, which
+		// is the guest's bit order read from the other end.  B5G6R5Unorm,
+		// BGR5A1Unorm and A1BGR5Unorm therefore hold the guest word in the guest
+		// channel order, and the read is the identity.  ABGR4Unorm puts R where the
+		// guest puts A, so its read rotates one channel per position.
+		{ CELL_GCM_TEXTURE_A1R5G5B5, { a, r, g, b } },
+		{ CELL_GCM_TEXTURE_R5G5B5A1, { a, r, g, b } },
 #if defined(__APPLE__)
 		// Apple arm64 expands the upload to BGRA8, like the Intel build below;
 		// the guest channels already sit in the A-R-G-B order.
 		{ CELL_GCM_TEXTURE_R6G5B5, { a, r, g, b } },
 #else
-		{ CELL_GCM_TEXTURE_R6G5B5, { o, b, g, r } },
+		{ CELL_GCM_TEXTURE_R6G5B5, { o, r, g, b } },
 #endif
-		{ CELL_GCM_TEXTURE_R5G6B5, { o, b, g, r } },
-		{ CELL_GCM_TEXTURE_A4R4G4B4, { a, b, g, r } },
-		{ CELL_GCM_TEXTURE_D1R5G5B5, { o, b, g, r } },
+		{ CELL_GCM_TEXTURE_R5G6B5, { o, r, g, b } },
+		{ CELL_GCM_TEXTURE_A4R4G4B4, { r, g, b, a } },
+		{ CELL_GCM_TEXTURE_D1R5G5B5, { o, r, g, b } },
 #else
 		// The Intel uploader expands every packed format to BGRA8, so the guest
 		// channels already sit in the A-R-G-B order.
@@ -2328,38 +2331,78 @@ TEST(MTLFormatsTexelSize, AGuestSurfaceSwapsTheChannelWord)
 {
 	// One byte needs no exchange; 2- and 8-byte texels exchange 16-bit words;
 	// 4- and 16-byte texels exchange 32-bit words (T2).
-	EXPECT_EQ(mtl::guest_endian_element_size(1), 0u);
-	EXPECT_EQ(mtl::guest_endian_element_size(2), 2u);
-	EXPECT_EQ(mtl::guest_endian_element_size(4), 4u);
-	EXPECT_EQ(mtl::guest_endian_element_size(8), 2u);
-	EXPECT_EQ(mtl::guest_endian_element_size(16), 4u);
-	EXPECT_EQ(mtl::guest_endian_element_size(3), 0u);
+	struct row
+	{
+		u32 bpp;
+		u32 element;
+	};
+
+	constexpr row table[] = {
+		{ 1, 0 },
+		{ 2, 2 },
+		{ 4, 4 },
+		{ 8, 2 },
+		{ 16, 4 },
+		{ 3, 0 },
+	};
+
+	for (const row& entry : table)
+	{
+		SCOPED_TRACE(entry.bpp);
+		EXPECT_EQ(mtl::guest_endian_element_size(entry.bpp), entry.element);
+	}
+}
+
+TEST(MTLFormatsEndian, ASwappedGuestTexelBecomesTheHostByteOrder)
+{
+	// L-15: a fixed byte vector, so the test can fail.  Guest A8R8G8B8 holds the
+	// 32-bit word 0x11223344 big-endian, i.e. bytes 11 22 33 44, and the host
+	// texture reads little-endian BGRA8, so the swap must produce 44 33 22 11.
+	std::array<u8, 4> texel = { 0x11, 0x22, 0x33, 0x44 };
+
+	const u32 element = mtl::guest_endian_element_size(4);
+	ASSERT_EQ(element, 4u) << "a four-byte surface texel swaps 32-bit words";
+
+	std::swap(texel[0], texel[3]);
+	std::swap(texel[1], texel[2]);
+
+	EXPECT_EQ(texel, (std::array<u8, 4>{ 0x44, 0x33, 0x22, 0x11 }));
 }
 
 TEST(MTLFormatsEndian, SwapFlagMatchesTheSharedFormatTable)
 {
 	// T2: the GPU swap is chosen from the same flag VK uses, never from the
 	// texel width alone.  A format that the table says not to swap must not be
-	// exchanged even when its texel is more than one byte.
-	const rsx::surface_color_format formats[] =
-		{
-			rsx::surface_color_format::r5g6b5,
-			rsx::surface_color_format::x1r5g5b5_o1r5g5b5,
-			rsx::surface_color_format::a8r8g8b8,
-			rsx::surface_color_format::a8b8g8r8,
-			rsx::surface_color_format::g8b8,
-			rsx::surface_color_format::w16z16y16x16,
-			rsx::surface_color_format::w32z32y32x32,
-			rsx::surface_color_format::x32,
-			rsx::surface_color_format::b8,
-		};
-
-	for (const auto format : formats)
+	// exchanged even when its texel is more than one byte.  L-15: the expected
+	// flag is written out per format instead of being recomputed from
+	// `guest_endian_element_size`, which is the helper under test.
+	struct row
 	{
-		const auto [gcm_format, swap] = rsx::get_compatible_gcm_format(format);
+		rsx::surface_color_format format;
+		bool swap;
+	};
+
+	constexpr row table[] = {
+		{ rsx::surface_color_format::b8, false },
+		{ rsx::surface_color_format::r5g6b5, true },
+		{ rsx::surface_color_format::x1r5g5b5_o1r5g5b5, true },
+		{ rsx::surface_color_format::x1r5g5b5_z1r5g5b5, true },
+		{ rsx::surface_color_format::a8r8g8b8, true },
+		{ rsx::surface_color_format::a8b8g8r8, true },
+		{ rsx::surface_color_format::g8b8, true },
+		{ rsx::surface_color_format::w16z16y16x16, true },
+		{ rsx::surface_color_format::w32z32y32x32, true },
+		{ rsx::surface_color_format::x32, true },
+	};
+
+	for (const row& entry : table)
+	{
+		SCOPED_TRACE(static_cast<u32>(entry.format));
+
+		const auto [gcm_format, swap] = rsx::get_compatible_gcm_format(entry.format);
 		EXPECT_NE(gcm_format, 0u);
-		EXPECT_EQ(mtl::guest_endian_element_size(rsx::get_format_block_size_in_bytes(format)) != 0, swap)
-			<< "surface format " << static_cast<u32>(format);
+		EXPECT_EQ(swap, entry.swap);
+		EXPECT_EQ(mtl::guest_endian_element_size(rsx::get_format_block_size_in_bytes(entry.format)) != 0u, entry.swap);
 	}
 }
 

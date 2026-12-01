@@ -206,6 +206,12 @@ namespace mtl
 		MTL4::RenderCommandEncoder* open_pass(const MTL4::RenderPassDescriptor* descriptor, MTL4::RenderEncoderOptions options = MTL4::RenderEncoderOptionNone);
 		MTL4::ComputeCommandEncoder* open_compute();
 
+		// L-25: the compute encoder that is already open, or null.  A caller that
+		// only wants to emit a producer barrier uses this instead of open_compute(),
+		// so a copy that already crossed an encoder boundary does not pay for an
+		// encoder that carries nothing but the barrier.
+		MTL4::ComputeCommandEncoder* current_compute() const { return m_compute_encoder; }
+
 		// Byte-swap `size` bytes of `buffer` at `offset` in place, one guest element
 		// of `element_size` (2 or 4) at a time.  The copies around it are blits in
 		// the same compute encoder, and Metal 4 tracks no hazards, so the dispatch
@@ -453,11 +459,8 @@ namespace mtl
 		MTL::ComputePipelineState* m_bswap16 = nullptr;
 		MTL::ComputePipelineState* m_bswap32 = nullptr;
 		MTL::ComputePipelineState* m_swap_16 = nullptr;
-		MTL::ComputePipelineState* m_permute_r5g6b5 = nullptr;
-		MTL::ComputePipelineState* m_permute_x1r5g5b5_to_host = nullptr;
-		MTL::ComputePipelineState* m_permute_x1r5g5b5_to_guest = nullptr;
-		MTL::ComputePipelineState* m_permute_a1bgr5 = nullptr;
-		MTL::ComputePipelineState* m_permute_abgr4 = nullptr;
+		MTL::ComputePipelineState* m_permute_abgr4_to_host = nullptr;
+		MTL::ComputePipelineState* m_permute_abgr4_to_guest = nullptr;
 		MTL::Library* m_convert_library = nullptr;
 		MTL::ComputePipelineState* m_depth_to_pack = nullptr;
 		MTL::ComputePipelineState* m_pack_to_depth = nullptr;

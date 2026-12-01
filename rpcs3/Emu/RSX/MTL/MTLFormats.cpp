@@ -537,7 +537,7 @@ namespace mtl
 		case MTL::PixelFormat::PixelFormatB5G6R5Unorm:
 			return packed_word_layout::r5g6b5;
 		case MTL::PixelFormat::PixelFormatBGR5A1Unorm:
-			return packed_word_layout::x1r5g5b5;
+			return packed_word_layout::bgr5a1;
 		case MTL::PixelFormat::PixelFormatA1BGR5Unorm:
 			return packed_word_layout::a1bgr5;
 		case MTL::PixelFormat::PixelFormatABGR4Unorm:
@@ -552,28 +552,19 @@ namespace mtl
 		switch (layout)
 		{
 		case packed_word_layout::r5g6b5:
-			// The guest pack is R[15:11] G[10:5] B[4:0]; B5G6R5Unorm stores
-			// B[15:11] G[10:5] R[4:0].  The six green bits keep their place, so the
-			// permutation is its own inverse.
-			return static_cast<u16>(((value & 0x001Fu) << 11) | (value & 0x07E0u) | ((value >> 11) & 0x001Fu));
-		case packed_word_layout::x1r5g5b5:
-			// The guest pack is x[15] R[14:10] G[9:5] B[4:0]; BGR5A1Unorm is
-			// B[15:11] G[10:6] R[5:1] A[0].  The x1/o1 bit keeps its stored value:
-			// the guest alpha read is governed by the surface's component layout.
-			return static_cast<u16>(((value >> 15) & 0x0001u) |
-				(((value >> 10) & 0x001Fu) << 1) |
-				(((value >> 5) & 0x001Fu) << 6) |
-				((value & 0x001Fu) << 11));
+		case packed_word_layout::bgr5a1:
 		case packed_word_layout::a1bgr5:
-			// A1R5G5B5 (A[15] R[14:10] G[9:5] B[4:0]) against A1BGR5Unorm
-			// (A[15] B[14:10] G[9:5] R[4:0]): only the five-bit red and blue fields
-			// trade places.
-			return static_cast<u16>((value & 0x8000u) | ((value & 0x001Fu) << 10) |
-				(value & 0x03E0u) | ((value >> 10) & 0x001Fu));
+			// F-3: Metal names a packed format from the least significant field,
+			// which is the guest's bit order read from the other end.  These three
+			// host formats therefore carry the guest word unchanged: guest R5G6B5 is
+			// B5G6R5Unorm's R[15:11] G[10:5] B[4:0], guest x1/a1R5G5B5 is
+			// BGR5A1Unorm's A[15] R[14:10] G[9:5] B[4:0], and guest R5G5B5A1 is
+			// A1BGR5Unorm's R[15:11] G[10:6] B[5:1] A[0].
+			return value;
 		case packed_word_layout::abgr4:
-			// A4R4G4B4 (A[15:12] R[11:8] G[7:4] B[3:0]) against ABGR4Unorm
-			// (A[15:12] B[11:8] G[7:4] R[3:0]): the red and blue nibbles trade.
-			return static_cast<u16>((value & 0xF0F0u) | ((value & 0x000Fu) << 8) | ((value >> 8) & 0x000Fu));
+			// Guest A4R4G4B4 puts A in bits 15:12, ABGR4Unorm puts R there and A in
+			// 3:0, so every field moves one place: a rotate left by four.
+			return static_cast<u16>((value << 4) | (value >> 12));
 		case packed_word_layout::none:
 		default:
 			return value;
@@ -585,17 +576,12 @@ namespace mtl
 		switch (layout)
 		{
 		case packed_word_layout::r5g6b5:
+		case packed_word_layout::bgr5a1:
 		case packed_word_layout::a1bgr5:
+			return value;
 		case packed_word_layout::abgr4:
-			// These three permutations are self-inverse.
-			return packed_word_to_host(value, layout);
-		case packed_word_layout::x1r5g5b5:
-			// The inverse of the x1r5g5b5 mapping above: host BGR5A1 fields back to
-			// the guest x1R5G5B5 fields.
-			return static_cast<u16>(((value & 0x0001u) << 15) |
-				(((value >> 1) & 0x001Fu) << 10) |
-				(((value >> 6) & 0x001Fu) << 5) |
-				((value >> 11) & 0x001Fu));
+			// The inverse of the rotate left above.
+			return static_cast<u16>((value >> 4) | (value << 12));
 		case packed_word_layout::none:
 		default:
 			return value;
@@ -639,7 +625,7 @@ namespace mtl
 				return packed_word_layout::r5g6b5;
 			case rsx::surface_color_format::x1r5g5b5_z1r5g5b5:
 			case rsx::surface_color_format::x1r5g5b5_o1r5g5b5:
-				return packed_word_layout::x1r5g5b5;
+				return packed_word_layout::bgr5a1;
 			default:
 				return packed_word_layout::none;
 			}
@@ -675,15 +661,11 @@ namespace mtl
 		{
 			switch (layout)
 			{
-			case packed_word_layout::r5g6b5:
-				return typeless_shuffle::r5g6b5;
-			case packed_word_layout::x1r5g5b5:
-				return typeless_shuffle::x1r5g5b5_to_guest;
-			case packed_word_layout::a1bgr5:
-				return typeless_shuffle::a1bgr5;
 			case packed_word_layout::abgr4:
-				return typeless_shuffle::abgr4;
+				// Host word -> guest word: the rotate left, undone.
+				return typeless_shuffle::abgr4_to_guest;
 			default:
+				// Every other layout is the identity (F-3).
 				return typeless_shuffle::none;
 			}
 		}
@@ -692,14 +674,9 @@ namespace mtl
 		{
 			switch (layout)
 			{
-			case packed_word_layout::r5g6b5:
-				return typeless_shuffle::r5g6b5;
-			case packed_word_layout::x1r5g5b5:
-				return typeless_shuffle::x1r5g5b5_to_host;
-			case packed_word_layout::a1bgr5:
-				return typeless_shuffle::a1bgr5;
 			case packed_word_layout::abgr4:
-				return typeless_shuffle::abgr4;
+				// Guest word -> host word.
+				return typeless_shuffle::abgr4_to_host;
 			default:
 				return typeless_shuffle::none;
 			}
@@ -1032,17 +1009,20 @@ namespace mtl
 		// The uploader keeps a packed format packed (TextureUtils.cpp), so the
 		// host texture holds the guest bits unchanged.  Vulkan shows the guest bit
 		// order directly: it uses R5G6B5, R5G5B5A1, A1R5G5B5 and R4G4B4A4 on this
-		// target (VKFormats.cpp:200-205).  Metal names a packed format from the most
-		// significant field, so its B5G6R5, BGR5A1, A1BGR5 and ABGR4 carry the same
-		// bits in a different channel order.  get_texture_component_layout supplies
-		// the permutation that restores the guest channels.
+		// target (VKFormats.cpp:200-205).  Metal names a packed format from the
+		// least significant field (F-3), so B5G6R5, BGR5A1 and A1BGR5 carry the
+		// guest bits unchanged and the component layout is the identity; ABGR4 is
+		// the one host format whose fields sit one place off, and
+		// get_texture_component_layout rotates the read back to the guest channels.
 		case CELL_GCM_TEXTURE_R5G6B5:
 			return MTL::PixelFormat::PixelFormatB5G6R5Unorm;
 		case CELL_GCM_TEXTURE_R5G5B5A1:
-			return MTL::PixelFormat::PixelFormatBGR5A1Unorm;
+			// R[15:11] G[10:6] B[5:1] A[0] is A1BGR5Unorm's layout exactly.
+			return MTL::PixelFormat::PixelFormatA1BGR5Unorm;
 		case CELL_GCM_TEXTURE_A1R5G5B5:
 		case CELL_GCM_TEXTURE_D1R5G5B5:
-			return MTL::PixelFormat::PixelFormatA1BGR5Unorm;
+			// A[15] R[14:10] G[9:5] B[4:0] is BGR5A1Unorm's layout exactly.
+			return MTL::PixelFormat::PixelFormatBGR5A1Unorm;
 		case CELL_GCM_TEXTURE_A4R4G4B4:
 			return MTL::PixelFormat::PixelFormatABGR4Unorm;
 #else
@@ -1118,26 +1098,24 @@ namespace mtl
 		case CELL_GCM_TEXTURE_W32_Z32_Y32_X32_FLOAT:
 			return { MTL::TextureSwizzleAlpha, MTL::TextureSwizzleRed, MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue };
 #if !defined(__APPLE__) || !defined(ARCH_X64)
-		// The precision-5 formats.  Metal places the blue field where the guest
-		// places red, so the red and blue channels swap on the read.  R5G6B5 has no
-		// alpha field, so alpha reads as one.
+		// The precision-5 formats.  Metal names a packed format from the least
+		// significant field, so B5G6R5Unorm, BGR5A1Unorm and A1BGR5Unorm hold the
+		// guest word in the guest channel order: the read is the identity (F-3).
+		// R5G6B5 and D1R5G5B5 have no alpha field the guest reads, so alpha is
+		// forced opaque.
 		case CELL_GCM_TEXTURE_R5G6B5:
-			return { MTL::TextureSwizzleOne, MTL::TextureSwizzleBlue, MTL::TextureSwizzleGreen, MTL::TextureSwizzleRed };
+		case CELL_GCM_TEXTURE_D1R5G5B5:
+			return { MTL::TextureSwizzleOne, MTL::TextureSwizzleRed, MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue };
 		case CELL_GCM_TEXTURE_R5G5B5A1:
 		case CELL_GCM_TEXTURE_A1R5G5B5:
-			return { MTL::TextureSwizzleAlpha, MTL::TextureSwizzleBlue, MTL::TextureSwizzleGreen, MTL::TextureSwizzleRed };
-		case CELL_GCM_TEXTURE_D1R5G5B5:
-			// The D bit sits in the alpha field, which the guest does not read as
-			// alpha, so alpha is forced opaque.
-			return { MTL::TextureSwizzleOne, MTL::TextureSwizzleBlue, MTL::TextureSwizzleGreen, MTL::TextureSwizzleRed };
+			return { MTL::TextureSwizzleAlpha, MTL::TextureSwizzleRed, MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue };
 		case CELL_GCM_TEXTURE_A4R4G4B4:
-			// The guest stores A4R4G4B4: A[15:12], R[11:8], G[7:4], B[3:0].
-			// Metal's ABGR4 names its fields from the top, so host R holds guest
-			// B and host B holds guest R.  That is the same permutation as the
-			// precision-5 formats above, not a one-place rotation.  Vulkan's
-			// R4G4B4A4_UNORM_PACK16 name lists fields from the bottom, which is
-			// why it looks reversed there (T1).
-			return { MTL::TextureSwizzleAlpha, MTL::TextureSwizzleBlue, MTL::TextureSwizzleGreen, MTL::TextureSwizzleRed };
+			// The guest stores A4R4G4B4: A[15:12], R[11:8], G[7:4], B[3:0].  Metal's
+			// ABGR4Unorm names its fields from the bottom, so it is
+			// R[15:12] G[11:8] B[7:4] A[3:0]: host R holds guest A, host G holds
+			// guest R, and so on.  Every field is four bits wide, so the read is a
+			// channel rotation rather than a swap.
+			return { MTL::TextureSwizzleRed, MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue, MTL::TextureSwizzleAlpha };
 #else
 		// The Intel uploader expands every packed format to BGRA8, so the guest
 		// channels already sit in the A-R-G-B order.
@@ -1155,7 +1133,7 @@ namespace mtl
 #if defined(__APPLE__)
 			return { MTL::TextureSwizzleAlpha, MTL::TextureSwizzleRed, MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue };
 #else
-			return { MTL::TextureSwizzleOne, MTL::TextureSwizzleBlue, MTL::TextureSwizzleGreen, MTL::TextureSwizzleRed };
+			return { MTL::TextureSwizzleOne, MTL::TextureSwizzleRed, MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue };
 #endif
 		case CELL_GCM_TEXTURE_DEPTH24_D8:
 		case CELL_GCM_TEXTURE_DEPTH24_D8_FLOAT:

@@ -78,7 +78,9 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
     float4 position [[position]])
 {
     const uint2 limit = uint2(source.get_width() - 1, source.get_height() - 1);
-    const uint2 coord = min(uint2(position.xy * values.src_uv.zw), limit);
+    // L-34: sample the texel at the centre of the destination pixel, which is
+    // what vkCmdBlitImage's nearest filter does at a non-integer ratio.
+    const uint2 coord = min(uint2(floor((position.xy + 0.5) * values.src_uv.zw)), limit);
     blit_depth_output out;
     out.depth = source.read(coord);
     return out;
@@ -100,7 +102,8 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
     float4 position [[position]])
 {
     const uint2 limit = uint2(source.get_width() - 1, source.get_height() - 1);
-    const uint2 coord = min(uint2(position.xy * values.src_uv.zw), limit);
+    // L-34: the half-texel offset, as in blit_depth_fragment above.
+    const uint2 coord = min(uint2(floor((position.xy + 0.5) * values.src_uv.zw)), limit);
     blit_depth_stencil_output out;
     out.depth = source.read(coord);
     out.stencil = source_stencil.read(coord).x;
