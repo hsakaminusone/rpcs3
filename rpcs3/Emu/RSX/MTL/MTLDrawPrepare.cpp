@@ -806,15 +806,19 @@ namespace mtl
 					!expand &&
 					strip_topology(clause.primitive);
 
-				// D5: a u32 strip with restart disabled keeps 0xFFFF/0xFFFFFFFF as a
-				// real index, but Metal restarts a strip at its maximum index.  A strip
+				// D5: a u32 strip with restart disabled keeps 0xFFFFFFFF as a real
+				// index, but Metal restarts a strip at its maximum index.  A strip
 				// that names 0xFFFFFFFF is written as a list instead.  A quad strip
 				// cannot be listed from index position alone on this path, so it stays
 				// native and the guest's max index restarts it as before.
-				// The whole clause must be one draw: the conversion writes every index
-				// in the buffer, so a clause with subranges would draw the other
-				// subranges' geometry too.
-				const bool convert_strip = !expand && !widen && clause.is_single_draw() &&
+				//
+				// L6: a clause with subranges is converted one subrange at a time and the
+				// lists are joined, the same way the flat path joins its expansions.  A
+				// barrier already cut the strip, so no primitive spans two subranges and
+				// each list stands on its own.  The reservation is sized from the whole
+				// buffer, which is an upper bound: the joined conversion drops at least as
+				// many vertices as the subranges do between them.
+				const bool convert_strip = !expand && !widen &&
 					type == rsx::index_array_type::u32 &&
 					!ctx.register_state->restart_index_enabled() &&
 					(clause.primitive == rsx::primitive_type::line_strip || clause.primitive == rsx::primitive_type::triangle_strip) &&
@@ -846,8 +850,57 @@ namespace mtl
 					const u32 index_base = ctx.register_state->vertex_data_base_index();
 
 					vertex_input_state result;
-					result.vertex_draw_count = convert_strip_to_list({ static_cast<std::byte*>(list_dst), list_length },
-						command.raw_index_buffer, clause.primitive, index_base, result.min_index, result.max_index);
+					u32 cursor = 0;
+					bool have_bounds = false;
+
+					const auto convert_range = [&](u32 first_index, u32 element_count)
+					{
+						const u32 source_offset = first_index * sizeof(u32);
+
+						if (source_offset >= command.raw_index_buffer.size() || cursor >= list_count)
+						{
+							return;
+						}
+
+						const u32 source_bytes = std::min<u32>(
+							element_count * sizeof(u32),
+							static_cast<u32>(command.raw_index_buffer.size()) - source_offset);
+
+						u32 range_min = 0;
+						u32 range_max = 0;
+						const u32 written = convert_strip_to_list(
+							{ static_cast<std::byte*>(list_dst) + cursor * sizeof(u32), (list_count - cursor) * sizeof(u32) },
+							command.raw_index_buffer.subspan(source_offset, source_bytes),
+							clause.primitive, index_base, range_min, range_max);
+
+						if (written)
+						{
+							result.min_index = have_bounds ? std::min(result.min_index, range_min) : range_min;
+							result.max_index = have_bounds ? std::max(result.max_index, range_max) : range_max;
+							have_bounds = true;
+						}
+
+						cursor += written;
+					};
+
+					if (clause.is_single_draw())
+					{
+						convert_range(0, source_count);
+					}
+					else
+					{
+						for (const auto& range : clause.get_subranges())
+						{
+							convert_range(range.first, range.count);
+						}
+					}
+
+					if (!cursor)
+					{
+						return {};
+					}
+
+					result.vertex_draw_count = cursor;
 					result.has_index_buffer = true;
 					result.index_type = rsx::index_array_type::u32;
 					result.index_offset = list_offset;

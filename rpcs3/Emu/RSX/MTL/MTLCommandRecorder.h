@@ -78,6 +78,9 @@ namespace mtl
 		// slot can still run, because the GPU reads the staged words at execution
 		// time, not at encode time (HLD-04 §4 invariant 2).
 		u32 label_staging_offset = 0;
+		// The bytes of the slot's resolve-parameter region that its command buffers
+		// already reference (L32).  Reset with the slot, like the label region.
+		u32 resolve_params_offset = 0;
 		// True when the slot's command buffer has been begun since its last end.
 		bool buffer_open = false;
 		// The number of label addresses in `labels` that belong to a command
@@ -356,6 +359,15 @@ namespace mtl
 		static constexpr u32 label_staging_capacity = 4096;
 		static constexpr u32 label_staging_bytes = label_staging_capacity * sizeof(u32);
 
+		// L32: the resolve kernels read a 16-byte parameter block.  The blocks come
+		// from a region of one shared buffer per frame slot, bump-allocated and
+		// reset with the slot, for the same reason the label words are staged per
+		// slot: the GPU reads them when the command buffer runs, not when it is
+		// encoded, so the region is only rewritten once its slot has completed.
+		// 4 KiB is 256 resolves in one frame, far past any real one; a frame that
+		// spends it falls back to a fresh buffer rather than stalling.
+		static constexpr u32 resolve_params_bytes = 4096;
+
 		// A1/N26: the per-slot command-buffer pool.  Sixteen commits in one frame is
 		// already far past a normal frame (a mid-frame commit exists for a label
 		// acquire or a read-back), so the cap bounds a pathological title without
@@ -363,6 +375,15 @@ namespace mtl
 		static constexpr u32 max_slot_command_buffers = 16;
 
 		void release_slot(frame_slot& slot);
+		// L32: a resolve parameter block, either from the slot's region or, when the
+		// region is spent, from a buffer released with the commit that reads it.
+		struct resolve_params_block
+		{
+			MTL::Buffer* buffer = nullptr;
+			void* contents = nullptr;
+			u64 address = 0;
+		};
+		resolve_params_block alloc_resolve_params();
 		bool allocate_slot(frame_slot& slot);
 		u64 commit_slot(frame_slot& slot, u32 index, u32 generation, MTL4::CommandBuffer* buffer);
 		void on_feedback(u32 index, u32 generation, MTL4::CommitFeedback* feedback);
@@ -488,6 +509,10 @@ namespace mtl
 		MTL::SharedEvent* m_completion_event = nullptr;
 		u64 m_completion_sequence = 0;
 		MTL::Buffer* m_label_staging = nullptr;
+		// The per-slot resolve-parameter regions (L32).  One buffer, one region per
+		// slot, so a block written for one frame slot is never rewritten while that
+		// slot is in flight.
+		MTL::Buffer* m_resolve_params = nullptr;
 		// TODO(excise): level 2; one word per slot, the GPU's own copy of the last
 		// label it wrote.  It separates "the copy did not land" from "the guest
 		// consumed the word".  The pointer stays declared in every build; only its

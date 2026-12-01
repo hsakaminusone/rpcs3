@@ -1415,6 +1415,18 @@ namespace mtl
 				sampler_capture.border_axis_mask = 0;
 			}
 
+			// L26: the guest mip count describes a chain the host did not build.
+			// A source that is not an ordinary shader read - a render target read
+			// back as a texture, or the temporary a deferred request resolves into
+			// - is one level, so the LOD range and the bias are zeroed instead of
+			// clamped to a chain that does not exist (VKDraw.cpp:482-518).
+			if (descriptor->upload_context != rsx::texture_upload_context::shader_read)
+		{
+				sampler_capture.min_lod = 0.0f;
+				sampler_capture.max_lod = 0.0f;
+				sampler_capture.lod_bias = 0.0f;
+			}
+
 			frame.fragment_textures[i] = frame.textures.resolve_texture_bind(
 				frame.recorder, descriptor,
 				frame.samplers.get(sampler_capture), deferred);
