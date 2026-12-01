@@ -839,6 +839,52 @@ namespace mtl
 		return layout.group == (mode <= 1 ? 4u : 2u);
 	}
 
+	bool plan_depth_word_shuffle(MTL::PixelFormat colour, u32 mode, bool to_host, typeless_shuffle& op)
+	{
+		const colour_layout_info layout = classify_colour_layout(colour);
+
+		if (layout.packed)
+		{
+			return plan_packed_word_shuffle(colour, mode, to_host, op);
+		}
+
+		op = typeless_shuffle::none;
+
+		if (mode <= 1)
+		{
+			const u32 texel = get_texel_size(colour);
+
+			// A four-byte colour texel holds the kernel's 32-bit guest word
+			// unchanged.  BGRA8, RGBA8 and R32F are byte-identical, and RG16Unorm
+			// names its low 16-bit half first exactly as the guest does (M-5).
+			if (texel == 4 && (layout.group == 4 || layout.group == 2))
+			{
+				return true;
+			}
+
+			// A two-byte colour texel splits one word into two: R16Unorm reads the
+			// high half first, so the halves exchange; RG8Unorm reads the bytes in
+			// guest order, so the whole word reverses.
+			if (texel == 2 && layout.group == 2)
+			{
+				op = typeless_shuffle::swap_16;
+				return true;
+			}
+
+			if (texel == 2 && layout.group == 1)
+			{
+				op = typeless_shuffle::bswap32;
+				return true;
+			}
+
+			return false;
+		}
+
+		// Modes 2 and 3 pack a 16-bit word; only a plain two-byte format carries it
+		// unchanged.
+		return get_texel_size(colour) == 2 && layout.group == 2;
+	}
+
 	void decode_packed16_plane(void* dst, const void* src, u32 width, u32 height, u32 src_pitch, rsx::surface_color_format format)
 	{
 		ensure(packed_format_needs_convert(format));

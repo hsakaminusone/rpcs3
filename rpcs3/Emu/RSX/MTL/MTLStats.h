@@ -34,6 +34,7 @@ namespace mtl
 		std::atomic<u64> readback_bytes{0};
 		std::atomic<u64> memory_pressure_events{0};
 		std::atomic<u64> section_evictions{0};
+		std::atomic<u64> surfaces_freed{0};
 
 		static stats& get()
 		{
@@ -46,7 +47,7 @@ namespace mtl
 			for (std::atomic<u64>* counter : {&render_encoders, &compute_encoders, &commits, &gpu_waits,
 					 &wait_microseconds, &pass_restarts, &draws_skipped, &ring_drops, &draws_skipped_compiling,
 					 &interpreter_draws, &interpreter_refusals, &latched_failures, &upload_bytes, &readback_bytes,
-					 &memory_pressure_events, &section_evictions})
+					 &memory_pressure_events, &section_evictions, &surfaces_freed})
 			{
 				counter->store(0, std::memory_order_relaxed);
 			}
@@ -58,9 +59,11 @@ namespace mtl
 	// Metal Capture is enabled in the app's Info.plist.  Zero disables it.
 	// `RPCS3_MTL_CAPTURE=<frame>` overrides the setting so a capture can be taken
 	// without editing the configuration.
+	// EXCISE-BEGIN mtl-gpu-capture
 	void capture_begin_frame(u64 frame, MTL::Device* device, MTL4::CommandQueue* queue);
 	void capture_end_frame(u64 frame);
 	bool capture_active();
+	// EXCISE-END mtl-gpu-capture
 }
 
 #endif // RSX_ENABLE_METAL4

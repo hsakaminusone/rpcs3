@@ -902,7 +902,10 @@ namespace rsx
 		buffered_section() = default;
 		~buffered_section() = default;
 
-		void reset(const address_range32& memory_range);
+		// M-16: `requires_page_aligned_protection` is the backend trait for a host
+		// page larger than the guest's 4 KB unit.  Only such a backend has to move
+		// a sub-page section to hash protection.
+		void reset(const address_range32& memory_range, bool requires_page_aligned_protection = false);
 
 	protected:
 		void invalidate_range();
@@ -1135,7 +1138,7 @@ namespace rsx
 			destroy();
 
 			// Superclass
-			rsx::buffered_section::reset(memory_range);
+			rsx::buffered_section::reset(memory_range, traits::requires_page_aligned_protection);
 
 			// Reset member variables to the default
 			width = 0;

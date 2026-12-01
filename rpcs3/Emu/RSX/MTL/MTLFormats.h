@@ -199,6 +199,14 @@ namespace mtl
 	// already carries the guest word.  False when the format cannot carry it.
 	bool plan_packed_word_shuffle(MTL::PixelFormat colour, u32 mode, bool to_host, typeless_shuffle& op);
 
+	// Plan the word pass of a depth <-> colour conversion, including the guest
+	// formats whose colour texel is narrower than the 32-bit depth word.  Modes 0
+	// and 1 write one 32-bit word per depth texel; a two-byte colour format reads
+	// it as two texels, so the row has twice as many texels.  `op` is applied to
+	// the pack buffer before it reaches the colour texture (`to_host`) or after it
+	// leaves it.  False when no route preserves the guest bits (M-5).
+	bool plan_depth_word_shuffle(MTL::PixelFormat colour, u32 mode, bool to_host, typeless_shuffle& op);
+
 	// Decode guest packed 16-bit colour words into the Metal packed plane: the inverse
 	// of encode_packed16_plane.  dst rows are width * 2 bytes; src rows are src_pitch
 	// bytes apart with 2 bytes per texel.  r5g6b5 (B5G6R5Unorm) trades the five-bit red

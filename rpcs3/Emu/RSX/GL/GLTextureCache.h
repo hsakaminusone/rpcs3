@@ -31,6 +31,7 @@ namespace gl
 		using viewable_image_type     = gl::viewable_image*;
 
 		static constexpr bool requires_feedback_loop_copy = false;
+		static constexpr bool requires_page_aligned_protection = false;
 	};
 
 	class cached_texture_section : public rsx::cached_texture_section<gl::cached_texture_section, gl::texture_cache_traits>

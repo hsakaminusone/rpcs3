@@ -54,7 +54,15 @@ namespace mtl
 	};
 
 	// The generic store is not forked (HLD-02 I10); only the traits above are Metal.
-	using surface_cache = rsx::surface_store<surface_cache_traits>;
+	class surface_cache : public rsx::surface_store<surface_cache_traits>
+	{
+	public:
+		// M-1: drop invalidated surfaces that nothing references and whose slot has
+		// completed, then run the store's usual pressure cleanup.  Metal 4 command
+		// buffers hold no references, so `has_refs()` alone is not proof the GPU is
+		// done; `is_reusable_now()` and the age guard are.
+		void trim(command_recorder& cmd, rsx::problem_severity severity);
+	};
 }
 
 #endif // RSX_ENABLE_METAL4

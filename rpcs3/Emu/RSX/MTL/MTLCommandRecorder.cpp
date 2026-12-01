@@ -46,6 +46,7 @@ namespace mtl
 		m_device = dev.dev();
 		m_queue = queue ? queue : dev.queue();
 		m_compiler = dev.compiler();
+		m_task_options = dev.pipeline_task_options();
 		m_resources = &resources;
 		m_lost = &dev.lost_flag();
 		m_feedback = std::make_shared<feedback_owner>();
@@ -924,7 +925,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		NS::Error* error = nullptr;
-		MTL::RenderPipelineState* state = m_compiler->newRenderPipelineState(descriptor, nullptr, &error);
+		MTL::RenderPipelineState* state = m_compiler->newRenderPipelineState(descriptor, m_task_options, &error);
 
 		vertex_function->release();
 		fragment_function->release();
@@ -1360,8 +1361,19 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		const u32 guest_texel = mode <= 1 ? 4u : 2u;
+		const u32 colour_texel = get_texel_size(colour_side.image->pixelFormat());
 
-		if (src_w != dst_w || src_h != dst_h || get_texel_size(colour_side.image->pixelFormat()) != guest_texel)
+		// The two sides must name the same guest bytes per row, not the same texel
+		// count: modes 0 and 1 write one 32-bit word per depth texel, which a
+		// two-byte colour format reads as two texels (M-5).
+		const s32 depth_w = depth_side.rect.x2 - depth_side.rect.x1;
+		const s32 depth_h = depth_side.rect.y2 - depth_side.rect.y1;
+		const s32 colour_w = colour_side.rect.x2 - colour_side.rect.x1;
+		const s32 colour_h = colour_side.rect.y2 - colour_side.rect.y1;
+
+		if (!colour_texel || depth_w <= 0 || depth_h <= 0 || colour_w <= 0 || colour_h <= 0 ||
+			depth_h != colour_h ||
+			static_cast<u64>(colour_w) * colour_texel != static_cast<u64>(depth_w) * guest_texel)
 		{
 			return false;
 		}
@@ -1384,11 +1396,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return false;
 		}
 
-		// N10: a packed 16-bit colour side needs its field permutation; a plain
-		// 16-bit side carries the guest word unchanged.  Anything else has no
-		// 16-bit guest word to pack into.
-		typeless_shuffle packed_shuffle = typeless_shuffle::none;
-		return plan_packed_word_shuffle(colour_side.image->pixelFormat(), mode, true, packed_shuffle);
+		// N10/M-5: the colour side may be a packed 16-bit format, a plain format
+		// that carries the word unchanged, or a two-byte format that splits it.
+		typeless_shuffle word_shuffle = typeless_shuffle::none;
+		return plan_depth_word_shuffle(colour_side.image->pixelFormat(), mode, true, word_shuffle);
 	}
 
 	bool command_recorder::copy_typeless(command_recorder& cmd, const typeless_region& src, const typeless_region& dst)
@@ -1421,8 +1432,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		const MTL::PixelFormat src_format = src.image->pixelFormat();
 		const MTL::PixelFormat dst_format = dst.image->pixelFormat();
-		const MTL::Origin src_origin = MTL::Origin::Make(src.rect.x1, src.rect.y1, 0);
-		const MTL::Origin dst_origin = MTL::Origin::Make(dst.rect.x1, dst.rect.y1, 0);
+		const MTL::Origin src_origin = MTL::Origin::Make(src.rect.x1, src.rect.y1, src.z);
+		const MTL::Origin dst_origin = MTL::Origin::Make(dst.rect.x1, dst.rect.y1, dst.z);
 		const MTL::Size extent = MTL::Size::Make(src_w, src_h, 1);
 
 		if (src_format == dst_format)
@@ -1496,8 +1507,13 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return false;
 		}
 
-		const u32 width = static_cast<u32>(src_w);
-		const u32 height = static_cast<u32>(src_h);
+		// The kernel runs over the depth grid.  The colour side may have twice as
+		// many texels of half the width, so its extent is separate (M-5).
+		const u32 width = static_cast<u32>(depth_side.rect.x2 - depth_side.rect.x1);
+		const u32 height = static_cast<u32>(depth_side.rect.y2 - depth_side.rect.y1);
+		const u32 colour_width = static_cast<u32>(colour_side.rect.x2 - colour_side.rect.x1);
+		const MTL::Size depth_extent = MTL::Size::Make(width, height, 1);
+		const MTL::Size colour_extent = MTL::Size::Make(colour_width, height, 1);
 		const u32 depth_row = utils::align(width * depth_plane_texel_size(depth_side.image->pixelFormat()), 256u);
 		const u32 pack_row = utils::align(width * guest_texel, 256u);
 		const bool stencil = rsx::is_depth_stencil_format(depth_side.depth_format) &&
@@ -1533,16 +1549,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		params->reserved0 = 0;
 		params->reserved1 = 0;
 
-		// N10: the depth kernel reads and writes guest 16-bit words.  A packed
-		// colour texture stores a permuted word on the host side, so convert it as
-		// it crosses the pack buffer.
+		// N10/M-5: the depth kernel reads and writes guest words.  A packed or
+		// narrower colour format stores a permuted or split word on the host side,
+		// so convert it as it crosses the pack buffer.
 		typeless_shuffle packed_to_host = typeless_shuffle::none;
 		typeless_shuffle packed_to_guest = typeless_shuffle::none;
 
-		if (!plan_packed_word_shuffle(colour_side.image->pixelFormat(), mode, true, packed_to_host) ||
-			!plan_packed_word_shuffle(colour_side.image->pixelFormat(), mode, false, packed_to_guest))
+		if (!plan_depth_word_shuffle(colour_side.image->pixelFormat(), mode, true, packed_to_host) ||
+			!plan_depth_word_shuffle(colour_side.image->pixelFormat(), mode, false, packed_to_guest))
 		{
-			rsx_log.error("Metal 4: a depth conversion reached the encoder without a packed-word plan");
+			rsx_log.error("Metal 4: a depth conversion reached the encoder without a word plan");
 			cmd.resources().defer_release(depth_buffer);
 			cmd.resources().defer_release(pack_buffer);
 			cmd.resources().defer_release(stencil_buffer);
@@ -1556,7 +1572,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (src_is_depth)
 		{
-			encoder->copyFromTexture(depth_side.image, depth_side.slice, depth_side.level, src_origin, extent,
+			encoder->copyFromTexture(depth_side.image, depth_side.slice, depth_side.level, src_origin, depth_extent,
 				depth_buffer, 0, depth_row, depth_bytes, depth_option);
 
 			if (stencil)
@@ -1571,7 +1587,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 					return false;
 				}
 
-				encoder->copyFromTexture(depth_side.image, depth_side.slice, depth_side.level, src_origin, extent,
+				encoder->copyFromTexture(depth_side.image, depth_side.slice, depth_side.level, src_origin, depth_extent,
 					stencil_buffer, 0, stencil_row, stencil_bytes, stencil_option);
 			}
 
@@ -1598,12 +1614,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				return false;
 			}
 
-			encoder->copyFromBuffer(pack_buffer, 0, pack_row, pack_bytes, extent,
+			encoder->copyFromBuffer(pack_buffer, 0, pack_row, pack_bytes, colour_extent,
 				dst.image, dst.slice, dst.level, dst_origin);
 		}
 		else
 		{
-			encoder->copyFromTexture(colour_side.image, colour_side.slice, colour_side.level, src_origin, extent,
+			encoder->copyFromTexture(colour_side.image, colour_side.slice, colour_side.level, src_origin, colour_extent,
 				pack_buffer, 0, pack_row, pack_bytes);
 
 			// N10: the colour texture gave the host packed word; the pack kernel
@@ -1629,7 +1645,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
 
-			encoder->copyFromBuffer(depth_buffer, 0, depth_row, depth_bytes, extent,
+			encoder->copyFromBuffer(depth_buffer, 0, depth_row, depth_bytes, depth_extent,
 				dst.image, dst.slice, dst.level, dst_origin, depth_option);
 
 			if (stencil)
@@ -1644,7 +1660,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 					return false;
 				}
 
-				encoder->copyFromBuffer(stencil_buffer, 0, stencil_row, stencil_bytes, extent,
+				encoder->copyFromBuffer(stencil_buffer, 0, stencil_row, stencil_bytes, depth_extent,
 					dst.image, dst.slice, dst.level, dst_origin, stencil_option);
 			}
 		}
@@ -2156,15 +2172,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		m_resources->set_open_commit_value(m_completion_sequence + 1);
 
-		// The ring is idle, so nothing can reference a deferred object (HLD-02 §4).
+		// M-7: every heap in the empty list got there through a release that the
+		// timeline already passed (or through a release recorded before the first
+		// commit), so it is safe to reclaim now.  Waiting for the whole ring to go
+		// idle left the list uncollected for most of a session.
 		{
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "recorder/begin frame/gc");
 
-			if (ring_idle())
-			{
-				m_resources->garbage_collect();
-			}
+			m_resources->garbage_collect();
 		}
 
 		{
@@ -2276,7 +2292,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			if (!slot.buffers[index])
 			{
-				die("command buffer allocation failed");
+				// L-15: a missing command buffer is an allocation failure the caller
+				// already handles as device loss; throwing here killed the process
+				// before the core could report it.
+				rsx_log.error("Metal 4: command buffer allocation failed");
+				return false;
 			}
 		}
 
@@ -2370,10 +2390,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 #if MTL_DIAGNOSTICS
 		// TODO(excise): level 1; the commit stamp the feedback lag is measured from.
-		slot.debug_commit_time.store(debug_now_seconds(), std::memory_order_relaxed);
+		slot.diagnostic_commit_time.store(debug_now_seconds(), std::memory_order_relaxed);
 #endif
 		// TODO(excise): level 4; deep-probe line.
-		MTL_NOTE(4, "Metal 4: slot %u submitted at %.3f, %s %p", m_slot, slot.debug_commit_time.load(std::memory_order_relaxed), m_drawable ? "with drawable" : "no drawable", static_cast<const void*>(m_drawable));
+		MTL_NOTE(4, "Metal 4: slot %u submitted at %.3f, %s %p", m_slot, slot.diagnostic_commit_time.load(std::memory_order_relaxed), m_drawable ? "with drawable" : "no drawable", static_cast<const void*>(m_drawable));
 
 		// The drawable is signalled only after the commit that fills it, so the
 		// present is ordered behind the frame (C7, HLD-03 §4.9).
@@ -2966,7 +2986,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			MTL_PERF_GAUGE(1, "frame/gpu us", (feedback->GPUEndTime() - feedback->GPUStartTime()) * 1e6);
 			// The commit stamp is written on the RSX thread, so it is read once here
 			// rather than taken as a plain value on this callback thread.
-			const f64 committed = m_slots[index].debug_commit_time.load(std::memory_order_relaxed);
+			const f64 committed = m_slots[index].diagnostic_commit_time.load(std::memory_order_relaxed);
 			// TODO(excise): level 1; instantaneous value.
 			MTL_PERF_GAUGE(1, "frame/gpu wait us", (feedback->GPUStartTime() - committed) * 1e6);
 		}
@@ -2974,8 +2994,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// TODO(excise): level 4; deep-probe line.
 		MTL_NOTE(4, "Metal 4: feedback for slot %u: gpu %.3f..%.3f, commit %.3f, start lag %.3f, delivery lag %.3f",
 			index, feedback->GPUStartTime(), feedback->GPUEndTime(),
-			m_slots[index].debug_commit_time.load(std::memory_order_relaxed),
-			feedback->GPUStartTime() - m_slots[index].debug_commit_time.load(std::memory_order_relaxed),
+			m_slots[index].diagnostic_commit_time.load(std::memory_order_relaxed),
+			feedback->GPUStartTime() - m_slots[index].diagnostic_commit_time.load(std::memory_order_relaxed),
 			debug_now_seconds() - feedback->GPUEndTime());
 
 		// A feedback of a commit the ring already abandoned carries an older

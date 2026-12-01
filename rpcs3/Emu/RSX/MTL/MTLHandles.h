@@ -8,6 +8,7 @@
 #include "Emu/RSX/Utils/color_utils.hpp"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 
@@ -55,6 +56,14 @@ namespace mtl
 
 		MTL::Allocation* allocation() const { return m_allocation; }
 
+		// Ownership has been handed to a timeline; the destructor must not release
+		// the allocation a second time.
+		void disown()
+		{
+			m_allocation = nullptr;
+			m_owned = false;
+		}
+
 		resource_manager* m_resources = nullptr;
 
 	private:
@@ -66,6 +75,11 @@ namespace mtl
 	// remap vector (GLTexture.cpp:894).
 	std::array<MTL::TextureSwizzle, 4> apply_swizzle_remap(const std::array<MTL::TextureSwizzle, 4>& layout, const rsx::texture_channel_remap_t& decoded_remap);
 
+	// Bumped whenever a cached texture view is retired.  A texture unit's cached
+	// binding is resolved only when its registers change, so the renderer compares
+	// this generation each draw and invalidates every unit when it moved.
+	inline std::atomic<u64> texture_view_generation{0};
+
 	// One Metal texture.  It is the surface store's image_storage_type, so it is
 	// always owned by a std::unique_ptr (HLD-01 §3.3; HLD-02 §3.2).  It is
 	// polymorphic because the generic store cross-casts an image to rsx::ref_counted
@@ -74,7 +88,11 @@ namespace mtl
 	{
 	public:
 		explicit texture(resource_manager* resources) : handle(resources) { m_image = this; }
-		virtual ~texture() = default;
+
+		// F-2: a view can still be named by an argument table or an in-flight
+		// command buffer when its root dies (a section purge destroys the root),
+		// so the root hands the views to the timeline on the way out.
+		virtual ~texture() { retire_views(); }
 
 		void assign(MTL::Texture* value) { adopt(value); }
 		MTL::Texture* value() const { return static_cast<MTL::Texture*>(allocation()); }
@@ -112,7 +130,23 @@ namespace mtl
 			}
 
 			m_native_layout = layout;
+			retire_views();
+		}
+
+		// The views may be named by argument tables or command buffers that the GPU
+		// has not finished.  Metal 4 retains nothing for them, so hand each view's
+		// allocation to the resource timeline instead of destroying it with the
+		// map.  The view object itself releases nothing after disown().
+		void retire_views()
+		{
+			for (auto& [key, view] : m_views)
+			{
+				retire_view(view);
+			}
+
 			m_views.clear();
+			retire_view(m_format_view);
+			m_format_view_format = MTL::PixelFormat::PixelFormatInvalid;
 		}
 
 		std::array<MTL::TextureSwizzle, 4> get_native_component_layout() const { return m_native_layout; }
@@ -133,6 +167,8 @@ namespace mtl
 		virtual texture* stencil_view();
 
 	private:
+		void retire_view(std::unique_ptr<texture>& view);
+
 		texture* m_image = nullptr;
 		std::unordered_map<u32, std::unique_ptr<texture>> m_views;
 		std::unique_ptr<texture> m_format_view;

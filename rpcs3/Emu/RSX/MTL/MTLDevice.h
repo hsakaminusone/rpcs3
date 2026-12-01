@@ -4,8 +4,11 @@
 #include "MTLAvailability.h"
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Metal 4 backend port surface (docs/research/metal4/08 §2; HLD-01 §3.1).
@@ -113,7 +116,9 @@ namespace mtl
 		// flushed to its own session file.  Called at a frame boundary with the
 		// shader-job count and whether the registry is idle; a compiler is never
 		// swapped under an in-flight link.  Generation zero is never retired: the
-		// interpreter holds it for the whole session.
+		// interpreter and the fixed pipelines cache its pointer.  M-14: it is
+		// flushed in place after the first five seconds of idle, so the boot storm
+		// reaches disk during the session rather than only at clean exit.
 		void maybe_rotate_archive(u64 compiled_pipelines, bool jobs_idle);
 
 		// The 16-bool contract struct (RSXThread.h:80-98), Metal 4 plan
@@ -132,7 +137,7 @@ namespace mtl
 		device() = default;
 		bool init();
 		bool open_pipeline_archive();
-		void import_guest_window();
+		bool import_guest_window();
 
 		// One compiler and the serializer it records into.  A rotation retires a
 		// generation only when no job can still use it (C29).
@@ -144,8 +149,18 @@ namespace mtl
 		};
 
 		// Write one generation's captured pipelines to a new session file.  A
-		// generation is written once; the flush is destructive.
+		// generation is written once; the flush is destructive.  M-14: the write
+		// itself runs on a worker, so the RSX thread never waits for the driver to
+		// finish a boot-storm file.
+		struct flush_task
+		{
+			MTL4::PipelineDataSetSerializer* serializer = nullptr;
+			std::string path;
+		};
 		bool flush_generation(archive_generation& generation);
+		void start_flush_worker();
+		void stop_flush_worker();
+		static void run_flush_task(flush_task& task);
 
 		// The archive directory entry prefix, empty when the on-disk shader cache
 		// is off or the PPU cache has no root.  Keyed by GPU, OS and generator
@@ -167,6 +182,19 @@ namespace mtl
 		u64 m_pipelines_at_rotation = 0;
 		bool m_rotation_enabled = false;
 
+		// M-14: generation zero is flushed in place after the first idle window.
+		// `m_idle_since` is reset whenever the registry is busy.
+		std::chrono::steady_clock::time_point m_idle_since{};
+		bool m_boot_archive_flushed = false;
+
+		// The archive writer.  Every task owns its serializer; the device only
+		// keeps the path inputs until the task is built.
+		std::thread m_flush_worker;
+		std::mutex m_flush_mutex;
+		std::condition_variable m_flush_wake;
+		std::vector<flush_task> m_flush_queue;
+		bool m_flush_stop = false;
+
 		// Aliases of the current generation, kept so the hot accessors stay one
 		// load.  They are reassigned only on the RSX thread.
 		MTL4::Compiler* m_compiler = nullptr;
@@ -180,7 +208,6 @@ namespace mtl
 		NS::Object* m_removal_observer = nullptr;
 	};
 
-	[[noreturn]] void die(const std::string& err);
 } // namespace mtl
 
 #endif // RSX_ENABLE_METAL4

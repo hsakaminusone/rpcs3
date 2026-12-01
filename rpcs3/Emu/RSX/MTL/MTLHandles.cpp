@@ -103,19 +103,52 @@ namespace mtl
 			type == MTL::TextureType3D   ? value()->depth() :
 										   value()->arrayLength();
 
+		MTL::Texture* image = value()->newTextureView(format, type,
+			NS::Range::Make(0, value()->mipmapLevelCount()),
+			NS::Range::Make(0, slices),
+			channels);
+
+		// A view the device refused is not a usable image; the caller keeps the
+		// root rather than binding a null view (F-2).
+		if (!image)
+		{
+			return this;
+		}
+
 		auto view = std::make_unique<texture>(m_resources);
 		view->m_image = this;
 		view->m_view_channels = channels;
 		view->m_view_channels_set = true;
-		view->assign(value()->newTextureView(format, type,
-			NS::Range::Make(0, value()->mipmapLevelCount()),
-			NS::Range::Make(0, slices),
-			channels));
+		view->assign(image);
+
+		// The previous view can still be named by the GPU.  Retire only that view
+		// on the timeline; the remap views in m_views belong to other units and
+		// their bindings are covered by the sampler invalidation at the surface
+		// cache hook.
+		retire_view(m_format_view);
+		m_format_view_format = MTL::PixelFormat::PixelFormatInvalid;
 
 		texture* result = view.get();
 		m_format_view_format = format;
 		m_format_view = std::move(view);
 		return result;
+	}
+
+	void texture::retire_view(std::unique_ptr<texture>& view)
+	{
+		if (!view)
+		{
+			return;
+		}
+
+		if (MTL::Texture* image = view->value(); image && m_resources)
+		{
+			view->disown();
+			m_resources->defer_release(image);
+			texture_view_generation.fetch_add(1, std::memory_order_release);
+		}
+
+		view.reset();
 	}
 
 	texture* texture::stencil_view()

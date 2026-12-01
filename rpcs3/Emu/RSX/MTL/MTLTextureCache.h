@@ -39,6 +39,11 @@ namespace mtl
 		// Metal has no feedback-loop primitive, so a bound render target that is
 		// sampled by the same draw must be copied before it can be read.
 		static constexpr bool requires_feedback_loop_copy = true;
+
+		// M-16: Apple Silicon uses 16 KB host pages, so a 4 KB guest unit can share
+		// its page with a neighbour.  A section that does not cover whole host
+		// pages takes hash protection instead of a page lock.
+		static constexpr bool requires_page_aligned_protection = true;
 	};
 
 	// The host extent of a guest texture.  Metal requires at least one texel and
@@ -212,6 +217,10 @@ namespace mtl
 		void set_format(MTL::PixelFormat new_format) { format = new_format; }
 		MTL::PixelFormat get_format() const { return format; }
 
+		// M-4: the guest word order a writeback has to restore.  The flag lives in
+		// the shared section, which keeps it protected like the other layout state.
+		void set_unpack_swap_bytes(bool swap_bytes) { pack_unpack_swap_bytes = swap_bytes; }
+
 		void copy_texture(command_recorder& cmd, bool miss);
 
 		void* map_synchronized(u32 offset, u32 size);
@@ -288,6 +297,9 @@ namespace mtl
 		};
 
 		std::vector<std::unique_ptr<temporary_texture>> m_temporary_surfaces;
+		// M-5(c): one line per refused source/destination format pair, not one per
+		// draw.  A refusal persists for the session, so repeating it is a log storm.
+		mutable std::unordered_set<u64> m_scale_refusals;
 		const u32 max_cached_image_pool_size = 256;
 
 		// The pending cyclic-reference barrier (I4).  The sampler resolves before the
@@ -762,7 +774,10 @@ namespace mtl
 			}
 			else
 			{
-				// Protection is handled by the caller.
+				// M-4: the blit engine writes guest big-endian words, so a flush of
+				// this section exchanges them exactly as a framebuffer section does
+				// (VKTextureCache.cpp:1186).  Protection is handled by the caller.
+				cached.set_unpack_swap_bytes(true);
 				no_access_range = cached.get_min_max(no_access_range, rsx::section_bounds::locked_range);
 			}
 
@@ -779,6 +794,9 @@ namespace mtl
 			cached.reset(rsx_range);
 			cached.create_dma_only(attrs.width, attrs.height, attrs.pitch);
 			cached.set_dirty(false);
+			// M-4: a DMA-only section is guest big-endian too; its writeback must
+			// exchange the word (VKTextureCache.cpp:1218).
+			cached.set_unpack_swap_bytes(true);
 
 			no_access_range = cached.get_min_max(no_access_range, rsx::section_bounds::locked_range);
 			update_cache_tag();
@@ -953,12 +971,28 @@ namespace mtl
 				purge_unreleased_sections();
 			}
 
+			baseclass::on_frame_end();
+
+			// M-3: release the temporary subresource cache first.  Its views point at
+			// this pool, so trimming before the base releases them destroys images the
+			// shared cache still hands out.  Only unreferenced entries leave, so a
+			// temporary the current frame still samples survives the trim.
 			if (m_temporary_surfaces.size() > max_cached_image_pool_size)
 			{
-				m_temporary_surfaces.resize(max_cached_image_pool_size / 2);
+				for (auto it = m_temporary_surfaces.begin();
+					m_temporary_surfaces.size() > max_cached_image_pool_size / 2 &&
+					it != m_temporary_surfaces.end();)
+				{
+					if (!(*it)->has_refs())
+					{
+						it = m_temporary_surfaces.erase(it);
+					}
+					else
+					{
+						++it;
+					}
+				}
 			}
-
-			baseclass::on_frame_end();
 		}
 
 		// Resolve one RSX texture unit to the Metal image and sampler of this draw.

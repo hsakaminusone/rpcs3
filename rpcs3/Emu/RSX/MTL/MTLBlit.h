@@ -46,8 +46,10 @@ namespace mtl
 		// This is the same full-screen draw with a depth attachment.  Both images
 		// are single-sample 2D and carry the same format; a combined depth/stencil
 		// format is declined, because the stencil plane has no write here.
-		void scale_depth_image(command_recorder& cmd, MTL::GPUAddress values,
-			MTL::Texture* src, MTL::Texture* dst);
+		// `src_stencil` is the source's stencil view for a combined depth/stencil
+		// image; the pass then writes both attachments.
+		bool scale_depth_image(command_recorder& cmd, MTL::GPUAddress values,
+			MTL::Texture* src, MTL::Texture* dst, MTL::Texture* src_stencil = nullptr);
 
 		// The frame's resource manager, so an in-place blit can allocate the
 		// staging image that breaks the read-write hazard (T5).
@@ -55,7 +57,7 @@ namespace mtl
 
 	private:
 		MTL::RenderPipelineState* pipeline(MTL::PixelFormat color_format);
-		MTL::RenderPipelineState* depth_pipeline(MTL::PixelFormat depth_format);
+		MTL::RenderPipelineState* depth_pipeline(MTL::PixelFormat depth_format, bool with_stencil);
 		MTL::SamplerState* sampler(bool interpolate);
 
 		MTL::Device* m_device = nullptr;
@@ -65,6 +67,7 @@ namespace mtl
 		MTL::Library* m_library = nullptr;
 		MTL::DepthStencilState* m_depth_off = nullptr;
 		MTL::DepthStencilState* m_depth_write = nullptr;
+		MTL::DepthStencilState* m_depth_stencil_write = nullptr;
 		MTL::SamplerState* m_nearest = nullptr;
 		MTL::SamplerState* m_linear = nullptr;
 		std::unordered_map<u64, MTL::RenderPipelineState*> m_pipelines;
@@ -110,7 +113,8 @@ namespace mtl
 
 		// N12: scale a single-sample depth image into a depth image of the guest
 		// size, for a read-back above 100% resolution or with host MSAA off.
-		void scale_depth_image(command_recorder& cmd, MTL::Texture* src, MTL::Texture* dst) const;
+		bool scale_depth_image(command_recorder& cmd, MTL::Texture* src, MTL::Texture* dst,
+			MTL::Texture* src_stencil = nullptr) const;
 
 	private:
 		blit_pass* m_pass = nullptr;

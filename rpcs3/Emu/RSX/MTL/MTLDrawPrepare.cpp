@@ -715,9 +715,11 @@ namespace mtl
 					void* dst = index_ring.alloc(index_count * sizeof(u32), offset);
 					if (!dst)
 					{
+						// The drop is production accounting (C9); only the latch is a
+						// diagnostic.
+						ring_dropped = true;
 						// TODO(excise): level 2; a draw the ring could not hold is
 						// dropped silently, which is one way a quad disappears.
-						ring_dropped = true;
 						MTL_PROBE_LATCH(2, "draw/skipped ring exhausted expansion");
 						return {};
 					}
@@ -867,8 +869,8 @@ namespace mtl
 				void* dst = index_ring.alloc(length, offset);
 				if (!dst)
 				{
-					// TODO(excise): level 2; see the expansion site.
 					ring_dropped = true;
+					// TODO(excise): level 2; see the expansion site.
 					MTL_PROBE_LATCH(2, "draw/skipped ring exhausted indexed");
 					return {};
 				}
@@ -1022,8 +1024,8 @@ namespace mtl
 					void* dst = index_ring.alloc(index_count * sizeof(u32), offset);
 					if (!dst)
 					{
-						// TODO(excise): level 2; see the expansion site.
 						ring_dropped = true;
+						// TODO(excise): level 2; see the expansion site.
 						MTL_PROBE_LATCH(2, "draw/skipped ring exhausted inline");
 						return {};
 					}
@@ -1762,7 +1764,9 @@ u32 diagnostic_sampled_count = 0;
 					// A masked guest address can name a span that wraps the 32-bit
 					// window.  Clamp to the bytes that remain and let the range's own
 					// validity decide whether to invalidate at all.
-					const u64 length = std::min<u64>(copy_bytes, 0xFFFFFFFFull - address);
+					// L-23: the guest window ends at 4 GiB, not at 0xFFFFFFFF, so the
+					// last byte at 0xFFFFFFFF was excluded.
+					const u64 length = std::min<u64>(copy_bytes, 0x1'0000'0000ull - address);
 
 					if (!length)
 					{
@@ -2112,7 +2116,8 @@ u32 diagnostic_sampled_count = 0;
 
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 3; the texture units of the first draws, with a scan.
-		if (diagnostic_draws < 24)
+		// M-17: only the probe level that asks for the scan pays for it.
+		if (probe::at_least(3) && diagnostic_draws < 24)
 		{
 			for (u32 unit = 0; unit < frame.fragment_textures.size(); ++unit)
 			{
@@ -2214,35 +2219,40 @@ u32 diagnostic_sampled_count = 0;
 
 				diagnostic_samples[diagnostic_sample_count++] = guest_address;
 
-				// The whole range is scanned, not just its head: a readable head says
-				// nothing about the texels the shader actually reads.
-				const u32 total_words = length / 4u;
-				const u32 stride = std::max<u32>(1u, total_words / 8192u);
-				u32 nonzero = 0;
-				u32 scanned = 0;
-				const auto* words_at = vm::get_super_ptr<u32>(guest_address);
-
-				for (u32 word = 0; word < total_words; word += stride)
+				// M-17: the scan and the byte dump are the expensive half of the
+				// diagnostic, so they run only at the level that asks for a dump.
+				if (probe::at_least(5))
 				{
-					nonzero += (static_cast<u32>(words_at[word]) != 0u);
-					scanned++;
+					// The whole range is scanned, not just its head: a readable head says
+					// nothing about the texels the shader actually reads.
+					const u32 total_words = length / 4u;
+					const u32 stride = std::max<u32>(1u, total_words / 8192u);
+					u32 nonzero = 0;
+					u32 scanned = 0;
+					const auto* words_at = vm::get_super_ptr<u32>(guest_address);
+
+					for (u32 word = 0; word < total_words; word += stride)
+					{
+						nonzero += (static_cast<u32>(words_at[word]) != 0u);
+						scanned++;
+					}
+
+					char path[512];
+					std::snprintf(path, sizeof(path), "%s/sample-%u-draw%u-addr%x-fmt%x-%ux%u.bin",
+						probe::dump_directory(), diagnostic_sample_count, diagnostic_draws, guest_address, gcm_format,
+						static_cast<u32>(tex.width()), static_cast<u32>(tex.height()));
+
+					if (std::FILE* out = std::fopen(path, "wb"))
+					{
+						std::fwrite(vm::get_super_ptr<u8>(guest_address), 1, length, out);
+						std::fclose(out);
+					}
+
+					// TODO(excise): level 5; sampled byte dump.
+					MTL_NOTE(5, "Metal 4: sample %u at draw %u, address 0x%x, format 0x%x, %ux%u, bytes %u, nonzero %u of %u scanned (stride %u)",
+						diagnostic_sample_count, diagnostic_draws, guest_address, gcm_format,
+						static_cast<u32>(tex.width()), static_cast<u32>(tex.height()), length, nonzero, scanned, stride);
 				}
-
-				char path[512];
-				std::snprintf(path, sizeof(path), "%s/sample-%u-draw%u-addr%x-fmt%x-%ux%u.bin",
-					probe::dump_directory(), diagnostic_sample_count, diagnostic_draws, guest_address, gcm_format,
-					static_cast<u32>(tex.width()), static_cast<u32>(tex.height()));
-
-				if (std::FILE* out = std::fopen(path, "wb"))
-				{
-					std::fwrite(vm::get_super_ptr<u8>(guest_address), 1, length, out);
-					std::fclose(out);
-				}
-
-				// TODO(excise): level 5; sampled byte dump.
-				MTL_NOTE(5, "Metal 4: sample %u at draw %u, address 0x%x, format 0x%x, %ux%u, bytes %u, nonzero %u of %u scanned (stride %u)",
-					diagnostic_sample_count, diagnostic_draws, guest_address, gcm_format,
-					static_cast<u32>(tex.width()), static_cast<u32>(tex.height()), length, nonzero, scanned, stride);
 
 				// The region descriptor uses the effective pitch: a swizzled texture
 				// has no guest pitch, and upload_texture substitutes the packed pitch
@@ -2255,9 +2265,11 @@ u32 diagnostic_sampled_count = 0;
 					? packed_pitch
 					: (tex.pitch() ? tex.pitch() : packed_pitch);
 
+				// M-17: a diagnostics scan must not flush or invalidate the surface it
+				// describes, so it takes the read-only form of the lookup.
 				const auto overlaps = frame.cache.get_merged_texture_memory_region(frame.recorder,
 					guest_address, width_in_blocks, height_in_blocks,
-					effective_pitch, static_cast<u8>(block), rsx::surface_access::shader_read);
+					effective_pitch, static_cast<u8>(block), rsx::surface_access::shader_read, false);
 
 				// TODO(excise): level 3; per-event trace line.
 				MTL_NOTE(3, "Metal 4: store lookup for 0x%x, bound %u, overlaps %u",
@@ -2503,11 +2515,11 @@ u32 diagnostic_sampled_count = 0;
 		else
 		{
 			// TODO(excise): level 2; only the shader-failure probe reads it.
-			const bool failed = compiled_vertex && compiled_fragment &&
+			const bool diagnostic_failed = compiled_vertex && compiled_fragment &&
 			                    frame.jobs.permanently_failed(compiled_vertex->id, compiled_fragment->id, properties);
 
 			// TODO(excise): level 2; distinguish an in-flight link from a failed one.
-			if (failed)
+			if (diagnostic_failed)
 			{
 				MTL_PROBE_LATCH(2, "draw/skipped pipeline failed");
 			}
@@ -2517,7 +2529,7 @@ u32 diagnostic_sampled_count = 0;
 			}
 
 			// TODO(excise): level 2; report the failed pipeline once per run.
-			if (failed && !diagnostic_pipeline_reported)
+			if (diagnostic_failed && !diagnostic_pipeline_reported)
 			{
 				diagnostic_pipeline_reported = true;
 				rsx_log.error("Metal 4: the program cache returned no pipeline");
@@ -3173,9 +3185,11 @@ u32 diagnostic_sampled_count = 0;
 		// only post-draw reason to end a pass: every other draw leaves the encoder
 		// open for the next one, which is where the pass count collapses (C1).
 #if MTL_DEBUG_LOGS
+		// M-17: the first-draw close is a diagnostic too; at the default probe
+		// level the pass stays open, so the render path is the shipped one.
 		const bool close_for_diagnostics = probe::tape_depth()
 			|| diagnostic_capture_active()
-			|| diagnostic_draws < 24;
+			|| (probe::at_least(3) && diagnostic_draws < 24);
 #else
 		constexpr bool close_for_diagnostics = false;
 #endif

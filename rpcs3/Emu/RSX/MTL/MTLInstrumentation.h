@@ -151,9 +151,14 @@
 #endif
 
 // The umbrella.  A pull-request build sets MTL_DIAGNOSTICS=0, which forces both
-// halves off in one place.
+// halves off in one place.  The CMake option RPCS3_METAL_DIAGNOSTICS is the
+// one-switch form of the same thing (M-17).
 #ifndef MTL_DIAGNOSTICS
+#ifdef RPCS3_METAL_DIAGNOSTICS
+#define MTL_DIAGNOSTICS RPCS3_METAL_DIAGNOSTICS
+#else
 #define MTL_DIAGNOSTICS (MTL_DEBUG_LOGS || MTL_PERF_ENABLED)
+#endif
 #endif
 
 // N51: the umbrella really is one switch.  Before this, MTL_DIAGNOSTICS=0 left

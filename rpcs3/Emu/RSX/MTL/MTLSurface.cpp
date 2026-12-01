@@ -121,8 +121,11 @@ namespace mtl
 			// layout; a colour mosaic's sRGB view does not (R3-39).
 			MTL::TextureUsage resolve_usage = MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead;
 
-			if (!depth)
+			if (!depth && get_packed_word_layout(descriptor->pixelFormat()) == packed_word_layout::none)
 			{
+				// M-8: a packed mosaic is written by the colour render pass, so it
+				// needs no ShaderWrite.  Granting it disabled lossless compression
+				// for no benefit.
 				resolve_usage |= MTL::TextureUsageShaderWrite;
 			}
 			else if (rsx::is_depth_stencil_format(get_surface_depth_format()))
@@ -400,7 +403,10 @@ namespace mtl
 			}
 			else
 			{
-				initialize_memory(cmd, rsx::surface_access::memory_write);
+				// L-22: the initialisation follows the access that asked for the
+				// barrier.  Forcing memory_write skipped the resolve image for a
+				// predicate-pass read, which left stale samples in it.
+				initialize_memory(cmd, access);
 				initialised = true;
 			}
 		}
@@ -559,36 +565,59 @@ namespace mtl
 	bool surface::can_scale_typeless(command_recorder& cmd, const surface* source,
 		const command_recorder::typeless_region& src, const command_recorder::typeless_region& dst) const
 	{
-		// The built-in scaler renders a colour attachment, so it can supply a colour
-		// surface; a depth target has no such route and must initialise instead (N5).
-		if (!m_blitter || !source || m_depth || !src.image || !dst.image)
+		if (!m_blitter || !source || !src.image || !dst.image)
 		{
 			return false;
 		}
 
-		// Same host format: the scaler is the whole copy.  A different format needs
-		// the conversion into a destination-format temporary first, so the route
-		// exists only when that typeless copy does.  Promising it otherwise would
-		// clear the target in the predicate pass and then refuse the copy (R3-18).
+		// The depth pass scales two whole images, so a depth route needs a region
+		// that covers both of them (M-5).
+		const auto covers = [](const command_recorder::typeless_region& region)
+		{
+			return region.rect.x1 == 0 && region.rect.y1 == 0 &&
+				static_cast<u32>(region.rect.x2) == region.image->width() &&
+				static_cast<u32>(region.rect.y2) == region.image->height();
+		};
+
+		// Same host format: the scaler is the whole copy.  A depth image goes
+		// through the depth pass instead of the colour scaler (M-5).
 		if (src.image->pixelFormat() == dst.image->pixelFormat())
 		{
-			return true;
+			if (!is_depth_format(src.image->pixelFormat()))
+			{
+				return true;
+			}
+
+			if (!covers(src) || !covers(dst))
+			{
+				return false;
+			}
+
+			// A combined destination exports the source stencil; only a combined
+			// guest depth format has a plane to export.
+			return dst.image->pixelFormat() != MTL::PixelFormat::PixelFormatDepth32Float_Stencil8 ||
+				rsx::is_depth_stencil_format(source->get_surface_depth_format());
 		}
 
-		if (is_depth_format(dst.image->pixelFormat()))
+		// A different format needs the conversion into a destination-format
+		// temporary first, so the route exists only when that typeless copy does.
+		// Promising it otherwise would clear the target in the predicate pass and
+		// then refuse the copy (R3-18).
+		command_recorder::typeless_region converted = dst;
+		converted.rect = areai{0, 0, dst.rect.x2 - dst.rect.x1, dst.rect.y2 - dst.rect.y1};
+
+		if (is_depth_format(dst.image->pixelFormat()) && (!covers(src) || !covers(dst)))
 		{
 			return false;
 		}
 
-		command_recorder::typeless_region converted = dst;
-		converted.rect = areai{0, 0, dst.rect.x2 - dst.rect.x1, dst.rect.y2 - dst.rect.y1};
 		return cmd.can_copy_typeless(src, converted);
 	}
 
 	bool surface::scaled_typeless_copy(command_recorder& cmd, surface* source,
 		const command_recorder::typeless_region& src, const command_recorder::typeless_region& dst)
 	{
-		if (!m_blitter || !source || m_depth || !src.image || !dst.image)
+		if (!m_blitter || !source || !src.image || !dst.image)
 		{
 			return false;
 		}
@@ -610,22 +639,41 @@ namespace mtl
 			return false;
 		}
 
+		const auto covers = [](const command_recorder::typeless_region& region)
+		{
+			return region.rect.x1 == 0 && region.rect.y1 == 0 &&
+				static_cast<u32>(region.rect.x2) == region.image->width() &&
+				static_cast<u32>(region.rect.y2) == region.image->height();
+		};
+
 		// Same host format: the scaler is the whole copy.  This is the common
-		// resolution-scale and MSAA-to-single-sample inheritance.
+		// resolution-scale and MSAA-to-single-sample inheritance.  A depth image
+		// cannot be a colour attachment, so it uses the depth pass and, for a
+		// combined format, exports the source's stencil plane too (M-5).
 		if (src.image->pixelFormat() == dst.image->pixelFormat())
 		{
+			if (is_depth_format(src.image->pixelFormat()))
+			{
+				if (!covers(src) || !covers(dst))
+				{
+					return false;
+				}
+
+				MTL::Texture* stencil = nullptr;
+
+				if (texture* view = source->stencil_view(); view)
+				{
+					stencil = view->value();
+				}
+
+				return m_blitter->scale_depth_image(cmd, src.image, dst.image, stencil);
+			}
+
 			m_blitter->scale_image(cmd, src.image, dst.image, src.rect, dst.rect, false);
 			return true;
 		}
 
 		const MTL::PixelFormat dst_format = dst.image->pixelFormat();
-
-		if (is_depth_format(dst_format))
-		{
-			// A depth format has no colour attachment; the copy would need a
-			// depth-resolve pass the scaler does not own.
-			return false;
-		}
 
 		// Different formats: convert the source into a temporary in the destination
 		// format at the destination's guest size, then scale that into the target.
@@ -648,10 +696,48 @@ namespace mtl
 		command_recorder::typeless_region converted{};
 		converted.image = image;
 		converted.rect = areai{0, 0, dst_w, dst_h};
+		converted.depth = is_depth_format(dst_format);
+
+		if (converted.depth)
+		{
+			converted.depth_format = get_surface_depth_format();
+		}
 
 		if (!cmd.copy_typeless(cmd, src, converted))
 		{
 			return false;
+		}
+
+		if (converted.depth)
+		{
+			// The temporary now holds the destination depth encoding; scale it into
+			// the host image with the depth pass, exporting its stencil plane when
+			// the format is combined (M-5).  The pass scales whole images, so a
+			// partial inheritance cannot take this route.
+			if (!covers(src) || !covers(dst))
+			{
+				return false;
+			}
+
+			MTL::Texture* stencil = nullptr;
+
+			if (dst_format == MTL::PixelFormat::PixelFormatDepth32Float_Stencil8)
+			{
+				stencil = image->newTextureView(
+					MTL::PixelFormat::PixelFormatX32_Stencil8, MTL::TextureType2D,
+					NS::Range::Make(0, 1), NS::Range::Make(0, 1),
+					MTL::TextureSwizzleChannels::Make(MTL::TextureSwizzleRed,
+						MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue, MTL::TextureSwizzleAlpha));
+			}
+
+			const bool scaled_ok = m_blitter->scale_depth_image(cmd, image, dst.image, stencil);
+
+			if (stencil)
+			{
+				cmd.resources().defer_release(stencil);
+			}
+
+			return scaled_ok;
 		}
 
 		m_blitter->scale_image(cmd, image, dst.image, converted.rect, dst.rect, false);
@@ -754,8 +840,12 @@ namespace mtl
 
 		if (target->width() != guest_w || target->height() != guest_h)
 		{
-			if (m_blitter && !m_depth)
+			if (m_blitter)
 			{
+				// The guest bytes are a guest-grid image whatever the host scale or
+				// MSAA setting is.  Upload into a guest-sized temporary and scale it
+				// into the host image; a depth temporary goes through the depth pass
+				// (N12/F-4).
 				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
 					target->pixel_format(), guest_w, guest_h, false);
 				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
@@ -767,13 +857,30 @@ namespace mtl
 					scaled = std::make_unique<texture>(m_resources);
 					scaled->assign(image);
 					upload = scaled.get();
+					target_w = guest_w;
+					target_h = guest_h;
+				}
+				else
+				{
+					// F-4: without the temporary the host grid may exceed the guest
+					// range the decode reads from.  A decode that would read past the
+					// guest bytes is replaced by a clear, which is defined and cheap.
+					target_w = static_cast<u32>(upload->value()->width());
+					target_h = static_cast<u32>(upload->value()->height());
+
+					if (target_w > guest_w || target_h > guest_h)
+					{
+						initialize_memory(cmd, rsx::surface_access::memory_write);
+						return;
+					}
 				}
 			}
 			else
 			{
-				// A depth image is not a colour attachment; keep the host grid.
-				target_w = static_cast<u32>(upload->value()->width());
-				target_h = static_cast<u32>(upload->value()->height());
+				// A cache with no blitter keeps the host grid, but never a grid larger
+				// than the guest image: the decode's source rows are guest rows.
+				target_w = std::min(static_cast<u32>(upload->value()->width()), guest_w);
+				target_h = std::min(static_cast<u32>(upload->value()->height()), guest_h);
 			}
 		}
 
@@ -940,13 +1047,46 @@ namespace mtl
 		}
 
 		// The guest-sized upload is complete; move it into the host image when the
-		// two differ (N12).
+		// two differ (N12/F-4).  The depth path also needs the temporary's stencil
+		// view so the pass can export both planes.
 		if (scaled)
 		{
-			m_blitter->scale_image(cmd, scaled->value(), target->value(),
-				areai{0, 0, static_cast<s32>(guest_w), static_cast<s32>(guest_h)},
-				areai{0, 0, static_cast<s32>(target->width()), static_cast<s32>(target->height())},
-				false);
+			if (m_depth)
+			{
+				MTL::Texture* stencil_view = nullptr;
+
+				if (rsx::is_depth_stencil_format(depth_format))
+				{
+					stencil_view = scaled->value()->newTextureView(
+						MTL::PixelFormat::PixelFormatX32_Stencil8, MTL::TextureType2D,
+						NS::Range::Make(0, 1), NS::Range::Make(0, 1),
+						MTL::TextureSwizzleChannels::Make(MTL::TextureSwizzleRed,
+							MTL::TextureSwizzleGreen, MTL::TextureSwizzleBlue, MTL::TextureSwizzleAlpha));
+				}
+
+				const bool scaled_ok = m_blitter->scale_depth_image(cmd, scaled->value(), target->value(), stencil_view);
+
+				if (stencil_view)
+				{
+					cmd.resources().defer_release(stencil_view);
+				}
+
+				if (!scaled_ok)
+				{
+					// The temporary holds the only complete copy; the host image cannot
+					// take it, so clear it rather than leave scaled garbage behind.
+					initialize_memory(cmd, rsx::surface_access::memory_write);
+					return;
+				}
+			}
+			else
+			{
+				m_blitter->scale_image(cmd, scaled->value(), target->value(),
+					areai{0, 0, static_cast<s32>(guest_w), static_cast<s32>(guest_h)},
+					areai{0, 0, static_cast<s32>(target->width()), static_cast<s32>(target->height())},
+					false);
+			}
+
 			encoder = nullptr;
 		}
 		else

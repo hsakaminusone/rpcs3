@@ -24,6 +24,8 @@
 
 #include "MTLInstrumentation.h"
 
+#include "Emu/System.h"
+
 #include "util/logs.hpp"
 
 #ifdef RSX_ENABLE_METAL4
@@ -41,8 +43,10 @@ namespace mtl
 		// makes a read for a second layer an explicit miss instead of a wrong value
 		// (L4).
 		std::atomic<void*> layer{nullptr};
-		std::atomic<u32> width{0};
-		std::atomic<u32> height{0};
+		// M-11(c): width and height are one drawable size, so one atomic carries
+		// both.  Separate atomics let a reader see the new width with the old
+		// height and acquire a drawable of the wrong extent.
+		std::atomic<u64> size{0};
 		std::atomic<u32> format{0};
 		std::atomic<bool> visible{true};
 		std::atomic<bool> refresh_pending{false};
@@ -81,9 +85,10 @@ namespace mtl
 
 		if (layer)
 		{
+			const u32 layer_width = static_cast<u32>(std::max<CGFloat>(layer.drawableSize.width, 0.0));
+			const u32 layer_height = static_cast<u32>(std::max<CGFloat>(layer.drawableSize.height, 0.0));
+			g_published_layer_state.size.store((static_cast<u64>(layer_width) << 32) | layer_height, std::memory_order_relaxed);
 			g_published_layer_state.layer.store(static_cast<void*>(layer), std::memory_order_release);
-			g_published_layer_state.width.store(static_cast<u32>(std::max<CGFloat>(layer.drawableSize.width, 0.0)), std::memory_order_relaxed);
-			g_published_layer_state.height.store(static_cast<u32>(std::max<CGFloat>(layer.drawableSize.height, 0.0)), std::memory_order_relaxed);
 			g_published_layer_state.format.store(static_cast<u32>(layer.pixelFormat), std::memory_order_relaxed);
 		}
 
@@ -248,7 +253,12 @@ namespace mtl
 		}
 		else
 		{
-			dispatch_sync(dispatch_get_main_queue(), attach);
+			// M-11(a): dispatch_sync deadlocks against shutdown.  The main thread
+			// may already be joining the RSX thread when the attach is requested,
+			// and neither side can make progress.  The emulator's blocking call is
+			// stop-aware, so it returns without running the attach when the session
+			// is ending; the caller then presents nothing for this view.
+			Emu.BlockingCallFromMainThread([&attach] { attach(); });
 		}
 
 		owned = result_owned;
@@ -265,9 +275,8 @@ namespace mtl
 		// A CAMetalLayer is main-thread state, so the RSX thread never writes it.
 		// The write is queued and the presenter's published size covers the gap
 		// until the main thread has applied it (L4).
+		g_published_layer_state.size.store((static_cast<u64>(width) << 32) | height, std::memory_order_relaxed);
 		g_published_layer_state.layer.store(layer, std::memory_order_release);
-		g_published_layer_state.width.store(width, std::memory_order_relaxed);
-		g_published_layer_state.height.store(height, std::memory_order_relaxed);
 		g_published_layer_state.format.store(format, std::memory_order_relaxed);
 
 		if ([NSThread isMainThread])
@@ -418,8 +427,9 @@ namespace mtl
 			return false;
 		}
 
-		width = g_published_layer_state.width.load(std::memory_order_relaxed);
-		height = g_published_layer_state.height.load(std::memory_order_relaxed);
+		const u64 drawable_size = g_published_layer_state.size.load(std::memory_order_relaxed);
+		width = static_cast<u32>(drawable_size >> 32);
+		height = static_cast<u32>(drawable_size & 0xFFFFFFFFull);
 		return width && height;
 	}
 
