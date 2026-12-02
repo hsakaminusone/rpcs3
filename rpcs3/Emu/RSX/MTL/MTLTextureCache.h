@@ -995,15 +995,24 @@ namespace mtl
 			}
 		}
 
-		// Resolve one RSX texture unit to the Metal image and sampler of this draw.
-		// `descriptor` is the unit's latch (RSXThread.h:261) and `sampler` is the
-		// object built by the renderer's sampler cache (MTLGSRender.cpp:249).  A
-		// legal descriptor can carry a deferred operation and no image yet; this
-		// call materializes it before the render pass opens, as VK and GL do
-		// (VKDraw.cpp:682-689).  `deferred` reports that the returned image was
-		// produced here, so the caller records the transfer write for the scheduler.
-		texture_bind resolve_texture_bind(command_recorder& cmd, rsx::sampled_image_descriptor_base* descriptor,
-			MTL::SamplerState* sampler, bool& deferred);
+		// Resolve one RSX texture unit to the Metal image of this draw.  `descriptor`
+		// is the unit's latch (RSXThread.h:261).  A legal descriptor can carry a
+		// deferred operation and no image yet; this call materializes it before the
+		// render pass opens, as VK and GL do (VKDraw.cpp:682-689).  `deferred`
+		// reports that the returned image was produced here, so the caller records
+		// the transfer write for the scheduler.
+		//
+		// The host view - the sRGB format a gamma texture is fetched through - is
+		// chosen here and written back into the descriptor's format, so the caller
+		// captures its sampler after this call and sees the format it will really
+		// sample (L-1).  A null return means the unit resolved to no image.
+		texture* resolve_texture_image(command_recorder& cmd, rsx::sampled_image_descriptor_base* descriptor,
+			bool& deferred);
+
+		// Package a resolved image with its sampler for the unit's argument entry.
+		// A null image or sampler yields an empty bind, the "unit not bound" value
+		// the argument tables already use (MTLArgumentBinds.h:125).
+		static texture_bind make_texture_bind(const texture* image, MTL::SamplerState* sampler);
 
 		// Run one guest 2D-engine transfer on the GPU through the shared
 		// upload_scaled_image (VK/VKTextureCache.cpp:1683-1699).  False means the

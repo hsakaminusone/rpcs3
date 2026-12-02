@@ -14,6 +14,7 @@
 namespace rsx
 {
 	struct rsx_state;
+	struct texture_format_ex;
 }
 
 namespace mtl
@@ -63,7 +64,15 @@ namespace mtl
 
 	// Read one fragment texture unit.  The texture descriptors are undecoded inputs,
 	// so the caller passes the context's register state explicitly.
-	sampler_state capture_fragment_sampler(const rsx::rsx_state& regs, u8 unit);
+	//
+	// `resolved_format_ex` is the format of the view the cache actually bound, when
+	// it differs from the guest register state.  The cache clears the gamma bits
+	// when it samples a gamma texture through an sRGB view, so the sampler has to
+	// make the same decision on the same word; otherwise it keeps forcing nearest
+	// on a texture the hardware is already expanding (L-1).  Null means the guest
+	// format, which is the right answer when no view was substituted.
+	sampler_state capture_fragment_sampler(const rsx::rsx_state& regs, u8 unit,
+		const rsx::texture_format_ex* resolved_format_ex = nullptr);
 
 	// Read one vertex texture unit.  A vertex texture has no anisotropy and no
 	// comparison.

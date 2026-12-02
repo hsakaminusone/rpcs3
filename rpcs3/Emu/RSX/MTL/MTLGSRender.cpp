@@ -1406,10 +1406,18 @@ namespace mtl
 
 			bool deferred = false;
 
+			// The resolve may substitute the sRGB view of a gamma texture and
+			// rewrite the descriptor's format to match, so the sampler is captured
+			// after it and reads the word the shader control will be built from
+			// (L-1).  A unit that resolves to nothing binds no image and needs no
+			// sampler object.
+			texture* image = frame.textures.resolve_texture_image(frame.recorder, descriptor, deferred);
+
 			// A clamped coordinate transform already keeps the coordinate inside
 			// the subresource, so the hardware border is never reached and the
 			// clamp fields carry the region, not a border colour (T11).
-			sampler_state sampler_capture = capture_fragment_sampler(*m_ctx->register_state, static_cast<u8>(i));
+			sampler_state sampler_capture = capture_fragment_sampler(
+				*m_ctx->register_state, static_cast<u8>(i), &descriptor->format_ex);
 			if (descriptor->texcoord_xform.clamp)
 			{
 				sampler_capture.border_axis_mask = 0;
@@ -1421,15 +1429,14 @@ namespace mtl
 			// - is one level, so the LOD range and the bias are zeroed instead of
 			// clamped to a chain that does not exist (VKDraw.cpp:482-518).
 			if (descriptor->upload_context != rsx::texture_upload_context::shader_read)
-		{
+			{
 				sampler_capture.min_lod = 0.0f;
 				sampler_capture.max_lod = 0.0f;
 				sampler_capture.lod_bias = 0.0f;
 			}
 
-			frame.fragment_textures[i] = frame.textures.resolve_texture_bind(
-				frame.recorder, descriptor,
-				frame.samplers.get(sampler_capture), deferred);
+			frame.fragment_textures[i] = texture_cache::make_texture_bind(
+				image, image ? frame.samplers.get(sampler_capture) : nullptr);
 
 #if MTL_DEBUG_LOGS
 			// TODO(excise): level 5; the feedback witness.  The shared cache sets
@@ -1526,7 +1533,8 @@ namespace mtl
 			{
 				const u32 guest_address = rsx::get_address(m_ctx, tex.offset(), tex.location());
 				const auto& params = m_ctx->program.fragment_program.texture_params[i];
-				const sampler_state state = capture_fragment_sampler(*m_ctx->register_state, static_cast<u8>(i));
+				const sampler_state state = capture_fragment_sampler(
+					*m_ctx->register_state, static_cast<u8>(i), &descriptor->format_ex);
 
 				MTL_NOTE(5, "Metal 4: capture frame %llu unit %u, guest 0x%x ref 0x%x, raw 0x%x gcm 0x%x %ux%u pitch %u mips %u, ctx %u class %u, image %p %ux%u fmt 0x%x, sampler wrap %u/%u/%u filter %u/%u unnorm %u lod %.3f..%.3f bias %.3f aniso %u border %u compare %u/%u nearest %u, params scale %.4f %.4f %.4f bias %.4f %.4f %.4f clamp %.4f %.4f %.4f %.4f remap 0x%x control 0x%x",
 					static_cast<unsigned long long>(diagnostic_frame_index), i, guest_address, descriptor->ref_address,
@@ -1710,9 +1718,11 @@ namespace mtl
 			}
 
 			bool deferred = false;
-			frame.vertex_textures[i] = frame.textures.resolve_texture_bind(
-				frame.recorder, descriptor,
-				frame.samplers.get(capture_vertex_sampler(*m_ctx->register_state, static_cast<u8>(i))), deferred);
+			texture* image = frame.textures.resolve_texture_image(frame.recorder, descriptor, deferred);
+			frame.vertex_textures[i] = texture_cache::make_texture_bind(
+				image, image
+					? frame.samplers.get(capture_vertex_sampler(*m_ctx->register_state, static_cast<u8>(i)))
+					: nullptr);
 
 			// TODO(excise): level 3; per-event trace line.
 			MTL_NOTE(3, "Metal 4: vertex unit %u reads 0x%x, gcm 0x%x, %ux%u, ctx %u, class %u, %s, image %p",

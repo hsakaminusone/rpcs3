@@ -1393,16 +1393,26 @@ namespace mtl
 		}
 	}
 
-	texture_bind texture_cache::resolve_texture_bind(command_recorder& cmd, rsx::sampled_image_descriptor_base* descriptor,
-		MTL::SamplerState* sampler, bool& deferred)
+	texture_bind texture_cache::make_texture_bind(const texture* image, MTL::SamplerState* sampler)
+	{
+		if (!image || !sampler)
+		{
+			return {};
+		}
+
+		return { image->resource_id(), sampler->gpuResourceID() };
+	}
+
+	texture* texture_cache::resolve_texture_image(command_recorder& cmd, rsx::sampled_image_descriptor_base* descriptor,
+		bool& deferred)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "texture/bind");
 		deferred = false;
 
-		if (!descriptor || !sampler)
+		if (!descriptor)
 		{
-			return {};
+			return nullptr;
 		}
 
 		auto* desc = static_cast<sampled_image_descriptor*>(descriptor);
@@ -1439,7 +1449,7 @@ namespace mtl
 			{
 				// TODO(excise): level 2; the unit is referenced but has no image.
 				MTL_PROBE_LATCH(2, "texture/bind null");
-				return {};
+				return nullptr;
 			}
 
 			// The descriptor is legal without an image when it carries a deferred
@@ -1451,7 +1461,7 @@ namespace mtl
 			{
 				// TODO(excise): level 2; a legal descriptor produced no image.
 				MTL_PROBE_LATCH(2, "texture/bind dropped");
-				return {};
+				return nullptr;
 			}
 
 			// TODO(excise): level 2; a deferred copy or gather ran at bind.
@@ -1472,7 +1482,8 @@ namespace mtl
 		// A gamma texture can fetch through an sRGB view, so the hardware expands
 		// the value and the shader does not (VKDraw.cpp:383-397; GLDraw.cpp:391-408).
 		// The decision lives in format_ex: the shader's control word is built from
-		// it after this resolve, and texture_bind has no room for a flag (T8).
+		// it after this resolve, and texture_bind has no room for a flag (T8).  The
+		// caller captures its sampler from the same format afterwards (L-1).
 		if (desc->upload_context == rsx::texture_upload_context::shader_read &&
 			desc->format_ex.hw_SRGB_possible())
 		{
@@ -1489,7 +1500,7 @@ namespace mtl
 			}
 		}
 
-		return {image->resource_id(), sampler->gpuResourceID()};
+		return image;
 	}
 }
 

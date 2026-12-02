@@ -202,7 +202,8 @@ namespace mtl
 		}
 	}
 
-	sampler_state capture_fragment_sampler(const rsx::rsx_state& regs, u8 unit)
+	sampler_state capture_fragment_sampler(const rsx::rsx_state& regs, u8 unit,
+		const rsx::texture_format_ex* resolved_format_ex)
 	{
 		const auto& texture = regs.fragment_textures[unit];
 		sampler_state state = capture_sampler(texture);
@@ -257,7 +258,12 @@ namespace mtl
 		// work, so it would filter the undecoded value (VKDraw.cpp:419-437).
 		// A gamma texture whose host format has an sRGB view is the exception: the
 		// hardware expands it, so it filters like any other colour texture (T8).
-		const rsx::texture_format_ex format_ex = texture.format_ex();
+		//
+		// The resolved word carries the view the cache chose: it has the gamma bits
+		// cleared when an sRGB view is bound, so the sampler and the shader control
+		// word make the same decision (L-1).
+		const rsx::texture_format_ex format_ex =
+			resolved_format_ex ? *resolved_format_ex : texture.format_ex();
 		const u32 format = texture.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
 		const bool gamma_in_shader = format_ex.hw_SRGB_possible() && !guest_format_has_srgb_host(format);
 		state.force_nearest = state.depth_compare ||
