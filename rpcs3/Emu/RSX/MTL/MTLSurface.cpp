@@ -910,8 +910,9 @@ namespace mtl
 		if (m_depth && depth_format_needs_decode(depth_format))
 		{
 			const u32 plane_pitch = target_w * 4;
-			MTL::Buffer* staging = m_resources->new_buffer(static_cast<u64>(plane_pitch) * target_h, MTL::StorageModeShared);
-			if (!staging)
+			const command_recorder::upload_allocation staging =
+				cmd.alloc_upload(static_cast<u64>(plane_pitch) * target_h, 4);
+			if (!staging.data)
 			{
 				rsx_log.error("Metal 4: the depth background staging buffer could not be created");
 				return;
@@ -926,15 +927,13 @@ namespace mtl
 				return;
 			}
 
-			decode_depth_plane(staging->contents(), guest,
+			decode_depth_plane(staging.data, guest,
 				target_w, target_h, rsx_pitch, get_bpp(), depth_format, source_order::guest_big_endian);
 
-			encoder->copyFromBuffer(staging, 0, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
+			encoder->copyFromBuffer(staging.buffer, staging.offset, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
 				MTL::Size::Make(target_w, target_h, 1),
 				upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
 				get_depth_plane_option(upload->value()->pixelFormat(), false));
-
-			cmd.resources().defer_release(staging);
 
 			if (rsx::is_depth_stencil_format(depth_format))
 			{
@@ -942,8 +941,9 @@ namespace mtl
 				// (T7).  Both are blits in this encoder, and Metal 4 tracks no
 				// hazards, so the depth copy is ordered before the stencil copy.
 				const u32 stencil_pitch = target_w;
-				MTL::Buffer* stencil_staging = m_resources->new_buffer(static_cast<u64>(stencil_pitch) * target_h, MTL::StorageModeShared);
-				if (!stencil_staging)
+				const command_recorder::upload_allocation stencil_staging =
+					cmd.alloc_upload(static_cast<u64>(stencil_pitch) * target_h, 4);
+				if (!stencil_staging.data)
 				{
 					rsx_log.error("Metal 4: the stencil background staging buffer could not be created");
 					return;
@@ -956,22 +956,19 @@ namespace mtl
 					return;
 				}
 
-				decode_stencil_plane(stencil_staging->contents(), guest_stencil,
+				decode_stencil_plane(stencil_staging.data, guest_stencil,
 					target_w, target_h, rsx_pitch, get_bpp(), stencil_pitch, source_order::guest_big_endian);
 
 				if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
 				{
 					rsx_log.error("Metal 4: the stencil background barrier was refused");
-					cmd.resources().defer_release(stencil_staging);
 					return;
 				}
 
-				encoder->copyFromBuffer(stencil_staging, 0, stencil_pitch, static_cast<u64>(stencil_pitch) * target_h,
+				encoder->copyFromBuffer(stencil_staging.buffer, stencil_staging.offset, stencil_pitch, static_cast<u64>(stencil_pitch) * target_h,
 					MTL::Size::Make(target_w, target_h, 1),
 					upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
 					get_depth_plane_option(upload->value()->pixelFormat(), true));
-
-				cmd.resources().defer_release(stencil_staging);
 
 				stencil_init_flags |= (1 << 9);
 			}
@@ -983,9 +980,10 @@ namespace mtl
 			// is the inverse of the depth upload above: decode into a shared staging
 			// buffer, then fill the image from it.
 			const u32 plane_pitch = target_w * 2;
-			MTL::Buffer* staging = m_resources->new_buffer(static_cast<u64>(plane_pitch) * target_h, MTL::StorageModeShared);
+			const command_recorder::upload_allocation staging =
+				cmd.alloc_upload(static_cast<u64>(plane_pitch) * target_h, 4);
 
-			if (!staging)
+			if (!staging.data)
 			{
 				rsx_log.error("Metal 4: the packed colour background staging buffer could not be created");
 				return;
@@ -998,14 +996,12 @@ namespace mtl
 				return;
 			}
 
-			decode_packed16_plane(staging->contents(), guest,
+			decode_packed16_plane(staging.data, guest,
 				target_w, target_h, rsx_pitch, get_surface_color_format());
 
-			encoder->copyFromBuffer(staging, 0, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
+			encoder->copyFromBuffer(staging.buffer, staging.offset, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
 				MTL::Size::Make(target_w, target_h, 1),
 				upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
-
-			cmd.resources().defer_release(staging);
 		}
 		else
 		{
@@ -1022,9 +1018,9 @@ namespace mtl
 				// to back.  A GPU swap in the staging buffer avoids dispatching on
 				// guest memory, and avoids touching the window from the CPU (T2).
 				const u64 staging_size = static_cast<u64>(rsx_pitch) * target_h;
-				MTL::Buffer* staging = m_resources->new_buffer(staging_size, MTL::StorageModeShared);
+				const command_recorder::upload_allocation staging = cmd.alloc_upload(staging_size, 4);
 
-				if (!staging)
+				if (!staging.data)
 				{
 					rsx_log.error("Metal 4: the surface background staging buffer could not be created");
 					return;
@@ -1035,16 +1031,14 @@ namespace mtl
 					// to its own import; the common case is still the window.
 					u32 source_offset = base_addr;
 					MTL::Buffer* source = m_resources->guest_buffer_for(base_addr, staging_size, source_offset);
-					encoder->copyFromBuffer(source, source_offset, staging, 0, staging_size);
+					encoder->copyFromBuffer(source, source_offset, staging.buffer, staging.offset, staging_size);
 				}
 
-				cmd.swap_bytes(encoder, staging, 0, staging_size, element_size);
+				cmd.swap_bytes(encoder, staging.buffer, staging.offset, staging_size, element_size);
 
-				encoder->copyFromBuffer(staging, 0, rsx_pitch, staging_size,
+				encoder->copyFromBuffer(staging.buffer, staging.offset, rsx_pitch, staging_size,
 					MTL::Size::Make(target_w, target_h, 1),
 					upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
-
-				cmd.resources().defer_release(staging);
 			}
 			else
 			{
@@ -1336,21 +1330,24 @@ namespace mtl
 		// Fetch the host rows of one plane into a shared buffer, at a row pitch a
 		// buffer destination takes.  The copy is asynchronous; every path below
 		// waits once before the CPU touches it.
-		const auto fetch_host_rows = [&](u32 bytes_per_pixel, MTL::BlitOption option, u32& row_pitch) -> MTL::Buffer*
+		const auto fetch_host_rows = [&](u32 bytes_per_pixel, MTL::BlitOption option, u32& row_pitch)
+			-> command_recorder::upload_allocation
 		{
 			row_pitch = (host_width * bytes_per_pixel + 3u) & ~3u;
 
-			MTL::Buffer* plane = m_resources->new_buffer(
-				static_cast<u64>(row_pitch) * host_rows, MTL::StorageModeShared);
-			if (!plane)
+			// MR2: the rows are read back from the ring.  The block stays valid
+			// until the slot is recycled, so the CPU may read it after the flush.
+			const command_recorder::upload_allocation plane =
+				cmd.alloc_upload(static_cast<u64>(row_pitch) * host_rows, 4);
+			if (!plane.data)
 			{
-				return nullptr;
+				return {};
 			}
 
 			encoder->copyFromTexture(source, 0, 0,
 				MTL::Origin::Make(0, host_first, 0),
 				MTL::Size::Make(host_width, host_rows, 1),
-				plane, 0, row_pitch, row_pitch * host_rows,
+				plane.buffer, plane.offset, row_pitch, row_pitch * host_rows,
 				option);
 			return plane;
 		};
@@ -1359,8 +1356,8 @@ namespace mtl
 		{
 			// Unscaled colour: the guest row is the host row and the guest pitch is
 			// the blit row pitch, so the GPU can fill the staging buffer directly.
-			MTL::Buffer* scratch = m_resources->new_buffer(span, MTL::StorageModeShared);
-			if (!scratch)
+			const command_recorder::upload_allocation scratch = cmd.alloc_upload(span, 4);
+			if (!scratch.data)
 			{
 				rsx_log.error("Metal 4: the surface read-back staging buffer could not be created");
 				return;
@@ -1369,7 +1366,7 @@ namespace mtl
 			encoder->copyFromTexture(source, 0, 0,
 				MTL::Origin::Make(0, host_first, 0),
 				MTL::Size::Make(guest_w, rows, 1),
-				scratch, 0, rsx_pitch, rsx_pitch * rows);
+				scratch.buffer, scratch.offset, rsx_pitch, rsx_pitch * rows);
 
 			// This texture copy and the buffer copy below share one encoder.
 			// Without an encoder-scope edge the buffer copy may observe rows the
@@ -1383,7 +1380,7 @@ namespace mtl
 			{
 				if (const u32 element_size = guest_endian_element_size(bpp))
 				{
-					cmd.swap_bytes(encoder, scratch, 0, span, element_size);
+					cmd.swap_bytes(encoder, scratch.buffer, scratch.offset, span, element_size);
 				}
 			}
 
@@ -1393,8 +1390,7 @@ namespace mtl
 			// takes the bytes after one bounded wait.
 			if (!((dst_offset | row_offset | bytes) & 3u))
 			{
-				encoder->copyFromBuffer(scratch, row_offset, target, dst_offset, bytes);
-				m_resources->defer_release(scratch);
+				encoder->copyFromBuffer(scratch.buffer, scratch.offset + row_offset, target, dst_offset, bytes);
 				return;
 			}
 
@@ -1402,10 +1398,9 @@ namespace mtl
 
 			if (u8* const dst = static_cast<u8*>(target->contents()))
 			{
-				std::memcpy(dst + dst_offset, static_cast<u8*>(scratch->contents()) + row_offset, bytes);
+				std::memcpy(dst + dst_offset, static_cast<u8*>(scratch.data) + row_offset, bytes);
 			}
 
-			m_resources->defer_release(scratch);
 			return;
 		}
 
@@ -1416,8 +1411,8 @@ namespace mtl
 		if (depth_decode)
 		{
 			u32 depth_pitch = 0;
-			MTL::Buffer* plane = fetch_host_rows(4, get_depth_plane_option(format, false), depth_pitch);
-			if (!plane)
+			const command_recorder::upload_allocation plane = fetch_host_rows(4, get_depth_plane_option(format, false), depth_pitch);
+			if (!plane.data)
 			{
 				rsx_log.error("Metal 4: the depth read-back staging buffer could not be created");
 				return;
@@ -1425,13 +1420,12 @@ namespace mtl
 
 			const bool combined = rsx::is_depth_stencil_format(depth_format);
 			u32 stencil_pitch = 0;
-			MTL::Buffer* stencil = combined
+			const command_recorder::upload_allocation stencil = combined
 				? fetch_host_rows(1, get_depth_plane_option(format, true), stencil_pitch)
-				: nullptr;
-			if (combined && !stencil)
+				: command_recorder::upload_allocation{};
+			if (combined && !stencil.data)
 			{
 				rsx_log.error("Metal 4: the stencil read-back staging buffer could not be created");
-				m_resources->defer_release(plane);
 				return;
 			}
 
@@ -1443,13 +1437,13 @@ namespace mtl
 			for (u32 y = 0; y < rows; ++y)
 			{
 				const u32 source_row = host_row_offset(static_cast<u32>(first_row) + y);
-				const u8* const plane_row = static_cast<const u8*>(plane->contents())
+				const u8* const plane_row = static_cast<const u8*>(plane.data)
 					+ static_cast<usz>(source_row) * depth_pitch;
 				resample_plane_row(depth_row.data(), plane_row, guest_w, host_width, 4);
 
 				if (combined)
 				{
-					const u8* const stencil_plane_row = static_cast<const u8*>(stencil->contents())
+					const u8* const stencil_plane_row = static_cast<const u8*>(stencil.data)
 						+ static_cast<usz>(source_row) * stencil_pitch;
 					resample_plane_row(stencil_row.data(), stencil_plane_row, guest_w, host_width, 1);
 				}
@@ -1459,17 +1453,12 @@ namespace mtl
 					combined ? stencil_row.data() : nullptr, guest_w);
 			}
 
-			m_resources->defer_release(plane);
-			if (stencil)
-			{
-				m_resources->defer_release(stencil);
-			}
 		}
 		else if (packed_convert)
 		{
 			u32 packed_pitch = 0;
-			MTL::Buffer* plane = fetch_host_rows(2, MTL::BlitOptionNone, packed_pitch);
-			if (!plane)
+			const command_recorder::upload_allocation plane = fetch_host_rows(2, MTL::BlitOptionNone, packed_pitch);
+			if (!plane.data)
 			{
 				rsx_log.error("Metal 4: the packed colour read-back staging buffer could not be created");
 				return;
@@ -1483,20 +1472,18 @@ namespace mtl
 			{
 				const u32 source_row = host_row_offset(static_cast<u32>(first_row) + y);
 				resample_plane_row(packed_row.data(),
-					static_cast<const u8*>(plane->contents()) + static_cast<usz>(source_row) * packed_pitch,
+					static_cast<const u8*>(plane.data) + static_cast<usz>(source_row) * packed_pitch,
 					guest_w, host_width, 2);
 				encode_packed16_plane(staging.data() + static_cast<usz>(y) * rsx_pitch, packed_row.data(),
 					guest_w, 1, rsx_pitch, color_format);
 			}
-
-			m_resources->defer_release(plane);
 		}
 		else
 		{
 			// Scaled colour: a guest row samples the nearest host row.
 			u32 scaled_pitch = 0;
-			MTL::Buffer* plane = fetch_host_rows(bpp, MTL::BlitOptionNone, scaled_pitch);
-			if (!plane)
+			const command_recorder::upload_allocation plane = fetch_host_rows(bpp, MTL::BlitOptionNone, scaled_pitch);
+			if (!plane.data)
 			{
 				rsx_log.error("Metal 4: the scaled read-back staging buffer could not be created");
 				return;
@@ -1508,7 +1495,7 @@ namespace mtl
 			{
 				const u32 source_row = host_row_offset(static_cast<u32>(first_row) + y);
 				resample_plane_row(staging.data() + static_cast<usz>(y) * rsx_pitch,
-					static_cast<const u8*>(plane->contents()) + static_cast<usz>(source_row) * scaled_pitch,
+					static_cast<const u8*>(plane.data) + static_cast<usz>(source_row) * scaled_pitch,
 					guest_w, host_width, bpp);
 
 				// N11/R3-28: the guest words of a scaled read-back are big-endian
@@ -1541,8 +1528,6 @@ namespace mtl
 					}
 				}
 			}
-
-			m_resources->defer_release(plane);
 		}
 
 		if (u8* const dst = static_cast<u8*>(target->contents()))

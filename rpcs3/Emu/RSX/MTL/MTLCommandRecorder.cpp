@@ -940,15 +940,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return block;
 		}
 
-		// The region is spent (or was never allocated).  A fresh buffer keeps the
-		// resolve correct; it is released with the commit that reads it, exactly
-		// as the per-call allocation was.
-		block.buffer = m_resources->new_buffer(size, MTL::StorageModeShared);
-		if (block.buffer)
+		// The region is spent (or was never allocated).  MR2: the overflow block
+		// comes from the slot's upload ring, so it lives exactly as long as the
+		// commit that reads it and costs no separate allocation.
+		const upload_allocation overflow = alloc_upload(size, 16);
+		if (overflow.data)
 		{
-			block.contents = block.buffer->contents();
-			block.address = block.buffer->gpuAddress();
-			m_resources->defer_release(block.buffer);
+			block.buffer = overflow.buffer;
+			block.contents = overflow.data;
+			block.address = overflow.buffer->gpuAddress() + overflow.offset;
 		}
 
 		return block;
@@ -1428,7 +1428,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const s32 dst_w = dst.rect.x2 - dst.rect.x1;
 		const s32 dst_h = dst.rect.y2 - dst.rect.y1;
 
-		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute();
+		// MR1: the conversion writes `dst` only.
+		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(dst.image);
 		if (!encoder)
 		{
 			return false;
@@ -1466,34 +1467,32 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			const u32 row_bytes = utils::align(static_cast<u32>(src_w) * src_texel, 256u);
 			const u64 image_bytes = static_cast<u64>(row_bytes) * src_h;
-			MTL::Buffer* staging = cmd.resources().new_buffer(image_bytes, MTL::StorageModeShared);
+			const upload_allocation staging = cmd.alloc_upload(image_bytes, 256);
 
-			if (!staging)
+			if (!staging.data)
 			{
 				rsx_log.error("Metal 4: a typeless colour copy staging allocation failed");
 				return false;
 			}
 
 			encoder->copyFromTexture(src.image, src.slice, src.level, src_origin, extent,
-				staging, 0, row_bytes, image_bytes);
+				staging.buffer, staging.offset, row_bytes, image_bytes);
 
 			// N10: the staging row is in the source host layout; convert it to the
 			// destination host layout before the second copy.
-			if (!apply_typeless_shuffle(encoder, staging, 0, image_bytes, first, second,
+			if (!apply_typeless_shuffle(encoder, staging.buffer, staging.offset, image_bytes, first, second,
 				MTL::StageBlit, MTL::StageBlit))
 			{
 				rsx_log.error("Metal 4: a typeless colour copy shuffle was refused");
-				cmd.resources().defer_release(staging);
 				return false;
 			}
 
 			// N6: the row holds the same guest byte count on both sides, so the
 			// destination extent reads its own texel width out of it at this pitch.
-			encoder->copyFromBuffer(staging, 0, row_bytes, image_bytes,
+			encoder->copyFromBuffer(staging.buffer, staging.offset, row_bytes, image_bytes,
 				MTL::Size::Make(dst_w, dst_h, 1),
 				dst.image, dst.slice, dst.level, dst_origin);
 
-			cmd.resources().defer_release(staging);
 			return true;
 		}
 
@@ -1528,22 +1527,19 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const u64 pack_bytes = static_cast<u64>(pack_row) * height;
 		const u64 stencil_bytes = stencil ? static_cast<u64>(stencil_row) * height : 0;
 
-		MTL::Buffer* depth_buffer = cmd.resources().new_buffer(depth_bytes, MTL::StorageModeShared);
-		MTL::Buffer* pack_buffer = cmd.resources().new_buffer(pack_bytes, MTL::StorageModeShared);
-		MTL::Buffer* stencil_buffer = stencil ? cmd.resources().new_buffer(stencil_bytes, MTL::StorageModeShared) : nullptr;
-		MTL::Buffer* params_buffer = cmd.resources().new_buffer(sizeof(convert_params), MTL::StorageModeShared);
+		// MR2: the conversion's working set comes from the slot's upload ring.
+		const upload_allocation depth_block = cmd.alloc_upload(depth_bytes, 256);
+		const upload_allocation pack_block = cmd.alloc_upload(pack_bytes, 256);
+		const upload_allocation stencil_block = stencil ? cmd.alloc_upload(stencil_bytes, 256) : upload_allocation{};
+		const upload_allocation params_block = cmd.alloc_upload(sizeof(convert_params), 16);
 
-		if (!depth_buffer || !pack_buffer || !params_buffer || (stencil && !stencil_buffer))
+		if (!depth_block.data || !pack_block.data || !params_block.data || (stencil && !stencil_block.data))
 		{
 			rsx_log.error("Metal 4: a depth conversion staging allocation failed");
-			cmd.resources().defer_release(depth_buffer);
-			cmd.resources().defer_release(pack_buffer);
-			cmd.resources().defer_release(stencil_buffer);
-			cmd.resources().defer_release(params_buffer);
 			return false;
 		}
 
-		auto* params = static_cast<convert_params*>(params_buffer->contents());
+		auto* params = static_cast<convert_params*>(params_block.data);
 		params->width = width;
 		params->height = height;
 		params->depth_stride = depth_row;
@@ -1563,10 +1559,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			!plan_depth_word_shuffle(colour_side.image->pixelFormat(), mode, false, packed_to_guest))
 		{
 			rsx_log.error("Metal 4: a depth conversion reached the encoder without a word plan");
-			cmd.resources().defer_release(depth_buffer);
-			cmd.resources().defer_release(pack_buffer);
-			cmd.resources().defer_release(stencil_buffer);
-			cmd.resources().defer_release(params_buffer);
 			return false;
 		}
 
@@ -1577,79 +1569,67 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (src_is_depth)
 		{
 			encoder->copyFromTexture(depth_side.image, depth_side.slice, depth_side.level, src_origin, depth_extent,
-				depth_buffer, 0, depth_row, depth_bytes, depth_option);
+				depth_block.buffer, depth_block.offset, depth_row, depth_bytes, depth_option);
 
 			if (stencil)
 			{
 				if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
 				{
 					rsx_log.error("Metal 4: a depth conversion barrier was refused");
-					cmd.resources().defer_release(depth_buffer);
-					cmd.resources().defer_release(pack_buffer);
-					cmd.resources().defer_release(stencil_buffer);
-					cmd.resources().defer_release(params_buffer);
 					return false;
 				}
 
 				encoder->copyFromTexture(depth_side.image, depth_side.slice, depth_side.level, src_origin, depth_extent,
-					stencil_buffer, 0, stencil_row, stencil_bytes, stencil_option);
+					stencil_block.buffer, stencil_block.offset, stencil_row, stencil_bytes, stencil_option);
 			}
 
 			emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false});
 
-			blit_table()->setAddress(depth_buffer->gpuAddress(), 0);
-			blit_table()->setAddress(stencil_buffer ? stencil_buffer->gpuAddress() : depth_buffer->gpuAddress(), 1);
-			blit_table()->setAddress(pack_buffer->gpuAddress(), 2);
-			blit_table()->setAddress(params_buffer->gpuAddress(), 3);
+			blit_table()->setAddress(depth_block.buffer->gpuAddress() + depth_block.offset, 0);
+			blit_table()->setAddress(stencil_block.buffer ? stencil_block.buffer->gpuAddress() + stencil_block.offset : depth_block.buffer->gpuAddress() + depth_block.offset, 1);
+			blit_table()->setAddress(pack_block.buffer->gpuAddress() + pack_block.offset, 2);
+			blit_table()->setAddress(params_block.buffer->gpuAddress() + params_block.offset, 3);
 			encoder->setComputePipelineState(pipeline);
 			encoder->setArgumentTable(blit_table());
 			encoder->dispatchThreads(dispatch_size, MTL::Size::Make(16, 16, 1));
 
 			// N10: the pack kernel wrote guest words; the colour texture wants the
 			// host packed word.
-			if (!apply_typeless_shuffle(encoder, pack_buffer, 0, pack_bytes, packed_to_host,
+			if (!apply_typeless_shuffle(encoder, pack_block.buffer, pack_block.offset, pack_bytes, packed_to_host,
 				typeless_shuffle::none, MTL::StageDispatch, MTL::StageBlit))
 			{
 				rsx_log.error("Metal 4: a depth conversion packed-word shuffle was refused");
-				cmd.resources().defer_release(depth_buffer);
-				cmd.resources().defer_release(pack_buffer);
-				cmd.resources().defer_release(stencil_buffer);
-				cmd.resources().defer_release(params_buffer);
 				return false;
 			}
 
-			encoder->copyFromBuffer(pack_buffer, 0, pack_row, pack_bytes, colour_extent,
+			encoder->copyFromBuffer(pack_block.buffer, pack_block.offset, pack_row, pack_bytes, colour_extent,
 				dst.image, dst.slice, dst.level, dst_origin);
 		}
 		else
 		{
 			encoder->copyFromTexture(colour_side.image, colour_side.slice, colour_side.level, src_origin, colour_extent,
-				pack_buffer, 0, pack_row, pack_bytes);
+				pack_block.buffer, pack_block.offset, pack_row, pack_bytes);
 
 			// N10: the colour texture gave the host packed word; the pack kernel
 			// wants the guest word.
-			if (!apply_typeless_shuffle(encoder, pack_buffer, 0, pack_bytes, packed_to_guest,
+			if (!apply_typeless_shuffle(encoder, pack_block.buffer, pack_block.offset, pack_bytes, packed_to_guest,
 				typeless_shuffle::none, MTL::StageBlit, MTL::StageDispatch))
 			{
 				rsx_log.error("Metal 4: a depth conversion packed-word shuffle was refused");
-				cmd.resources().defer_release(depth_buffer);
-				cmd.resources().defer_release(pack_buffer);
-				cmd.resources().defer_release(stencil_buffer);
-				cmd.resources().defer_release(params_buffer);
 				return false;
 			}
 
-			blit_table()->setAddress(pack_buffer->gpuAddress(), 0);
-			blit_table()->setAddress(depth_buffer->gpuAddress(), 1);
-			blit_table()->setAddress(stencil_buffer ? stencil_buffer->gpuAddress() : depth_buffer->gpuAddress(), 2);
-			blit_table()->setAddress(params_buffer->gpuAddress(), 3);
+			blit_table()->setAddress(pack_block.buffer->gpuAddress() + pack_block.offset, 0);
+			blit_table()->setAddress(depth_block.buffer->gpuAddress() + depth_block.offset, 1);
+			blit_table()->setAddress(stencil_block.buffer ? stencil_block.buffer->gpuAddress() + stencil_block.offset : depth_block.buffer->gpuAddress() + depth_block.offset, 2);
+			blit_table()->setAddress(params_block.buffer->gpuAddress() + params_block.offset, 3);
 			encoder->setComputePipelineState(pipeline);
 			encoder->setArgumentTable(blit_table());
 			encoder->dispatchThreads(dispatch_size, MTL::Size::Make(16, 16, 1));
 
 			emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
 
-			encoder->copyFromBuffer(depth_buffer, 0, depth_row, depth_bytes, depth_extent,
+			encoder->copyFromBuffer(depth_block.buffer, depth_block.offset, depth_row, depth_bytes, depth_extent,
 				dst.image, dst.slice, dst.level, dst_origin, depth_option);
 
 			if (stencil)
@@ -1657,22 +1637,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
 				{
 					rsx_log.error("Metal 4: a depth conversion barrier was refused");
-					cmd.resources().defer_release(depth_buffer);
-					cmd.resources().defer_release(pack_buffer);
-					cmd.resources().defer_release(stencil_buffer);
-					cmd.resources().defer_release(params_buffer);
 					return false;
 				}
 
-				encoder->copyFromBuffer(stencil_buffer, 0, stencil_row, stencil_bytes, depth_extent,
+				encoder->copyFromBuffer(stencil_block.buffer, stencil_block.offset, stencil_row, stencil_bytes, depth_extent,
 					dst.image, dst.slice, dst.level, dst_origin, stencil_option);
 			}
 		}
 
-		cmd.resources().defer_release(depth_buffer);
-		cmd.resources().defer_release(pack_buffer);
-		cmd.resources().defer_release(stencil_buffer);
-		cmd.resources().defer_release(params_buffer);
 		return true;
 	}
 
@@ -1768,6 +1740,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	// the allocator is not (DEVIATIONS-SYNC.md, SY3).
 	void command_recorder::release_slot(frame_slot& slot)
 	{
+		if (slot.upload_buffer)
+		{
+			m_resources->defer_release(slot.upload_buffer);
+			slot.upload_buffer = nullptr;
+			slot.upload_capacity = 0;
+			slot.upload_offset = 0;
+		}
+
 		// EXCISE-BEGIN encoder-provenance-release-slot
 		note_encoder_event(encoder_event::release_slot, m_encoder, __builtin_return_address(0));
 		// EXCISE-END encoder-provenance-release-slot
@@ -2322,6 +2302,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		slot.buffer_open = false;
 		slot.label_staging_offset = 0;
 		slot.resolve_params_offset = 0;
+		slot.upload_offset = 0;
 		slot.labels.clear();
 		slot.committed_label_count = 0;
 		return true;
@@ -2535,10 +2516,74 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL_PERF_SCOPE(1, "recorder/open compute");
 
 		flush_label_writes();
-		return open_copy_encoder();
+		return open_copy_encoder(nullptr, 0, 0);
 	}
 
-	MTL4::ComputeCommandEncoder* command_recorder::open_copy_encoder()
+	MTL4::ComputeCommandEncoder* command_recorder::open_compute(const void* target, u64 offset, u64 size)
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "recorder/open compute");
+
+		flush_label_writes();
+		return open_copy_encoder(target, offset, size);
+	}
+
+	bool command_recorder::copy_writes_overlap(const void* resource, u64 offset, u64 size) const
+	{
+		if (!resource || m_copy_writes_overflow)
+		{
+			return true;
+		}
+
+		const bool whole = (size == ~0ull);
+		const u64 end = whole ? ~0ull : offset + size;
+
+		if (end < offset)
+		{
+			return true;
+		}
+
+		for (usz index = 0; index < m_copy_write_count; ++index)
+		{
+			const copy_write& write = m_copy_writes[index];
+
+			if (write.resource != resource)
+			{
+				continue;
+			}
+
+			const bool write_whole = (write.size == ~0ull);
+			const u64 write_end = write_whole ? ~0ull : write.offset + write.size;
+
+			if (write_end < write.offset || (offset < write_end && write.offset < end))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	void command_recorder::note_copy_write(const void* resource, u64 offset, u64 size)
+	{
+		if (!resource)
+		{
+			// An unnamed write cannot be compared with a later one, so the set is
+			// unusable from here on and every reuse keeps its barrier.
+			m_copy_writes_overflow = true;
+			return;
+		}
+
+		if (m_copy_write_count >= copy_write_capacity)
+		{
+			m_copy_writes_overflow = true;
+			return;
+		}
+
+		m_copy_writes[m_copy_write_count++] = { resource, offset, size };
+	}
+
+	MTL4::ComputeCommandEncoder* command_recorder::open_copy_encoder(const void* target, u64 offset, u64 size)
 	{
 		// A compute encoder is reused for consecutive copies, so a texture upload
 		// of N units costs one encoder rather than N (HLD-04 §3.1).
@@ -2550,10 +2595,25 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// orders two copies that share this encoder.  A clear followed by an
 			// upload would otherwise race and publish a partially written image
 			// that changes from frame to frame (S1).
-			m_compute_encoder->barrierAfterEncoderStages(
-				MTL::StageBlit | MTL::StageDispatch,
-				MTL::StageBlit | MTL::StageDispatch,
-				MTL4::VisibilityOptionDevice);
+			//
+			// MR1: when the caller names the resource this command writes, the edge
+			// is only needed if that write overlaps one already issued in this
+			// encoder.  Uploads of different textures are disjoint, which is the
+			// common batch.
+			if (m_conservative_barriers || !target || copy_writes_overlap(target, offset, size))
+			{
+				m_compute_encoder->barrierAfterEncoderStages(
+					MTL::StageBlit | MTL::StageDispatch,
+					MTL::StageBlit | MTL::StageDispatch,
+					MTL4::VisibilityOptionDevice);
+
+				// The edge orders every earlier write, so the set restarts at this
+				// command.
+				m_copy_write_count = 0;
+				m_copy_writes_overflow = false;
+			}
+
+			note_copy_write(target, offset, size);
 			return m_compute_encoder;
 		}
 
@@ -2569,10 +2629,74 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_compute_encoder = encoder;
 		stats::get().compute_encoders.fetch_add(1, std::memory_order_relaxed);
 		m_encoder_writes = MTL::StageBlit | MTL::StageDispatch;
+
+		// A fresh encoder carries no writes.
+		m_copy_write_count = 0;
+		m_copy_writes_overflow = false;
+		note_copy_write(target, offset, size);
+
 		// EXCISE-BEGIN encoder-provenance-open-compute
 		note_encoder_event(encoder_event::open_compute, encoder, __builtin_return_address(0));
 		// EXCISE-END encoder-provenance-open-compute
 		return encoder;
+	}
+
+	command_recorder::upload_allocation command_recorder::alloc_upload(u64 size, u64 alignment)
+	{
+		upload_allocation result{};
+
+		if (!size || device_lost())
+		{
+			return result;
+		}
+
+		// The ring starts small and doubles; a frame that uploads more grows once
+		// rather than paying a heap search per upload.
+		static constexpr u64 initial_capacity = 1u << 20;
+
+		frame_slot& slot = m_slots[m_slot];
+		const u64 align = std::max<u64>(alignment ? alignment : 1u, 1u);
+		u64 offset = utils::align<u64>(slot.upload_offset, align);
+
+		if (!slot.upload_buffer || offset + size < offset || offset + size > slot.upload_capacity)
+		{
+			u64 capacity = std::max<u64>({ size + align, initial_capacity, slot.upload_capacity * 2 });
+			capacity = utils::align<u64>(capacity, 0x1000);
+
+			MTL::Buffer* buffer = m_resources->new_buffer(capacity, MTL::StorageModeShared);
+
+			if (!buffer)
+			{
+				rsx_log.error("Metal 4: the %llu byte upload ring could not be created",
+					static_cast<unsigned long long>(capacity));
+				return result;
+			}
+
+			// The old buffer may still be referenced by this slot's command
+			// buffers; the release waits for the next commit, which covers them.
+			if (slot.upload_buffer)
+			{
+				m_resources->defer_release(slot.upload_buffer);
+			}
+
+			slot.upload_buffer = buffer;
+			slot.upload_capacity = capacity;
+			slot.upload_offset = 0;
+			offset = 0;
+		}
+
+		void* data = static_cast<u8*>(slot.upload_buffer->contents()) + offset;
+
+		if (!data)
+		{
+			return result;
+		}
+
+		slot.upload_offset = offset + size;
+		result.buffer = slot.upload_buffer;
+		result.offset = offset;
+		result.data = data;
+		return result;
 	}
 
 	bool command_recorder::write_label(u32 address, u32 value)
@@ -2748,7 +2872,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// The encoder opens first: opening it can begin a new command buffer, and
 		// the batch that survives that is the one this copy must encode.
-		MTL4::ComputeCommandEncoder* encoder = open_copy_encoder();
+		// The label batch writes guest memory, whose resource this side does not
+		// name, so the barrier stays unconditional (MR1).
+		MTL4::ComputeCommandEncoder* encoder = open_copy_encoder(nullptr, 0, 0);
 
 		if (!encoder)
 		{
@@ -2876,6 +3002,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		m_compute_encoder = nullptr;
+		m_copy_write_count = 0;
+		m_copy_writes_overflow = false;
 	}
 
 	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer)

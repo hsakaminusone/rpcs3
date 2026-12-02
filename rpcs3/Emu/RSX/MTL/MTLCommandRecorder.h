@@ -76,6 +76,15 @@ namespace mtl
 		// The bytes of the slot's resolve-parameter region that its command buffers
 		// already reference (L32).  Reset with the slot, like the label region.
 		u32 resolve_params_offset = 0;
+		// MR2: the slot's upload ring.  CPU-written staging for texture uploads,
+		// clears and conversions is carved from one shared buffer with a bump
+		// allocator.  The offset only moves forward until the slot is recycled
+		// after its last commit, so a block the GPU still reads is never
+		// overwritten.  A frame that outgrows the buffer gets a larger one, and the
+		// old one is released on the timeline.
+		MTL::Buffer* upload_buffer = nullptr;
+		u64 upload_capacity = 0;
+		u64 upload_offset = 0;
 		// True when the slot's command buffer has been begun since its last end.
 		bool buffer_open = false;
 		// The number of label addresses in `labels` that belong to a command
@@ -197,6 +206,25 @@ namespace mtl
 
 		MTL4::RenderCommandEncoder* open_pass(const MTL4::RenderPassDescriptor* descriptor, MTL4::RenderEncoderOptions options = MTL4::RenderEncoderOptionNone);
 		MTL4::ComputeCommandEncoder* open_compute();
+
+		// MR1: the same encoder, for a copy that writes `target`.  Commands inside
+		// one compute encoder may run concurrently, so a reused encoder needs an
+		// ordering edge only when the new write can overlap an earlier one.  The
+		// recorder keeps the write set of the open encoder; a disjoint target
+		// skips the Blit|Dispatch -> Blit|Dispatch barrier, an overlap (or an
+		// unknown target, via the no-argument overload) keeps it.
+		MTL4::ComputeCommandEncoder* open_compute(const void* target, u64 offset = 0, u64 size = ~0ull);
+
+		// MR2: carve `size` bytes of CPU-written staging from the slot's upload
+		// ring.  The block stays valid until the slot is recycled, so it may be
+		// referenced by every command buffer of the frame.  Empty on failure.
+		struct upload_allocation
+		{
+			MTL::Buffer* buffer = nullptr;
+			u64 offset = 0;
+			void* data = nullptr;
+		};
+		upload_allocation alloc_upload(u64 size, u64 alignment = 16);
 
 		// L-25: the compute encoder that is already open, or null.  A caller that
 		// only wants to emit a producer barrier uses this instead of open_compute(),
@@ -408,7 +436,23 @@ namespace mtl
 
 		// Open the compute encoder that carries copies, closing an open pass.  A
 		// consecutive copy reuses it, so a batch costs one encoder (HLD-04 §3.1).
-		MTL4::ComputeCommandEncoder* open_copy_encoder();
+		// `target` is the resource the next command writes, or null when the
+		// caller cannot name one (the barrier is then unconditional).
+		MTL4::ComputeCommandEncoder* open_copy_encoder(const void* target, u64 offset, u64 size);
+
+		// MR1: the writes the open compute encoder has issued, in command order.
+		// A resource is identified by its object pointer; a texture is one
+		// whole-resource range.  The set is bounded, and an overflow makes every
+		// later check conservative.
+		struct copy_write
+		{
+			const void* resource = nullptr;
+			u64 offset = 0;
+			u64 size = 0;
+		};
+
+		bool copy_writes_overlap(const void* resource, u64 offset, u64 size) const;
+		void note_copy_write(const void* resource, u64 offset, u64 size);
 
 		// Emit the pending label writes into one compute encoder.  One queue barrier
 		// orders the whole batch after the work encoded ahead of it.
@@ -528,6 +572,12 @@ namespace mtl
 		// still conservative on the consumer side.
 		bool m_conservative_barriers = true;
 		MTL::Stages m_encoder_writes = MTL::StageAll;
+
+		// MR1: the copy write set of the open compute encoder (open_copy_encoder).
+		static constexpr usz copy_write_capacity = 64;
+		std::array<copy_write, copy_write_capacity> m_copy_writes{};
+		usz m_copy_write_count = 0;
+		bool m_copy_writes_overflow = false;
 
 		// R7: the pass carries a debug group when the diagnostics overlay is on, so
 		// a GPU capture or the Xcode pass viewer names the RSX pass.
