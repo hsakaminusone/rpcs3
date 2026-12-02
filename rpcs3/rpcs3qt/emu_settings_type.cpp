@@ -119,7 +119,6 @@ const std::map<emu_settings_type, cfg_location> settings_location =
 	{ emu_settings_type::MetalPipelineArchive,       get_cfg_location(local_cfg.video.metal_pipeline_archive) },
 	{ emu_settings_type::MetalConservativeBarriers,  get_cfg_location(local_cfg.video.metal_conservative_barriers) },
 	{ emu_settings_type::MetalDiagnostics,           get_cfg_location(local_cfg.video.metal_diagnostics) },
-	{ emu_settings_type::MetalPresentThread,         get_cfg_location(local_cfg.video.metal_present_thread) },
 	{ emu_settings_type::MetalCaptureFrame,          get_cfg_location(local_cfg.video.metal_capture_frame) },
 	{ emu_settings_type::MetalMemoryBudget,          get_cfg_location(local_cfg.video.metal_memory_budget_mb) },
 	{ emu_settings_type::MetalDepthBiasScale,        get_cfg_location(local_cfg.video.metal_depth_bias_scale) },

@@ -987,12 +987,16 @@ namespace mtl
 						work->vertex->library_compilation_state() != library_state::compiling &&
 						work->fragment->library_compilation_state() != library_state::compiling;
 
-					// A transient link failure carries an error string, so the old
-					// `error[0] == '\0'` test made this branch dead and latched the
-					// pipeline forever (C27).  Retry soft failures three times with an
-					// exponential backoff; a hard MSL error latches on the first pass.
-					const bool hard = is_hard_compile_error(work->error);
-					if (!hard && work->attempts < 3 && libraries_done && now >= work->retry_at)
+					// M-6: the link stage cannot reliably tell a transient driver
+					// failure from a deterministic descriptor error, because both
+					// arrive as a non-empty diagnostic and a real compiler message
+					// carries no transient marker.  Classifying on the text therefore
+					// latched soft failures on the first pass (C27).  The bounded
+					// retry is the classifier: every link failure is retried until
+					// the budget is spent, so a soft failure recovers and a genuinely
+					// deterministic error costs three bounded attempts instead of a
+					// permanent latch.
+					if (work->attempts < 3 && libraries_done && now >= work->retry_at)
 					{
 						// The delay is 50, 100 and 200 ms: the exponent is the attempt
 						// that has already failed, not the one about to start.
@@ -1000,19 +1004,19 @@ namespace mtl
 						work->attempts++;
 						work->error[0] = '\0';
 
-						// A soft failure may have come from a library, so clear both
+						// A failure may have come from a library, so clear both
 						// latches and restart the job at the library phase.  Without
 						// this the retry sees `failed` and gives up immediately.
 						work->vertex->reset_library_latch();
 						work->fragment->reset_library_latch();
 						work->phase.store(job_phase::libraries, std::memory_order_release);
 					}
-					else if ((hard || work->attempts >= 3) && libraries_done)
+					else if (work->attempts >= 3 && libraries_done)
 					{
-						// M-6: only a hard MSL error or an exhausted retry budget is a
-						// publishable failure.  A soft failure before its backoff has
-						// elapsed stays in link_failed and is retried when retry_at
-						// arrives; publishing it here is what latched C27 forever.
+						// M-6: only an exhausted retry budget is a publishable
+						// failure.  A failure before its backoff has elapsed stays in
+						// link_failed and is retried when retry_at arrives; publishing
+						// it here is what latched C27 forever.
 						// Keep the job in the registry so teardown cannot destroy the
 						// program under a live completion handler.
 						publish.push_back(work);

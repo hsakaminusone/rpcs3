@@ -30,6 +30,43 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+namespace
+{
+	// The callback state a display link carries.  It lives on the acquire thread's
+	// stack for the length of metal_display_link_run, so a late framework callback
+	// after the run loop stops cannot reach a freed presenter.
+	struct display_link_sink
+	{
+		void (*deliver)(void*, void*) = nullptr;
+		void* ctx = nullptr;
+		std::atomic<bool>* stop = nullptr;
+	};
+}
+
+@interface RPCMetalDisplayLinkDelegate : NSObject <CAMetalDisplayLinkDelegate>
+@property(nonatomic, assign) display_link_sink* sink;
+@end
+
+@implementation RPCMetalDisplayLinkDelegate
+- (void)metalDisplayLink:(CAMetalDisplayLink*)link needsUpdate:(CAMetalDisplayLinkUpdate*)update
+{
+	(void)link;
+	display_link_sink* sink = self.sink;
+
+	if (!sink || !update.drawable || !sink->deliver ||
+		(sink->stop && sink->stop->load(std::memory_order_acquire)))
+	{
+		return;
+	}
+
+	// The update owns its drawable only for the callback.  Retain it and hand the
+	// reference to the presenter, which releases it after the present.
+	id<CAMetalDrawable> drawable = update.drawable;
+	[drawable retain];
+	sink->deliver(sink->ctx, (__bridge void*)drawable);
+}
+@end
+
 namespace mtl
 {
 	// L4: the layer's size and visibility are owned by the main thread and
@@ -418,6 +455,69 @@ namespace mtl
 		}
 
 		return nullptr;
+	}
+
+	void metal_display_link_run(void* layer, void (*deliver)(void* ctx, void* drawable), void* ctx,
+		std::atomic<bool>* stop)
+	{
+		if (!layer || !deliver || !stop)
+		{
+			return;
+		}
+
+		@autoreleasepool
+		{
+			display_link_sink sink{ deliver, ctx, stop };
+			CAMetalLayer* metal_layer = static_cast<CAMetalLayer*>(layer);
+
+			if (@available(macOS 14.0, *))
+			{
+				RPCMetalDisplayLinkDelegate* delegate = [[RPCMetalDisplayLinkDelegate alloc] init];
+				delegate.sink = &sink;
+
+				CAMetalDisplayLink* link = [[CAMetalDisplayLink alloc] initWithMetalLayer:metal_layer];
+				link.delegate = delegate;
+
+				// A-9: two frames ahead keeps acquisition off the present thread's
+				// critical path without letting a stalled present build a drawable
+				// queue.  The display link replaces the blocking nextDrawable, so
+				// acquisition follows the display's cadence rather than a timeout.
+				link.preferredFrameLatency = 2.0f;
+				[link addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
+
+				while (!stop->load(std::memory_order_acquire))
+				{
+					@autoreleasepool
+					{
+						[[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+							beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+					}
+				}
+
+				[link invalidate];
+				[link release];
+				delegate.sink = nullptr;
+				[delegate release];
+				return;
+			}
+
+			// The display link is macOS 14 and later, below the backend's floor, but
+			// keep the ahead-of-time acquire as a fallback for a layer that cannot
+			// carry one.
+			while (!stop->load(std::memory_order_acquire))
+			{
+				@autoreleasepool
+				{
+					id<CAMetalDrawable> drawable = [metal_layer nextDrawable];
+
+					if (drawable)
+					{
+						[drawable retain];
+						deliver(ctx, (__bridge void*)drawable);
+					}
+				}
+			}
+		}
 	}
 
 	bool metal_layer_published_size(void* layer, u32& width, u32& height)

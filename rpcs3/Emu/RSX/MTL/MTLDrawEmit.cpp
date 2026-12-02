@@ -112,28 +112,634 @@ namespace mtl
 
 	namespace
 	{
-		// Put the layout the prepare phase resolved back into the shared object.
-		//
-		// The whole clause is prepared before any of it is encoded, and every
-		// subdraw's pipeline dependencies run during that walk, so by the time this
-		// subdraw is encoded the layout describes the last one.  The encode reads
-		// the layout directly (fill_vertex_layout_state), so it is restored from the
-		// subdraw's own capture first (MTLDrawSubmission.h, vertex_layout_snapshot).
-		void restore_vertex_layout(rsx::vertex_input_layout& layout, const mtl::vertex_layout_snapshot& snapshot)
-		{
-			layout.clear();
+		// Defined below with the other capture dumps; the visitor above it calls it.
+		// Both the declaration and the calls are capture-only, so the release build
+		// carries neither.
+#if MTL_DEBUG_LOGS
+		void diagnostic_dump_indices(const char* label, const void* data, u32 count, bool wide);
+#endif
 
-			for (u32 index = 0; index < snapshot.block_count; ++index)
+		// The expansion predicate.  A native primitive reads the guest array
+		// directly; the rest go through the shared writer.
+		bool expands_primitive(rsx::primitive_type primitive)
+		{
+			return !::is_primitive_native(primitive);
+		}
+		// Metal restarts a strip at the largest index value and has no toggle, so a
+		// guest strip with restart disabled cannot keep 0xFFFF as a vertex index in
+		// a 16-bit array (MTLDrawState.cpp:25).  The strip array is widened instead.
+		bool strip_topology(rsx::primitive_type primitive)
+		{
+			return primitive == rsx::primitive_type::line_strip ||
+				primitive == rsx::primitive_type::triangle_strip ||
+				primitive == rsx::primitive_type::quad_strip;
+		}
+		// D5: Metal always restarts a strip at the maximum index and has no toggle,
+		// so a u32 strip that uses 0xFFFFFFFF as a real vertex cannot stay a strip.
+		bool strip_uses_max_index(std::span<const std::byte> source)
+		{
+			for (usz at = 0; at + sizeof(u32) <= source.size(); at += sizeof(u32))
 			{
-				rsx::interleaved_range_info* block = layout.alloc_interleaved_block();
-				*block = snapshot.blocks[index];
+				be_t<u32> word;
+				std::memcpy(&word, source.data() + at, sizeof(u32));
+
+				if (word.value() == 0xFFFFFFFFu)
+				{
+					return true;
+				}
 			}
 
-			layout.volatile_blocks.assign(snapshot.volatile_blocks.begin(),
-				snapshot.volatile_blocks.begin() + snapshot.volatile_block_count);
-			layout.referenced_registers = snapshot.referenced_registers;
-			layout.attribute_mask = snapshot.attribute_mask;
-			layout.attribute_placement = snapshot.attribute_placement;
+			return false;
+		}
+		// Convert a line or triangle strip to an independent list, keeping the
+		// winding of every triangle.  The destination is host-endian u32, the same
+		// form the shared writer produces.  Quad strips are left to the native path.
+		u32 convert_strip_to_list(std::span<std::byte> dst, std::span<const std::byte> src,
+			rsx::primitive_type primitive, u32 index_base, u32& min_index, u32& max_index)
+		{
+			const u32 count = static_cast<u32>(std::min(dst.size() / sizeof(u32), src.size() / sizeof(u32)));
+			u32 written = 0;
+			bool have_bounds = false;
+
+			const auto read = [&](u32 index) -> u32
+			{
+				be_t<u32> word;
+				std::memcpy(&word, src.data() + index * sizeof(u32), sizeof(u32));
+
+				// N28: rebase while converting.  The guest adds the base and masks
+				// to 20 bits before fetching, and the list holds no strip restart,
+				// so 0xFFFFFFFF becomes a real (wrapped) vertex instead of the
+				// restart value.
+				return (word.value() + index_base) & 0xFFFFFu;
+			};
+
+			const auto push = [&](u32 value)
+			{
+				std::memcpy(dst.data() + written * sizeof(u32), &value, sizeof(u32));
+				++written;
+				min_index = have_bounds ? std::min(min_index, value) : value;
+				max_index = have_bounds ? std::max(max_index, value) : value;
+				have_bounds = true;
+			};
+
+			if (primitive == rsx::primitive_type::line_strip)
+			{
+				for (u32 index = 0; index + 1 < count; ++index)
+				{
+					const u32 a = read(index);
+					const u32 b = read(index + 1);
+					push(a);
+					push(b);
+				}
+			}
+			else
+			{
+				for (u32 index = 0; index + 2 < count; ++index)
+				{
+					const u32 a = read(index);
+					const u32 b = read(index + 1);
+					const u32 c = read(index + 2);
+
+					// The guest strip alternates winding, so the odd triangles swap
+					// the first two vertices to keep their face orientation.
+					if (index & 1)
+					{
+						push(b);
+						push(a);
+						push(c);
+					}
+					else
+					{
+						push(a);
+						push(b);
+						push(c);
+					}
+				}
+			}
+
+			return written;
+		}
+		std::tuple<u32, u32, u32> widen_index_array(std::span<std::byte> dst, std::span<const std::byte> src)
+		{
+			const u32 count = static_cast<u32>(std::min(dst.size() / sizeof(u32), src.size() / sizeof(u16)));
+			u32 min_index = 0;
+			u32 max_index = 0;
+
+			for (u32 i = 0; i < count; ++i)
+			{
+				be_t<u16> raw;
+				std::memcpy(&raw, src.data() + i * sizeof(u16), sizeof(u16));
+
+				const u32 index = raw.value();
+				std::memcpy(dst.data() + i * sizeof(u32), &index, sizeof(u32));
+
+				min_index = i ? std::min(min_index, index) : index;
+				max_index = i ? std::max(max_index, index) : index;
+			}
+
+			return { min_index, max_index, count };
+		}
+		struct draw_command_visitor
+		{
+			const rsx::context& ctx;
+			byte_ring& index_ring;
+			const rsx::vertex_input_layout& layout;
+			const bool flat;
+			// N29: a ring failure inside a visitor cannot log through the renderer,
+			// so it raises this flag and the caller names the ring once.
+			bool& ring_dropped;
+			// A-2: the pre-pass resolves the guest ranges the encode will read, but
+			// the index conversion is the encode's job.  In resolve-only mode the
+			// writer still reads the guest indices and computes the exact bounds,
+			// but it writes into a scratch block and reserves no ring space.  The
+			// offsets and lengths it reports are meaningless and only the bounds
+			// and the vertex count are used.
+			const bool resolve_only;
+
+			void* alloc_index_data(u32& offset, u64 size) const
+			{
+				if (!resolve_only)
+				{
+					return index_ring.alloc(size, offset);
+				}
+
+				thread_local std::vector<std::byte> scratch;
+				scratch.resize(size);
+				offset = 0;
+				return scratch.data();
+			}
+
+			// The expansion predicate of this draw.  A native primitive reads the
+			// guest array directly; the rest go through the shared writer, and
+			// flat shading adds every rotating topology to that set.
+			bool expands(rsx::primitive_type primitive) const
+			{
+				return expands_primitive(primitive) || (flat && rotates_flat(primitive));
+			}
+
+			vertex_input_state operator()(const rsx::draw_array_command&) const
+			{
+				const auto& clause = ctx.register_state->current_draw_clause;
+				const u32 vertex_count = clause.get_elements_count();
+				const u32 min_index = clause.min_index();
+
+				vertex_input_state result;
+				result.min_index = min_index;
+				result.max_index = (min_index + vertex_count) - 1;
+				result.vertex_draw_count = vertex_count;
+
+				if (expands(clause.primitive))
+				{
+					const u32 index_count = ::get_index_count(clause.primitive, vertex_count, flat);
+					if (!index_count)
+					{
+						// Fewer vertices than one primitive: nothing to draw.
+						return {};
+					}
+
+					u32 offset = 0;
+					void* dst = alloc_index_data(offset, index_count * sizeof(u32));
+					if (!dst)
+					{
+						// The drop is production accounting (C9); only the latch is a
+						// diagnostic.
+						ring_dropped = true;
+						// TODO(excise): level 2; a draw the ring could not hold is
+						// dropped silently, which is one way a quad disappears.
+						MTL_PROBE_LATCH(2, "draw/skipped ring exhausted expansion");
+						return {};
+					}
+
+					u32 written = 0;
+
+					if (flat && !clause.is_single_draw())
+					{
+						// A guest draw barrier cuts a strip.  The flat output is a
+						// list, so each subrange's groups are expanded on their own
+						// and the lists are joined; the result is one draw because
+						// a list has no strip joins to preserve.
+						char* base = static_cast<char*>(dst);
+
+						for (const auto& range : clause.get_subranges())
+						{
+							written += ::write_index_array_for_non_indexed_non_native_primitive_to_buffer(
+								base + written * sizeof(u32), clause.primitive, range.count, true, range.first);
+						}
+					}
+					else
+					{
+						written = ::write_index_array_for_non_indexed_non_native_primitive_to_buffer(
+							static_cast<char*>(dst), clause.primitive, vertex_count, flat);
+					}
+
+#if MTL_DEBUG_LOGS
+					if (!resolve_only)
+					{
+						diagnostic_dump_indices("expansion", dst, written, true);
+					}
+#endif
+
+#if MTL_DEBUG_LOGS
+					// TODO(excise): level 3; the expanded index array of the first draws.
+					if (!resolve_only)
+					{
+						static u32 diagnostic_expansions = 0;
+
+						if (diagnostic_expansions < 12)
+						{
+							const u32* expanded = static_cast<const u32*>(dst);
+							const auto at = [&](u32 slot) -> u32 { return slot < written ? expanded[slot] : 0u; };
+
+							MTL_NOTE(3, "Metal 4: expansion %u, primitive %u, vertices %u, indices %u, min %u, first %u %u %u %u %u %u",
+								diagnostic_expansions, static_cast<u32>(clause.primitive), vertex_count, written, min_index,
+								at(0), at(1), at(2), at(3), at(4), at(5));
+						}
+
+						diagnostic_expansions++;
+					}
+#endif // MTL_DEBUG_LOGS
+
+					result.vertex_draw_count = written;
+					result.has_index_buffer = true;
+					result.index_type = rsx::index_array_type::u32;
+					result.index_offset = offset;
+					// The declared length is the ring reservation, not the written
+					// prefix: the shared subrange draw advances by get_index_count,
+					// which can over-count when restart indices are dropped.
+					result.index_length = index_count * sizeof(u32);
+				}
+
+				return result;
+			}
+
+			vertex_input_state operator()(const rsx::draw_indexed_array_command& command) const
+			{
+				const auto& clause = ctx.register_state->current_draw_clause;
+				const rsx::index_array_type type = clause.is_immediate_draw
+					? rsx::index_array_type::u32
+					: ctx.register_state->index_type();
+
+				const u32 vertex_count = clause.get_elements_count();
+				const bool expand = expands(clause.primitive);
+				const u32 index_count = expand
+					? ::get_index_count(clause.primitive, vertex_count, flat)
+					: vertex_count;
+
+				if (!index_count)
+				{
+					// Fewer vertices than one primitive: nothing to draw.
+					return {};
+				}
+
+				const bool widen = type == rsx::index_array_type::u16 &&
+					!ctx.register_state->restart_index_enabled() &&
+					!expand &&
+					strip_topology(clause.primitive);
+
+				// D5: a u32 strip with restart disabled keeps 0xFFFFFFFF as a real
+				// index, but Metal restarts a strip at its maximum index.  A strip
+				// that names 0xFFFFFFFF is written as a list instead.  A quad strip
+				// cannot be listed from index position alone on this path, so it stays
+				// native and the guest's max index restarts it as before.
+				//
+				// L6: a clause with subranges is converted one subrange at a time and the
+				// lists are joined, the same way the flat path joins its expansions.  A
+				// barrier already cut the strip, so no primitive spans two subranges and
+				// each list stands on its own.  The reservation is sized from the whole
+				// buffer, which is an upper bound: the joined conversion drops at least as
+				// many vertices as the subranges do between them.
+				const bool convert_strip = !expand && !widen &&
+					type == rsx::index_array_type::u32 &&
+					!ctx.register_state->restart_index_enabled() &&
+					(clause.primitive == rsx::primitive_type::line_strip || clause.primitive == rsx::primitive_type::triangle_strip) &&
+					strip_uses_max_index(command.raw_index_buffer);
+
+				if (convert_strip)
+				{
+					const u32 source_count = static_cast<u32>(command.raw_index_buffer.size() / sizeof(u32));
+					const u32 list_count = clause.primitive == rsx::primitive_type::line_strip
+						? (source_count > 1 ? 2 * (source_count - 1) : 0u)
+						: (source_count > 2 ? 3 * (source_count - 2) : 0u);
+
+					if (!list_count)
+					{
+						return {};
+					}
+
+					const u32 list_length = list_count * sizeof(u32);
+					u32 list_offset = 0;
+					void* list_dst = alloc_index_data(list_offset, list_length);
+
+					if (!list_dst)
+					{
+						ring_dropped = true;
+						MTL_PROBE_LATCH(2, "draw/skipped ring exhausted strip list");
+						return {};
+					}
+
+					const u32 index_base = ctx.register_state->vertex_data_base_index();
+
+					vertex_input_state result;
+					u32 cursor = 0;
+					bool have_bounds = false;
+
+					const auto convert_range = [&](u32 first_index, u32 element_count)
+					{
+						const u32 source_offset = first_index * sizeof(u32);
+
+						if (source_offset >= command.raw_index_buffer.size() || cursor >= list_count)
+						{
+							return;
+						}
+
+						const u32 source_bytes = std::min<u32>(
+							element_count * sizeof(u32),
+							static_cast<u32>(command.raw_index_buffer.size()) - source_offset);
+
+						u32 range_min = 0;
+						u32 range_max = 0;
+						const u32 written = convert_strip_to_list(
+							{ static_cast<std::byte*>(list_dst) + cursor * sizeof(u32), (list_count - cursor) * sizeof(u32) },
+							command.raw_index_buffer.subspan(source_offset, source_bytes),
+							clause.primitive, index_base, range_min, range_max);
+
+						if (written)
+						{
+							result.min_index = have_bounds ? std::min(result.min_index, range_min) : range_min;
+							result.max_index = have_bounds ? std::max(result.max_index, range_max) : range_max;
+							have_bounds = true;
+						}
+
+						cursor += written;
+					};
+
+					if (clause.is_single_draw())
+					{
+						convert_range(0, source_count);
+					}
+					else
+					{
+						for (const auto& range : clause.get_subranges())
+						{
+							convert_range(range.first, range.count);
+						}
+					}
+
+					if (!cursor)
+					{
+						return {};
+					}
+
+					result.vertex_draw_count = cursor;
+					result.has_index_buffer = true;
+					result.index_type = rsx::index_array_type::u32;
+					result.index_offset = list_offset;
+					result.index_length = list_length;
+					result.converted_to_list = true;
+					// The converted values already include the base: they are the
+					// guest vertex the strip named, masked to 20 bits.  The shader
+					// must therefore not add the base a second time (N28/R3-17).
+					// `index_rebase` still makes the shader offset the vertex id by
+					// the baked minimum, which is the start of the upload window.
+					result.index_rebase = true;
+					result.vertex_index_offset = 0;
+					return result;
+				}
+
+				const u32 type_size = widen ? static_cast<u32>(sizeof(u32)) : ::get_index_type_size(type);
+				const u32 length = index_count * type_size;
+				u32 offset = 0;
+				void* dst = alloc_index_data(offset, length);
+				if (!dst)
+				{
+					ring_dropped = true;
+					// TODO(excise): level 2; see the expansion site.
+					MTL_PROBE_LATCH(2, "draw/skipped ring exhausted indexed");
+					return {};
+				}
+
+				u32 min_index = 0;
+				u32 max_index = 0;
+				u32 written = index_count;
+
+				const auto expands_lambda = [this](rsx::primitive_type primitive)
+				{
+					return expands(primitive);
+				};
+
+				if (widen)
+				{
+					std::tie(min_index, max_index, written) = widen_index_array(
+						{ static_cast<std::byte*>(dst), length },
+						command.raw_index_buffer);
+				}
+				else if (flat && expand && !clause.is_single_draw())
+				{
+					// See the non-indexed visitor: a draw barrier cuts a strip, so
+					// each subrange's groups are expanded on their own and the
+					// lists are joined into the one draw the flat list allows.
+					u32 cursor = 0;
+					bool have_bounds = false;
+
+					for (const auto& range : clause.get_subranges())
+					{
+						const u32 source_offset = range.first * type_size;
+
+						if (source_offset >= command.raw_index_buffer.size())
+						{
+							break;
+						}
+
+						const u32 source_bytes = std::min<u32>(
+							range.count * type_size,
+							static_cast<u32>(command.raw_index_buffer.size()) - source_offset);
+
+						u32 range_min = 0;
+						u32 range_max = 0;
+						u32 range_written = 0;
+
+						std::tie(range_min, range_max, range_written) = ::write_index_array_data_to_buffer(
+							{ static_cast<std::byte*>(dst) + cursor * type_size, length - cursor * type_size },
+							command.raw_index_buffer.subspan(source_offset, source_bytes),
+							type,
+							clause.primitive,
+							ctx.register_state->restart_index_enabled(),
+							ctx.register_state->restart_index(),
+							expands_lambda,
+							flat);
+
+						if (range_written)
+						{
+							min_index = have_bounds ? std::min(min_index, range_min) : range_min;
+							max_index = have_bounds ? std::max(max_index, range_max) : range_max;
+							have_bounds = true;
+						}
+
+						cursor += range_written;
+					}
+
+					written = cursor;
+				}
+				else
+				{
+					std::tie(min_index, max_index, written) = ::write_index_array_data_to_buffer(
+						{ static_cast<std::byte*>(dst), length },
+						command.raw_index_buffer,
+						type,
+						clause.primitive,
+						ctx.register_state->restart_index_enabled(),
+						ctx.register_state->restart_index(),
+						expands_lambda,
+						flat);
+				}
+
+#if MTL_DEBUG_LOGS
+				if (!resolve_only)
+				{
+					diagnostic_dump_indices("indexed", dst, written, widen || (type == rsx::index_array_type::u32));
+				}
+
+				// TODO(excise): level 3; the written index array of the first draws.
+				if (!resolve_only)
+				{
+					static u32 diagnostic_indices = 0;
+
+					if (diagnostic_indices < 12)
+					{
+						const u16* short_indices = static_cast<const u16*>(dst);
+						const u32* long_indices = static_cast<const u32*>(dst);
+						const bool wide = widen || (type == rsx::index_array_type::u32);
+
+						MTL_NOTE(3, "Metal 4: indices %u, primitive %u, wide %u, count %u, written %u, length %u, min %u max %u, first %u %u %u %u %u %u",
+							diagnostic_indices, static_cast<u32>(clause.primitive), wide ? 1u : 0u, index_count, written, length,
+							min_index, max_index,
+							wide ? long_indices[0] : short_indices[0], wide ? long_indices[1] : short_indices[1],
+							wide ? long_indices[2] : short_indices[2], wide ? long_indices[3] : short_indices[3],
+							wide ? long_indices[4] : short_indices[4], wide ? long_indices[5] : short_indices[5]);
+					}
+
+					diagnostic_indices++;
+				}
+#endif // MTL_DEBUG_LOGS
+
+				vertex_input_state result;
+				result.min_index = min_index;
+				result.max_index = max_index;
+				result.vertex_draw_count = written;
+				result.has_index_buffer = true;
+				result.index_type = widen ? rsx::index_array_type::u32 : type;
+				result.index_offset = offset;
+				result.index_length = length;
+
+				if (min_index > max_index || (min_index == max_index && clause.primitive != rsx::primitive_type::points))
+				{
+					// An empty set: nothing to draw.
+					result.vertex_draw_count = 0;
+					return result;
+				}
+
+				// The vertex range is offset by the base and the shader is told to
+				// offset the vertex id, which the modulo op needs
+				// (RSXVertexFetch.glsl:198).
+				result.index_rebase = true;
+				result.vertex_index_offset = ctx.register_state->vertex_data_base_index();
+				return result;
+			}
+
+			vertex_input_state operator()(const rsx::draw_inlined_array&) const
+			{
+				const auto& clause = ctx.register_state->current_draw_clause;
+				const u32 stream_length = static_cast<u32>(clause.inline_vertex_array.size());
+				const u32 vertex_count = (stream_length * sizeof(u32)) / layout.interleaved_blocks[0]->attribute_stride;
+
+				vertex_input_state result;
+				// max_index is the last index, as it is in the other two visitors: the
+				// upload derives its vertex count as (max - min) + 1.
+				result.max_index = vertex_count ? vertex_count - 1 : 0;
+				result.vertex_draw_count = vertex_count;
+
+				if (expands(clause.primitive))
+				{
+					const u32 index_count = ::get_index_count(clause.primitive, vertex_count, flat);
+					if (!index_count)
+					{
+						// Fewer vertices than one primitive: nothing to draw.
+						return {};
+					}
+
+					u32 offset = 0;
+					void* dst = alloc_index_data(offset, index_count * sizeof(u32));
+					if (!dst)
+					{
+						ring_dropped = true;
+						// TODO(excise): level 2; see the expansion site.
+						MTL_PROBE_LATCH(2, "draw/skipped ring exhausted inline");
+						return {};
+					}
+
+					const u32 written = ::write_index_array_for_non_indexed_non_native_primitive_to_buffer(
+						static_cast<char*>(dst), clause.primitive, vertex_count, flat);
+
+#if MTL_DEBUG_LOGS
+					if (!resolve_only)
+					{
+						diagnostic_dump_indices("inline", dst, written, true);
+					}
+#endif
+
+					result.vertex_draw_count = written;
+					result.has_index_buffer = true;
+					result.index_type = rsx::index_array_type::u32;
+					result.index_offset = offset;
+					// The declared length is the ring reservation, not the written
+					// prefix: the shared subrange draw advances by get_index_count,
+					// which can over-count when restart indices are dropped.
+					result.index_length = index_count * sizeof(u32);
+				}
+
+				return result;
+			}
+		};
+
+		// TODO(excise): level 5; the index array of a captured subdraw.  A menu
+		// glyph that drops out is either the atlas or the quad that samples it, and
+		// the index list is what separates the two: a wrong glyph index is visible
+		// here, a missing glyph is visible in the atlas dump.
+		void diagnostic_dump_indices(const char* label, const void* data, u32 count, bool wide)
+		{
+			if (!diagnostic_capture_active() || !data || !count ||
+				diagnostic_capture_index_dumps >= 16)
+			{
+				return;
+			}
+
+			++diagnostic_capture_index_dumps;
+
+			const u32 shown = std::min(count, 12u);
+			char text[512];
+			usz length = std::snprintf(text, sizeof(text), "Metal 4: capture indices %s, wide %u, count %u, first",
+				label, wide ? 1u : 0u, count);
+
+			for (u32 index = 0; index < shown && length < sizeof(text); ++index)
+			{
+				const u32 value = wide ? static_cast<const u32*>(data)[index]
+					: static_cast<u32>(static_cast<const u16*>(data)[index]);
+				length += std::snprintf(text + length, sizeof(text) - length, " %u", value);
+			}
+
+			if (count > shown && length < sizeof(text))
+			{
+				length += std::snprintf(text + length, sizeof(text) - length, ", last");
+
+				for (u32 index = std::max(shown, count - 2u); index < count && length < sizeof(text); ++index)
+				{
+					const u32 value = wide ? static_cast<const u32*>(data)[index]
+						: static_cast<u32>(static_cast<const u16*>(data)[index]);
+					length += std::snprintf(text + length, sizeof(text) - length, " %u", value);
+				}
+			}
+
+			MTL_NOTE(5, "%s", text);
 		}
 
 		#if MTL_DEBUG_LOGS
@@ -496,6 +1102,18 @@ namespace mtl
 	// EXCISE-END freeze-fs-offset
 	#endif
 
+	vertex_input_state MTLGSRender::build_draw_command(bool resolve_only, bool& ring_dropped)
+	{
+		frame_resources& frame = *m_frame_resources;
+		// The encode and the pre-pass must agree on the expansion predicate: flat
+		// shading unrolls every rotating topology to a list.
+		const bool flat = (m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_FLAT_SHADING) != 0;
+
+		return std::visit(
+			draw_command_visitor{ *m_ctx, frame.constants.index_ring(), frame.vertex_layout, flat, ring_dropped, resolve_only },
+			RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state));
+	}
+
 	void MTLGSRender::emit_geometry(u32 sub_index)
 	{
 		// TODO(excise): level 1; block timer.
@@ -545,35 +1163,192 @@ namespace mtl
 		frame.recorder.watch_encoder(encoder, diagnostic_global_draw_id);
 		// EXCISE-END encoder-watch-scope
 
-		// R3 step 2: this subdraw was staged before the pass opened.  The snapshot is
-		// what the encode reads — no guest read, no vertex upload and no register
-		// decode happens from here on.
-		// The prepare walk is the authority on how many subdraws this clause has.
-		// A clause it prepared nothing for (no vertex inputs are enabled) leaves
-		// the list empty, and the loop below still walks the ranges.
-		if (sub_index >= m_prepared_subdraws.size())
+		// RSX flat shading takes the last vertex of a primitive; Metal's [[flat]]
+		// interpolant takes the first, so the visitor unrolls those topologies to a
+		// list and the draw must be told the same thing (METAL4-GAPS-1-4.md §4.2).
+		const bool flat = (m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_FLAT_SHADING) != 0;
+
+		// A-2 step 2: this subdraw's pipeline dependencies, then its staging, bind
+		// and draw, all inside the open pass.  Subdraw 0 reads the live registers
+		// (the clause's start state); every later subdraw replays its barriers
+		// here, exactly as VK does (VKDraw.cpp:994).
+		const rsx::flags32_t vertex_state_mask = rsx::vertex_base_changed | rsx::vertex_arrays_changed;
+		const rsx::flags32_t dependencies = (sub_index == 0) ? 0u : draw_call.execute_pipeline_dependencies(m_ctx);
+		const rsx::flags32_t vertex_state = (sub_index == 0)
+			? rsx::vertex_arrays_changed
+			: (dependencies & vertex_state_mask);
+
+		if (vertex_state & rsx::vertex_arrays_changed)
 		{
+			RSX(m_ctx)->GRAPH_frontend().analyse_inputs_interleaved(frame.vertex_layout, m_ctx->program.vp_metadata);
+		}
+		else if (vertex_state & rsx::vertex_base_changed)
+		{
+			for (auto& info : frame.vertex_layout.interleaved_blocks)
+			{
+				info->vertex_range.second = 0;
+				const u32 vertex_base_offset = m_ctx->register_state->vertex_data_base_offset();
+				info->real_offset_address = rsx::get_address(m_ctx, rsx::get_vertex_offset_from_base(vertex_base_offset, info->base_offset), info->memory_location);
+			}
+		}
+		else
+		{
+			for (auto& info : frame.vertex_layout.interleaved_blocks)
+			{
+				info->vertex_range.second = 0;
+			}
+		}
+
+		if ((vertex_state & vertex_state_mask) && !frame.vertex_layout.validate())
+		{
+			// No vertex inputs are enabled.  Nothing reaches the GPU for this
+			// subdraw, but the clause's remaining pipeline dependencies still have
+			// to run (VKDraw.cpp:1026-1034; R3-15).  Their guest reads were
+			// resolved by the pre-pass.
+			while (draw_call.next())
+			{
+				draw_call.execute_pipeline_dependencies(m_ctx);
+			}
+
+			draw_call.end();
 			return;
 		}
 
-		const mtl::prepared_subdraw& prepared = m_prepared_subdraws[sub_index];
+		// The index array and the vertex range of this subdraw
+		// (GLVertexBuffers.cpp:66-150).  The pre-pass resolved the guest spans, so
+		// the visitor's reads cannot fault.
+		bool index_ring_dropped = false;
+		const vertex_input_state input = build_draw_command(false, index_ring_dropped);
 
-		if (!prepared.valid)
+		// The visitor may have grown the index ring, so the address is taken
+		// after it, while this subdraw's reservation is the current one (R3-3).
+		const MTL::GPUAddress index_address = frame.constants.index_ring().address();
+
+		if (index_ring_dropped)
 		{
+			note_draw_dropped("index");
+		}
+
+		if (input.vertex_draw_count == 0)
+		{
+			// Fewer vertices than one primitive: nothing to draw.
 			return;
 		}
 
-		const vertex_input_state& input = prepared.input;
-		const u32 vertex_count = prepared.vertex_count;
-		const u32 vertex_base = prepared.vertex_base;
-		const u32 persistent_base = prepared.persistent_base;
-		const u32 volatile_base = prepared.volatile_base;
-		const std::pair<u32, u32>& required = prepared.required;
-		void* const persistent_data = prepared.persistent_data;
-		void* const volatile_data = prepared.volatile_data;
+		// The vertex upload.  The stream rings are bound once per frame, so only
+		// the ring offsets travel per draw (HLD-05 §3.5).
+		const u32 vertex_count = (input.max_index - input.min_index) + 1;
+		u32 vertex_base = input.min_index;
 
-		// The layout and constants of this subdraw, not of the clause's last one.
-		restore_vertex_layout(frame.vertex_layout, prepared.layout);
+		// A converted strip already baked the base into every index, so its
+		// minimum is the guest vertex the upload starts at; adding the base
+		// again would move the window off the data (R3-17).
+		if (input.index_rebase && !input.converted_to_list)
+		{
+			vertex_base = rsx::get_index_from_base(vertex_base, m_ctx->register_state->vertex_data_base_index());
+		}
+
+		const std::pair<u32, u32> required = RSX(m_ctx)->GRAPH_frontend().calculate_memory_requirements(
+			frame.vertex_layout, vertex_base, vertex_count);
+
+		u32 persistent_base = 0;
+		u32 volatile_base = 0;
+		void* persistent_data = nullptr;
+		void* volatile_data = nullptr;
+
+		if (required.first)
+		{
+			persistent_data = frame.constants.persistent_stream().alloc(required.first, persistent_base);
+
+			if (!persistent_data)
+			{
+				// TODO(excise): level 2; a draw the vertex ring could not hold is
+				// dropped silently, which is one way a quad disappears.
+				note_draw_dropped("vertex-persistent");
+				MTL_PROBE_LATCH(2, "draw/skipped ring exhausted persistent");
+				return;
+			}
+		}
+
+		if (required.second)
+		{
+			volatile_data = frame.constants.volatile_stream().alloc(required.second, volatile_base);
+
+			if (!volatile_data)
+			{
+				// TODO(excise): level 2; see the persistent site.
+				note_draw_dropped("vertex-volatile");
+				MTL_PROBE_LATCH(2, "draw/skipped ring exhausted volatile");
+				return;
+			}
+		}
+
+		// The descriptor pairs are built from the live array offsets, which are
+		// this subdraw's now.  The draw parameters carry a copy.
+		std::array<s32, 32> layout_data{};
+		RSX(m_ctx)->GRAPH_frontend().fill_vertex_layout_state(
+			frame.vertex_layout,
+			m_ctx->program.vp_metadata,
+			vertex_base,
+			vertex_count,
+			layout_data.data(),
+			persistent_base,
+			volatile_base);
+
+		// The rings can grow between subdraws, so each subdraw carries the
+		// resource id its own reservation was made in (R3-3).  A retired ring
+		// lives until the next begin_frame.
+		const u64 persistent_stream_id = frame.constants.persistent_stream().resource_id()._impl;
+		const u64 volatile_stream_id = frame.constants.volatile_stream().resource_id()._impl;
+
+		// QW3/P-2: the transform constants this subdraw reads, uploaded now,
+		// while its own registers are live.  The block is latched across draws;
+		// only a change, a ring grow or a fresh frame re-uploads it.
+		const bool transform_changed =
+			(dependencies & rsx::transform_constants_changed) ||
+			m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::transform_constants);
+
+		if (transform_changed ||
+			!frame.transform_constants_valid ||
+			frame.transform_constants_ring != frame.constants.vertex_constants_address())
+		{
+			vec4_block* block = frame.constants.alloc_transform_constants();
+
+			if (!block)
+			{
+				// TODO(excise): level 2; a draw the constant ring could not hold.
+				note_draw_dropped("transform-constants");
+				return;
+			}
+
+			const std::span<const u16> reloc_table = (frame.compiled_vertex && !frame.compiled_vertex->has_indexed_constants)
+				? std::span<const u16>(frame.compiled_vertex->constant_ids)
+				: std::span<const u16>{};
+
+			RSX(m_ctx)->GRAPH_frontend().fill_vertex_program_constants_data(block, reloc_table);
+
+			frame.transform_constants_index = frame.constants.transform_constants_index();
+			frame.transform_constants_ring = frame.constants.vertex_constants_address();
+			frame.transform_constants_valid = true;
+			m_ctx->draw_state.dirty.clear(rsx::draw_state_t::group::transform_constants);
+		}
+
+		// The encode binds this subdraw's own ring, because a later subdraw may
+		// have grown it and retired the buffer this index was written in (R3-3).
+		const u32 transform_constants_index = frame.transform_constants_index;
+		const u64 transform_constants_ring = frame.transform_constants_ring;
+
+		m_ctx->stats.setup_time += m_profiler.duration();
+
+		if (persistent_data || volatile_data)
+		{
+			// TODO(excise): level 1; block timer.
+			MTL_PERF_SCOPE(1, "draw/vertex upload");
+			RSX(m_ctx)->GRAPH_frontend().write_vertex_data_to_memory(frame.vertex_layout, vertex_base,
+				vertex_count, persistent_data, volatile_data);
+		}
+
+		m_ctx->stats.vertex_upload_time += m_profiler.duration();
 
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "draw/vertices", input.vertex_draw_count);
@@ -907,7 +1682,7 @@ namespace mtl
 		params->vertex_base_index = input.index_rebase ? input.min_index : 0;
 		params->vertex_index_offset = input.vertex_index_offset;
 		params->draw_id = 0;
-		params->xform_constants_offset = prepared.transform_constants_index;
+		params->xform_constants_offset = transform_constants_index;
 		params->vs_context_offset = frame.vertex_context_index;
 		params->fs_context_offset = frame.fragment_context_index;
 		params->fs_texture_base_index = frame.sampler_info_index;
@@ -918,15 +1693,15 @@ namespace mtl
 		// TODO(excise): level 5; the transform constants of a bounded prefix.  The
 		// block lives in this subdraw's ring, which may be a retired buffer by
 		// now, so the values are printed only while the current ring owns it.
-		if (diagnostic_trace && prepared.transform_constants_ring == frame.constants.vertex_constants_address())
+		if (diagnostic_trace && transform_constants_ring == frame.constants.vertex_constants_address())
 		{
-			const vec4_block* block = frame.constants.transform_constants_data() + prepared.transform_constants_index;
+			const vec4_block* block = frame.constants.transform_constants_data() + transform_constants_index;
 			const u32 reloc_count = (frame.compiled_vertex && !frame.compiled_vertex->has_indexed_constants)
 				? static_cast<u32>(frame.compiled_vertex->constant_ids.size())
 				: 0u;
 
 			MTL_NOTE(5, "Metal 4: transform constants, index %u, reloc %u, vp base 0x%x, [0] %.4f %.4f %.4f %.4f [1] %.4f %.4f %.4f %.4f [2] %.4f %.4f %.4f %.4f [3] %.4f %.4f %.4f %.4f",
-				prepared.transform_constants_index, reloc_count, m_ctx->program.vertex_program.base_address,
+				transform_constants_index, reloc_count, m_ctx->program.vertex_program.base_address,
 				static_cast<f64>(block[0].v[0]), static_cast<f64>(block[0].v[1]), static_cast<f64>(block[0].v[2]), static_cast<f64>(block[0].v[3]),
 				static_cast<f64>(block[1].v[0]), static_cast<f64>(block[1].v[1]), static_cast<f64>(block[1].v[2]), static_cast<f64>(block[1].v[3]),
 				static_cast<f64>(block[2].v[0]), static_cast<f64>(block[2].v[1]), static_cast<f64>(block[2].v[2]), static_cast<f64>(block[2].v[3]),
@@ -1517,7 +2292,7 @@ namespace mtl
 		// The descriptor pairs were built while this subdraw's array offsets were
 		// current, because the fill reads those registers and the clause's later
 		// dependencies have since moved them (R3-2).
-		std::memcpy(&params->attrib_data[0][0], prepared.layout_data.data(), sizeof(params->attrib_data));
+		std::memcpy(&params->attrib_data[0][0], layout_data.data(), sizeof(params->attrib_data));
 
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 5; one subdraw as the GPU received it.  The record is
@@ -2103,11 +2878,11 @@ namespace mtl
 		binds.vertex_context = frame.constants.vertex_context_address();
 		// QW3/P-2: the ring this subdraw's transform block lives in, which is not
 		// necessarily the clause's last one if a later subdraw grew it (R3-3).
-		binds.vertex_constants = prepared.transform_constants_ring;
+		binds.vertex_constants = transform_constants_ring;
 		// The rings may have grown since this subdraw was staged.  Bind the buffer
 		// this subdraw's offsets were reserved in, not the clause's last one (R3-3).
-		binds.vertex_persistent_stream = MTL::ResourceID{ prepared.persistent_stream_id };
-		binds.vertex_volatile_stream = MTL::ResourceID{ prepared.volatile_stream_id };
+		binds.vertex_persistent_stream = MTL::ResourceID{ persistent_stream_id };
+		binds.vertex_volatile_stream = MTL::ResourceID{ volatile_stream_id };
 		binds.vertex_draw_parameters = frame.constants.draw_parameters_address();
 		binds.vertex_draw_params = frame.constants.vertex_draw_params_block_address();
 		binds.instancing_lookup = frame.instancing_lookup;
@@ -2178,64 +2953,30 @@ namespace mtl
 			binds.fragment_blend = frame.constants.blend_values_block_address();
 		}
 
-		// A guest read inside this subdraw can end this draw's encoder.  The index
-		// copy, the vertex copy, the constant fill and a pipeline-dependency decode
-		// all read guest memory, and a read that hits a page the texture cache
-		// protects flushes the surface behind it
-		// (texture_cache.h:795 -> cached_texture_section::copy_texture ->
-		// command_recorder::open_compute).  The flush ends the render encoder and
-		// may re-enter the slot, so the pointer captured at the top of the draw is
-		// already ended; the driver then faults inside setArgumentTable:atStages:
-		// on it (EXPERIMENT-argtable-lifetime.mm: ended-encoder-vertex faults at
-		// 0x28a0 in AGXMetalG17P, the Demon's Souls run's signature).
-		//
-		// The recorder is the authority.  If it no longer owns this draw's encoder,
-		// reopen the pass and replay what the draw put on it before encoding the
-		// argument tables and the draws.  A restart loads: the first pass already
-		// consumed the clear.
+		// A-2: the pre-pass resolved every guest range this subdraw's staging reads
+		// (the index array, the vertex stream, the fragment ucode and a
+		// pipeline-dependency decode), so the recorder must still own the encoder
+		// this draw entered with.  If it does not, a read faulted and the flush
+		// ended the pass.  Encoding into an ended encoder faults inside
+		// setArgumentTable:atStages: (EXPERIMENT-argtable-lifetime.mm: the
+		// ended-encoder-vertex fault at 0x28a0 in AGXMetalG17P), so the subdraw is
+		// dropped.  The counter makes the clause-level AUDIT fire in audit builds.
 		if (static_cast<MTL4::CommandEncoder*>(encoder) != frame.recorder.current_encoder())
 		{
-			static bool restart_unavailable_reported = false;
+#if MTL_DEBUG_LOGS
+			// TODO(excise): level 1; the drop is a correctness event, but the
+			// message is only worth one line per run.
+			static bool encoder_lost_reported = false;
 
-			if (!frame.pass_restartable)
+			if (!encoder_lost_reported)
 			{
-				// Without a pass record there is nothing to reopen, and encoding
-				// into an ended encoder faults.  Dropping the subdraw is the only
-				// safe option; it is a backend fault, not a guest condition.  One
-				// report per run: this cannot be a guest-caused condition.
-				if (!restart_unavailable_reported)
-				{
-					restart_unavailable_reported = true;
-					rsx_log.error("Metal 4: the draw's pass cannot be restarted after the encoder ended");
-				}
-
-				return;
+				encoder_lost_reported = true;
+				rsx_log.error("Metal 4: a guest read ended the open pass; the pre-pass missed a range");
 			}
+#endif // MTL_DEBUG_LOGS
 
-			MTL_PROBE_LATCH(1, "recorder/pass restarted");
 			mtl::stats::get().pass_restarts.fetch_add(1, std::memory_order_relaxed);
-
-			encoder = frame.attachments.open_pass(frame.recorder, 0, frame.pass_surface);
-			if (!encoder)
-			{
-				return;
-			}
-
-			frame.encoder = encoder;
-			// EXCISE-BEGIN encoder-provenance-restart-stamp
-			// TODO(excise): level 1; the restarted encoder is current, so the bind
-			// check below must not report it as a transition the recorder made.
-			frame.encoder_stamp = frame.recorder.encoder_stamp();
-			// EXCISE-END encoder-provenance-restart-stamp
-
-			// The restarted pass is a new pass: the scheduler starts a new one and
-			// re-emits the edges it still owes on this encoder.  The recorder's
-			// boundary already ordered the old pass, so a repeated barrier costs
-			// nothing but a queue barrier.
-			record_pass_hazards(true);
-
-			encoder->setRenderPipelineState(frame.pass_pipeline);
-			apply_encoder_state(encoder, frame.pass_encoder_state, frame.pass_scissor, frame.depth_cache);
+			return;
 		}
 
 		// A re-entered slot that had to take fresh objects has new argument tables,
@@ -2450,11 +3191,6 @@ namespace mtl
 
 		m_ctx->stats.setup_time += m_profiler.duration();
 
-		// RSX flat shading takes the last vertex of a primitive; Metal's [[flat]]
-		// interpolant takes the first, so the visitor unrolled those topologies to a
-		// list and the draw must be told the same thing here (METAL4-GAPS-1-4.md §4.2).
-		const bool flat = (m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_FLAT_SHADING) != 0;
-
 		// D5: a converted strip is drawn as its list topology.
 		const rsx::primitive_type draw_primitive = !input.converted_to_list ? draw_call.primitive :
 			(draw_call.primitive == rsx::primitive_type::line_strip
@@ -2501,18 +3237,18 @@ namespace mtl
 			const MTL::IndexType index_type = get_index_type(input.index_type);
 			// The index ring can grow between subdraws; the address is the one this
 			// subdraw's offset belongs to (R3-3).
-			const MTL::GPUAddress index_address = prepared.index_address + input.index_offset;
+			const MTL::GPUAddress index_buffer_address = index_address + input.index_offset;
 			const u32 type_size = ::get_index_type_size(input.index_type);
 
 			if (draw_call.is_trivial_instanced_draw)
 			{
 				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
-					index_address, input.index_length, draw_call.pass_count(), 0, 0);
+					index_buffer_address, input.index_length, draw_call.pass_count(), 0, 0);
 			}
 			else if (single_draw)
 			{
 				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
-					index_address, input.index_length, 1, 0, 0);
+					index_buffer_address, input.index_length, 1, 0, 0);
 			}
 			else
 			{
@@ -2545,7 +3281,7 @@ namespace mtl
 						break;
 					}
 
-					encoder->drawIndexedPrimitives(primitive, count, index_type, index_address + byte_offset,
+					encoder->drawIndexedPrimitives(primitive, count, index_type, index_buffer_address + byte_offset,
 						input.index_length - byte_offset, 1, 0, 0);
 					index_offset += count;
 				}

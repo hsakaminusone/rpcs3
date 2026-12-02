@@ -51,8 +51,6 @@ namespace mtl
 		m_counters = {};
 		m_deferred = {};
 		m_deferred_count = 0;
-		m_generations = {};
-		m_current_slot = 0;
 		m_counting = false;
 		m_counting_query = nullptr;
 		m_exhaustion_logged = false;
@@ -72,7 +70,6 @@ namespace mtl
 		m_deferred = {};
 		m_deferred_count = 0;
 		m_free_count = 0;
-		m_generations = {};
 		m_counting = false;
 		m_counting_query = nullptr;
 		m_exhaustion_logged = false;
@@ -83,34 +80,22 @@ namespace mtl
 		return m_visibility;
 	}
 
-	void zcull::on_slot_complete(u32 slot, bool reported)
+	void zcull::on_frame_complete()
 	{
-		if (slot >= frame_slot_count)
+		if (!m_recorder)
 		{
 			return;
 		}
 
-		m_current_slot = slot;
+		// One monotone timeline orders every commit, so a counter whose value it
+		// has reached can no longer be written.  A commit that never signalled
+		// keeps its gate closed, which is the safe outcome (A-3).
+		const u64 signaled = m_recorder->signaled_value();
 
-		if (!reported)
-		{
-			// The commit that used this slot never reported, so its command buffer
-			// may still run and may still write a counter that this slot owns.  The
-			// generation stays, so every gate that depends on it stays closed until
-			// a later commit of the slot reports (Q3).
-			return;
-		}
-
-		m_generations[slot]++;
-
-		// Submissions are serialized on one MTL4::CommandQueue, so when this slot's
-		// frame completes, every earlier frame that wrote a counter has completed
-		// too.  A deferred counter whose gate is this slot or earlier is safe to
-		// reuse.
 		for (u32 index = 0; index < m_deferred_count;)
 		{
 			const deferred_release& pending = m_deferred[index];
-			if (m_generations[pending.slot] > pending.generation)
+			if (!pending.value || signaled >= pending.value)
 			{
 				push_free(pending.index);
 				m_deferred[index] = m_deferred[--m_deferred_count];
@@ -212,8 +197,7 @@ namespace mtl
 		const u32 index = m_free[--m_free_count];
 
 		entry->index = index;
-		entry->end_slot = 0;
-		entry->end_generation = 0;
+		entry->end_value = 0;
 		entry->counted = false;
 		entry->gated = false;
 		entry->owned = true;
@@ -237,12 +221,8 @@ namespace mtl
 			return;
 		}
 
-		// The query stops counting in the current frame, so the current slot is the
-		// last that can hold a write for it.  The open commit's value covers the
-		// counters and is the primary gate (Q3, Q4).  The slot generation is the
-		// fallback for a commit whose feedback was lost.
-		entry->end_slot = m_current_slot;
-		entry->end_generation = m_generations[m_current_slot];
+		// The query stops counting in the current frame, so the open commit is the
+		// last that can hold a write for it.  Its value is the gate (A-3).
 		entry->end_value = m_recorder ? m_recorder->open_commit_value() : 0;
 		entry->gated = true;
 	}
@@ -254,21 +234,10 @@ namespace mtl
 			return false;
 		}
 
-		// N25: the completion event is the primary timeline.  The counters were
-		// encoded before the open commit, so that commit's value covers them, and
-		// the event proves it without waiting for a feedback delivery.  A feedback
-		// count cannot stand in for it: a chunk in flight can deliver a count for
-		// the same slot while the open buffer that holds the counters is still
-		// uncommitted, which opens the gate on a partial counter.
-		if (m_recorder && entry.end_value && m_recorder->signaled_value() >= entry.end_value)
-		{
-			return true;
-		}
-
-		// Fallback: the slot was reused, which begin_frame allows only after its
-		// previous frame reported.  A lost feedback therefore closes the gate until
-		// the slot comes back around.
-		return m_generations[entry.end_slot] > entry.end_generation;
+		// N25: the completion event is the timeline.  The counters were encoded
+		// before the open commit, so that commit's value covers them, and the event
+		// proves it without waiting for a feedback delivery.
+		return entry.end_value && m_recorder && m_recorder->signaled_value() >= entry.end_value;
 	}
 
 	bool zcull::check_occlusion_query_status(rsx::reports::occlusion_query_info* query)
@@ -366,22 +335,18 @@ namespace mtl
 			return;
 		}
 
-		// The gate has not passed.  Defer the free until the slot that can still
-		// write the counter completes, so a reuse cannot corrupt the read.
+		// The gate has not passed.  Defer the free until the timeline reaches the
+		// commit that can still write the counter, so a reuse cannot corrupt the
+		// read (A-3).
 		deferred_release pending;
 		pending.index = entry.index;
+		pending.value = entry.end_value;
 
-		if (entry.gated)
+		if (!pending.value && m_recorder)
 		{
-			pending.slot = entry.end_slot;
-			pending.generation = entry.end_generation;
-		}
-		else
-		{
-			// A discard of an active query recorded no end.  The current slot is the
+			// A discard of an active query recorded no end.  The open commit is the
 			// last that can hold a write for it.
-			pending.slot = m_current_slot;
-			pending.generation = m_generations[m_current_slot];
+			pending.value = m_recorder->open_commit_value();
 		}
 
 		m_deferred[m_deferred_count++] = pending;

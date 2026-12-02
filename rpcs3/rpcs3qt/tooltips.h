@@ -61,7 +61,6 @@ public:
 		const QString metal_pipeline_archive = tr("Stores compiled Metal pipelines on disk so the next boot starts warm.\nDisabling it recompiles every pipeline each run.");
 		const QString metal_conservative_barriers = tr("Uses the conservative ALL-to-ALL producer barrier at every encoder end.\nThe narrower form is the default: the producer side names the stages the encoder wrote, while the consumer side stays ALL, so no later encoder can observe stale data. Turn this on only to A/B a suspected ordering defect.");
 		const QString metal_diagnostics = tr("Shows the Metal diagnostics overlay and writes the once-per-second statistics line.");
-		const QString metal_present_thread = tr("Composes and presents the drawable on its own thread instead of the RSX thread.\nDisable to compare against the synchronous present path.");
 		const QString metal_capture_frame = tr("Starts a Metal GPU capture at this presented frame.\n0 disables the automatic capture; a capture can also be started with F12.");
 		const QString metal_memory_budget = tr("Caps the Metal backend's GPU memory budget in megabytes.\n0 uses the device's recommended maximum working set.");
 		const QString metal_depth_bias_scale = tr("Scales the guest depth bias and slope before it is applied to the Metal rasteriser.\n1.0 keeps the guest values unchanged.");

@@ -588,6 +588,88 @@ namespace mtl
 		image = scratch;
 	}
 
+	mtl::present_source MTLGSRender::snapshot_present_source(mtl::resource_manager& resources,
+		mtl::command_recorder& recorder, const mtl::present_source& source)
+	{
+		// A-9: the composition runs after the flip returns, so it may not sample a
+		// surface or a flip temporary that the next frame can rewrite.  Copy each
+		// eye once, on the RSX recorder, and hand the copies to the request.  They
+		// are released through the hand-over's external fence, so they outlive the
+		// composition and the RSX thread never waits for it.
+		const auto copy = [&](MTL::Texture* image) -> MTL::Texture*
+		{
+			if (!image)
+			{
+				return nullptr;
+			}
+
+			MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
+			descriptor->setTextureType(MTL::TextureType2D);
+			descriptor->setPixelFormat(image->pixelFormat());
+			descriptor->setWidth(image->width());
+			descriptor->setHeight(image->height());
+			descriptor->setUsage(MTL::TextureUsageShaderRead);
+			MTL::Texture* snapshot = resources.new_texture(descriptor, MTL::StorageModePrivate);
+			descriptor->release();
+
+			if (!snapshot)
+			{
+				return nullptr;
+			}
+
+			MTL4::ComputeCommandEncoder* encoder = recorder.open_compute();
+
+			if (!encoder)
+			{
+				resources.defer_release(snapshot);
+				return nullptr;
+			}
+
+			// The source was written by an earlier encoder of this frame, so the
+			// copy takes the queue form of the edge.  The composition waits on the
+			// request's value, which orders it behind the commit carrying this copy.
+			emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+
+			encoder->copyFromTexture(image, 0, 0, MTL::Origin::Make(0, 0, 0),
+				MTL::Size::Make(image->width(), image->height(), 1),
+				snapshot, 0, 0, MTL::Origin::Make(0, 0, 0));
+
+			resources.defer_release(snapshot);
+			return snapshot;
+		};
+
+		mtl::present_source result = source;
+
+		if (source.image)
+		{
+			MTL::Texture* const image = copy(source.image);
+
+			if (!image)
+			{
+				// The copy is an optimisation of the hand-over, not the present
+				// itself.  A failed allocation keeps the live source, which is what
+				// the path used before the snapshot existed.
+				return source;
+			}
+
+			result.image = image;
+		}
+
+		if (source.image2)
+		{
+			MTL::Texture* const image = copy(source.image2);
+
+			if (!image)
+			{
+				return source;
+			}
+
+			result.image2 = image;
+		}
+
+		return result;
+	}
+
 	// C7.  The RSX output is the surface at the flip address.  It is composed into
 	// the drawable by the output tier and presented through the one submit path the
 	// recorder owns (HLD-03 §4.9, HLD-06 §2.4).
@@ -1100,6 +1182,13 @@ namespace mtl
 			}
 		}
 
+		// A-9: the composition runs on the present thread after this flip returns,
+		// so it may not sample a surface or a flip temporary that the next frame
+		// can rewrite.  The snapshot is encoded here, in this frame's commit, and
+		// the request's wait value orders the composition behind it.
+		const mtl::present_source handover_source =
+			snapshot_present_source(resources.resources, resources.recorder, source);
+
 		const u32 target_width = static_cast<u32>(std::max(0, m_frame->client_width()));
 		const u32 target_height = static_cast<u32>(std::max(0, m_frame->client_height()));
 
@@ -1121,7 +1210,53 @@ namespace mtl
 		}
 
 		mtl::present_request request{};
-		request.source = source;
+		request.source = handover_source;
+
+		// The compose reads the AV state on the present thread.  Capture it here,
+		// while the RSX thread still owns it, instead of reading avconf from the
+		// present side after the hand-over.
+		request.gamma = avconfig.gamma;
+		request.limited_range = !g_cfg.video.full_rgb_range_output.get();
+		request.stereo = avconfig.stereo_enabled;
+		request.aspect = avconfig.aspect;
+		request.video_width = avconfig.resolution_x;
+		request.video_height = avconfig.resolution_y;
+		request.video_state = avconfig.state.load();
+
+		// A-9: the debug overlay text is derived from RSX-thread state (the frame
+		// statistics, the resolution scaling and the load), so it is built here on
+		// the RSX thread.  The present side only reads the overlay manager, under
+		// its lock, when it composes.
+		if (g_cfg.video.debug_overlay)
+		{
+			rsx::overlays::set_debug_overlay_text(fmt::format(
+				"Internal Resolution:      %s\n"
+				"RSX Load:                 %3u%%\n"
+				"draw calls: %17u\n"
+				"submits: %20u\n"
+				"draw call setup: %12lldus\n"
+				"vertex upload time: %9lldus\n"
+				"texture upload time: %8lldus\n"
+				"draw call execution: %8lldus\n"
+				"submit and flip: %12lldus\n"
+				"ring drops: %17llu\n"
+				"draws skipped: %14llu\n"
+				"pass restarts: %14llu\n"
+				"interpreter draws: %10llu\n"
+				"Program cache lookup ellision: %u/%u",
+				info.stats.framebuffer_stats.to_string(RSX(m_ctx)->resolution_scaling_config, !m_config.supports_hw_msaa),
+				RSX(m_ctx)->get_load(), info.stats.draw_calls, info.stats.submit_count,
+				static_cast<long long>(info.stats.setup_time),
+				static_cast<long long>(info.stats.vertex_upload_time),
+				static_cast<long long>(info.stats.textures_upload_time),
+				static_cast<long long>(info.stats.draw_exec_time),
+				static_cast<long long>(info.stats.flip_time),
+				static_cast<unsigned long long>(m_ring_drops),
+				static_cast<unsigned long long>(m_draws_skipped),
+				static_cast<unsigned long long>(mtl::stats::get().pass_restarts.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(mtl::stats::get().interpreter_draws.load(std::memory_order_relaxed)),
+				info.stats.program_cache_lookups_ellided, info.stats.program_cache_lookups_total));
+		}
 
 		// N40: the present side runs on its own queue, so queue order no longer
 		// orders it behind this frame's commit.  The request therefore carries the
@@ -1139,6 +1274,38 @@ namespace mtl
 		request.info = info;
 		request.target_width = target_width;
 		request.target_height = target_height;
+
+		// M-1: the frame that just ended retires its temporaries and trims the
+		// surface store before this flip takes the hand-over's present fence.
+		// `trim` honours the present fence (F-6), so it must run while the fence
+		// still names the previous composition and not the one this flip is about
+		// to queue; otherwise the hold this flip takes would make every trim a
+		// no-op and invalidated surfaces would never be freed.
+		{
+			// TODO(excise): level 1; block timer.
+			MTL_PERF_SCOPE(1, "present/flip/retire");
+
+			// N38: the RSX-side output tier still needs the retire for the
+			// capture-with-overlays renderer.  The present ring's output tier is
+			// present-owned and is retired by the present thread after its compose.
+			resources.output.retire_overlays(RSX(m_ctx)->overlay_manager());
+
+			// The cache retires the temporary subresources and the predictor state of
+			// the frame that just ended (GLPresent.cpp:535).
+			resources.textures.on_frame_end();
+
+			// M-1: drop invalidated surfaces whose last GPU user finished and that
+			// have been unused for a few frames, then let the store trim itself
+			// under pressure.  Vulkan trims every flip (VKPresent.cpp:199); without
+			// this the list only ever grows.
+			resources.cache.trim(resources.recorder, rsx::problem_severity::moderate);
+
+			// trim_sections and purge_unreleased_sections can destroy the image a
+			// unit resolved before the flip; the unit's registers did not change, so
+			// its next draw would bind the destroyed image (VKPresent.cpp:204).
+			invalidate_samplers();
+		}
+
 		const bool result = submit_present_request(std::move(request));
 
 		// R7: the diagnostics overlay's source, once per second at notice level.  A
@@ -1213,85 +1380,17 @@ namespace mtl
 		mtl::capture::watchdog_stamp();
 #endif
 
-		// R6: the composition runs on the present queue (on the present thread, or
-		// inline on this thread with the thread off, M-10), but the overlay manager
-		// and the texture cache are the RSX thread's, and the composition reads
-		// both.  The flip therefore waits for the frame it just handed over.
-		//
-		// It is a wait for the composition to be committed, not executed: the
-		// completion counter advances right after the present queue submit.  GPU
-		// execution is ordered by the present→RSX wait in open_frame and by the
-		// external release fence, so a flipped frame's resources stay alive while
-		// the composition runs even though the CPU has moved on.
-		if (m_present_thread)
-		{
-			std::unique_lock lock(m_present_mutex);
-			// A dropped request leaves the queue without ever being composed (F4), so
-			// the idle test counts it with the completed ones; otherwise the first
-			// drop would make this wait unsatisfiable and stall the RSX thread for
-			// good.
-			const bool composed = m_present_idle.wait_for(lock, std::chrono::seconds(2), [this]
-			{
-				return m_present_completed.load(std::memory_order_acquire) +
-					m_present_dropped.load(std::memory_order_relaxed) >= m_present_queued;
-			});
-
-			if (!composed)
-			{
-				// L-20: the composition has not committed after two seconds.  The
-				// present side may be stuck on the drawable, and the RSX thread must
-				// not wait forever.  Escalate to device loss so the core stops the
-				// session instead of hanging; the flip returns without touching the
-				// resources its composition may still read.
-				rsx_log.error("Metal 4: the present composition did not commit within 2 s; marking the device lost");
-
-				if (m_device)
-				{
-					m_device->lost_flag().store(true, std::memory_order_release);
-				}
-
-				return false;
-			}
-		}
+		// A-9: the hand-over is complete.  The composition reads the request's
+		// snapshot and the AV state copied above, so the RSX thread owns nothing it
+		// can still change and does not wait for the present side.  The present
+		// queue's own admission bound in submit_present_request keeps a stalled
+		// present side from growing the queue without limit.
 
 		// R3-35: the capture stops after the composition it is meant to include.
 		// Ending it before the hand-over wait above cut the compose out of the
 		// capture.
 		// TODO(excise): level 1; end the GPUTrace capture window of this flip.
 		mtl::capture_end_frame(m_present_frame_count);
-
-		// The overlays the frame retired lose their temporary images here, and the
-		// manager then frees them (GLPresent.cpp:283).
-		{
-			// TODO(excise): level 1; block timer.
-			MTL_PERF_SCOPE(1, "present/flip/retire");
-
-			// N38: the composition reads the present ring's output tier, not the
-			// RSX ring's, so its overlay image cache is the one that has to be
-			// told the temporary is gone.  The RSX-side call stays for the
-			// capture-with-overlays renderer.
-			if (m_present_resources)
-			{
-				m_present_resources->output.retire_overlays(RSX(m_ctx)->overlay_manager());
-			}
-
-			resources.output.retire_overlays(RSX(m_ctx)->overlay_manager());
-
-			// The cache retires the temporary subresources and the predictor state of
-			// the frame that just ended (GLPresent.cpp:535).
-			resources.textures.on_frame_end();
-
-			// M-1: drop invalidated surfaces whose last GPU user finished and that
-			// have been unused for a few frames, then let the store trim itself
-			// under pressure.  Vulkan trims every flip (VKPresent.cpp:199); without
-			// this the list only ever grows.
-			resources.cache.trim(resources.recorder, rsx::problem_severity::moderate);
-
-			// trim_sections and purge_unreleased_sections can destroy the image a
-			// unit resolved before the flip; the unit's registers did not change, so
-			// its next draw would bind the destroyed image (VKPresent.cpp:204).
-			invalidate_samplers();
-		}
 
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 5; the rings of the frame that just presented.  The
@@ -1335,16 +1434,21 @@ namespace mtl
 
 	bool MTLGSRender::submit_present_request(mtl::present_request&& request)
 	{
-		// R6/M-10: with the present thread off the flip composes its own drawable
-		// inline, on the present recorder and therefore on the present queue.
-		if (!m_present_thread)
-		{
-			return present_compose(request);
-		}
-
+		// A-9: the composition always runs on the present thread and the present
+		// queue.  The RSX thread only queues the request, so the drawable wait can
+		// never sit in front of an RSX commit.
+		//
 		// The queue is the back pressure: two requests, one composing and one
 		// waiting.  A full queue means the present side is behind, and the RSX
 		// thread waits here rather than on the display.
+		//
+		// A backend whose present thread did not come up has no composition path;
+		// dropping the flip is the only safe outcome, because the request holds a
+		// release fence that nothing would settle.
+		if (!m_present_thread)
+		{
+			return false;
+		}
 		//
 		// F4: the wait is bounded.  A present side that stops draining (a hidden
 		// layer, a stalled drawable, a lost device) must not hold the RSX thread
@@ -1369,9 +1473,6 @@ namespace mtl
 
 				m_present_queue.pop_front();
 				m_present_dropped.fetch_add(1, std::memory_order_relaxed);
-				// The dropped request will never be composed, so a flip already waiting
-				// for the queue to drain has to re-test its condition now.
-				m_present_idle.notify_all();
 
 				// EXCISE-BEGIN present-drop-notice
 				// One notice per run: a present side that is this far behind is a
@@ -1393,7 +1494,6 @@ namespace mtl
 			}
 
 			m_present_queue.push_back(std::make_unique<mtl::present_request>(std::move(request)));
-			++m_present_queued;
 		}
 
 		m_present_ready.notify_one();
@@ -1434,6 +1534,15 @@ namespace mtl
 				// composition that faults is a crash, which no catch could recover.
 				present_compose(*request);
 
+				// A-9: the present ring's overlay temporary images belong to the
+				// composition that just ran, so the present side retires them here
+				// rather than the RSX flip touching present-owned state.  The overlay
+				// manager is locked by the retire, as it is by the compose.
+				if (m_present_resources)
+				{
+					m_present_resources->output.retire_overlays(RSX(m_ctx)->overlay_manager());
+				}
+
 				// F-6: publish the present queue's timeline value once the composition
 				// is committed, so the RSX queue can wait on it before it reuses a
 				// resource the composition reads.
@@ -1455,11 +1564,6 @@ namespace mtl
 				}
 
 				pool->release();
-
-				lock.lock();
-				m_present_completed.fetch_add(1, std::memory_order_relaxed);
-				lock.unlock();
-				m_present_idle.notify_all();
 			}
 			lock.lock();
 		}
@@ -1479,11 +1583,6 @@ namespace mtl
 
 	void MTLGSRender::present_drain()
 	{
-		if (!m_present_thread)
-		{
-			return;
-		}
-
 		{
 			std::lock_guard lock(m_present_mutex);
 			m_present_quit = true;
@@ -1495,17 +1594,38 @@ namespace mtl
 		// present_worker sees the quit, so the total it finished equals the total
 		// handed over.
 		m_present_thread.reset();
+
+		// A request the quit left unqueued still holds the RSX release fence.  It
+		// will never be composed, so abandon the hold rather than leave the
+		// resource manager waiting on a composition that cannot happen (F-6).
+		for (const std::unique_ptr<mtl::present_request>& request : m_present_queue)
+		{
+			if (request && request->release_fence)
+			{
+				request->release_fence->abandon_external();
+			}
+		}
+
 		m_present_queue.clear();
 	}
 
 	bool MTLGSRender::present_compose(const mtl::present_request& request)
 	{
 		auto& resources = *m_present_resources;
-		const auto& avconfig = g_fxo->get<rsx::avconf>();
 		const present_source& source = request.source;
 		const rsx::display_flip_info_t& info = request.info;
 		const u32 target_width = request.target_width;
 		const u32 target_height = request.target_height;
+
+		// A-9: the AV state was captured at hand-over, so the present thread never
+		// reads the RSX thread's avconf.  The local copy answers the aspect fit the
+		// same way avconf::aspect_convert_region does.
+		rsx::avconf avconfig{};
+		avconfig.stereo_enabled = request.stereo;
+		avconfig.aspect = request.aspect;
+		avconfig.resolution_x = request.video_width;
+		avconfig.resolution_y = request.video_height;
+		avconfig.state = request.video_state;
 
 		// The diagnostics indices of this flip, which the composition reads
 		// instead of the RSX thread's counters.
@@ -1613,41 +1733,6 @@ namespace mtl
 		attachment->setStoreAction(MTL::StoreActionStore);
 		attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
 
-		if (g_cfg.video.debug_overlay)
-		{
-			// The overlay is a guest-facing view; the counters are the shared
-			// frame statistics Vulkan and OpenGL already print
-			// (VKPresent.cpp:922-985).  Metal has no cache counters of its own,
-			// so the lines it cannot answer are left out rather than invented.
-			rsx::overlays::set_debug_overlay_text(fmt::format(
-				"Internal Resolution:      %s\n"
-				"RSX Load:                 %3u%%\n"
-				"draw calls: %17u\n"
-				"submits: %20u\n"
-				"draw call setup: %12lldus\n"
-				"vertex upload time: %9lldus\n"
-				"texture upload time: %8lldus\n"
-				"draw call execution: %8lldus\n"
-				"submit and flip: %12lldus\n"
-				"ring drops: %17llu\n"
-				"draws skipped: %14llu\n"
-				"pass restarts: %14llu\n"
-				"interpreter draws: %10llu\n"
-				"Program cache lookup ellision: %u/%u",
-				info.stats.framebuffer_stats.to_string(RSX(m_ctx)->resolution_scaling_config, !m_config.supports_hw_msaa),
-				RSX(m_ctx)->get_load(), info.stats.draw_calls, info.stats.submit_count,
-				static_cast<long long>(info.stats.setup_time),
-				static_cast<long long>(info.stats.vertex_upload_time),
-				static_cast<long long>(info.stats.textures_upload_time),
-				static_cast<long long>(info.stats.draw_exec_time),
-				static_cast<long long>(info.stats.flip_time),
-				static_cast<unsigned long long>(m_ring_drops),
-				static_cast<unsigned long long>(m_draws_skipped),
-				static_cast<unsigned long long>(mtl::stats::get().pass_restarts.load(std::memory_order_relaxed)),
-				static_cast<unsigned long long>(mtl::stats::get().interpreter_draws.load(std::memory_order_relaxed)),
-				info.stats.program_cache_lookups_ellided, info.stats.program_cache_lookups_total));
-		}
-
 		if (MTL4::RenderCommandEncoder* encoder = resources.recorder.open_pass(pass))
 		{
 			// The output tier samples images that the frame's earlier encoders
@@ -1657,7 +1742,7 @@ namespace mtl
 			emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
 
 			resources.output.compose(encoder, resources.constants, drawable, output_source, aspect, display_area,
-				avconfig.gamma, !g_cfg.video.full_rgb_range_output.get(), avconfig.stereo_enabled, RSX(m_ctx)->overlay_manager());
+				request.gamma, request.limited_range, request.stereo, RSX(m_ctx)->overlay_manager());
 		}
 		else
 		{

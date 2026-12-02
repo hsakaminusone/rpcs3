@@ -179,20 +179,26 @@ namespace mtl
 		// Publish the allocations whose make_persistent has not reached the set yet.
 		void flush_residency();
 
-		// The frame slot that is recording, so a release lands on the slot whose
-		// command buffer can still reference the object.
+		// The frame that is recording.  The serial is only an age for the trim
+		// policy; it is not a lifetime gate (A-3).
 		void on_frame_begin(u32 index);
-		void on_commit_complete(u32 index);
+		void on_commit_complete(u64 signaled_value);
 
-		// The serial of the frame that is recording, and the slot it records on.
-		// An invalidated surface is stamped with both, and may be handed to a new
-		// allocation only after that slot has reported the frame complete.  The
-		// Metal 4 command buffer holds no strong reference to the textures it
-		// renders into or samples, so refcounts alone cannot answer this
-		// (VKRenderTargets.h:557-560, VKRenderTargets.cpp:188-204).
+		// The frame clock.  A surface is stamped with the commit values its last
+		// use can still be referenced by, so the trim age and the lifetime gate are
+		// separate quantities.
 		u64 frame_serial() const { return m_frame_serial; }
-		u32 frame_slot() const { return m_frame_slot; }
-		bool is_frame_complete(u64 serial, u32 slot) const;
+
+		// A-3: one completion timeline per queue.  The RSX recorder owns the first
+		// event and the present recorder the second; each commit takes the next
+		// value and the queue signals it when that commit's work has run.  A
+		// surface or a deferred release stamped with a value is safe once the
+		// matching event has reached it.
+		void set_rsx_event(MTL::SharedEvent* event) { m_rsx_event = event; }
+		u64 open_commit_value() const { return m_open_commit_value; }
+		bool rsx_complete(u64 value) const;
+		bool present_complete(u64 value) const;
+		u64 present_value() const { return m_external_value.load(std::memory_order_acquire); }
 
 		// Deferred release (HLD-02 I7).  A Metal 4 command buffer holds no strong
 		// reference, so an object must survive until every commit that can reference
@@ -201,7 +207,11 @@ namespace mtl
 		// There is no slot list and no second rule: an object retired while no
 		// commit is open cannot be named by one that was already recorded, so it is
 		// freed at once.
-		void defer_release(MTL::Allocation* allocation);
+		//
+		// A-3: an object another queue reads may also name that queue's event and
+		// the value its last use will signal.  The release then waits for both
+		// timelines, which is the single cross-queue lifetime mechanism.
+		void defer_release(MTL::Allocation* allocation, MTL::SharedEvent* event = nullptr, u64 event_value = 0);
 
 		// The value the commit that is recording will signal (R2).  Zero means the
 		// recorder has not opened a frame, so nothing in flight can reference an
@@ -223,6 +233,15 @@ namespace mtl
 		void settle_external(MTL::SharedEvent* event, u64 value);
 		void abandon_external();
 		bool external_fence_ready() const;
+
+		// Drop the present timeline once the present recorder has drained.  The
+		// event belongs to that recorder and is released with it, so a later
+		// collect must not read it (A-3).
+		void clear_external_fence()
+		{
+			m_external_event.store(nullptr, std::memory_order_release);
+			m_external_value.store(0, std::memory_order_release);
+		}
 
 		// Release every queued object whose stamp the completion timeline has
 		// reached.  Called by the recorder after a commit and at a frame begin.
@@ -288,24 +307,24 @@ namespace mtl
 		std::unordered_map<MTL::Allocation*, allocation_span> m_spans;
 
 		// R2: the commit-value queue.  Each entry names the completion value the
-		// object was last visible to, and is freed once the timeline reaches it.
+		// object was last visible to, and, when it crosses queues, the second
+		// event/value that must also be reached.
 		struct pending_release
 		{
 			u64 value = 0;
 			MTL::Allocation* allocation = nullptr;
+			MTL::SharedEvent* event = nullptr;
+			u64 event_value = 0;
 		};
 		std::vector<pending_release> m_pending_releases;
 		u64 m_open_commit_value = 0;
-		u32 m_frame_slot = 0;
-		// Latched at init from "Metal Frames In Flight" (N27).
-		u32 m_frames_in_flight = frame_slot_count;
-		// One monotonic serial per recorded frame, and per-slot completion.  The
-		// slot that just went idle completed the frame it was last given, which is
-		// the one whose command buffer could still reference an invalidated
-		// surface.
+		// The RSX completion event and the last value observed on it.  The event is
+		// the live answer; the cached value lets the contract be tested without a
+		// device and keeps a release collectable after the recorder has gone.
+		MTL::SharedEvent* m_rsx_event = nullptr;
+		u64 m_rsx_signaled = 0;
+		// One monotonic serial per recorded frame.  Only the trim age reads it.
 		u64 m_frame_serial = 0;
-		std::array<u64, frame_slot_count> m_slot_serial{};
-		std::array<u64, frame_slot_count> m_slot_completed{};
 	};
 
 	// A private placement heap holds GPU-only resources; a shared one holds the

@@ -2968,39 +2968,42 @@ TEST(MTLContract, EncoderStateScalesTheRasterExtentNotTheGuestClip)
 	EXPECT_EQ(identity.raster_height, 720);
 }
 
-TEST(MTLContract, InvalidatedSurfaceWaitsForItsSlotToComplete)
+TEST(MTLContract, InvalidatedSurfaceWaitsForBothTimelines)
 {
 	// A Metal 4 command buffer holds no strong reference to the textures it uses,
-	// so an invalidated surface's refcount can reach zero while its slot is still
-	// in flight.  The frame clock is the reuse guard, and this is its contract.
+	// so an invalidated surface's refcount can reach zero while the commit that
+	// used it is still in flight.  A-3 replaces the slot serial with the commit
+	// values each queue signals, and this is that contract.
 	mtl::resource_manager resources;
 
 	resources.on_frame_begin(0);
 	EXPECT_EQ(resources.frame_serial(), 1u);
-	EXPECT_EQ(resources.frame_slot(), 0u);
 
-	// A surface stamped here is not reusable until slot 0 reports completion.
-	EXPECT_FALSE(resources.is_frame_complete(1, 0));
+	// A zero value predates the timeline and never blocks a reuse.
+	EXPECT_TRUE(resources.rsx_complete(0));
+	EXPECT_TRUE(resources.present_complete(0));
 
+	// A surface stamped with the open commit is not reusable until the RSX
+	// timeline reaches it.
+	resources.set_open_commit_value(4);
+	EXPECT_FALSE(resources.rsx_complete(4));
+
+	resources.on_commit_complete(3);
+	EXPECT_FALSE(resources.rsx_complete(4));
+
+	resources.on_commit_complete(4);
+	EXPECT_TRUE(resources.rsx_complete(4));
+
+	// The present timeline is a second, independent gate.  With no settled
+	// composition the value is zero and the surface is free.
+	EXPECT_TRUE(resources.present_complete(resources.present_value()));
+	EXPECT_FALSE(resources.present_complete(1));
+
+	// The frame serial advances independently of the timeline values; only the
+	// trim age reads it.
 	resources.on_frame_begin(1);
-	resources.on_frame_begin(2);
-
-	// The completion must be observed before the slot's serial advances, so the
-	// recorder calls on_commit_complete first (MTLCommandRecorder.cpp).
-	resources.on_commit_complete(0);
-	resources.on_frame_begin(0);
-
-	EXPECT_TRUE(resources.is_frame_complete(1, 0));
-	EXPECT_FALSE(resources.is_frame_complete(2, 1));
-	EXPECT_FALSE(resources.is_frame_complete(3, 2));
-
-	// A surface invalidated on slot 1 at frame 2 waits for slot 1, not for the
-	// globally newest frame.
-	resources.on_commit_complete(1);
-	EXPECT_TRUE(resources.is_frame_complete(2, 1));
-
-	// A zero tag predates the clock and never blocks a reuse.
-	EXPECT_TRUE(resources.is_frame_complete(0, 2));
+	EXPECT_EQ(resources.frame_serial(), 2u);
+	EXPECT_TRUE(resources.rsx_complete(4));
 }
 
 TEST(MTLContract, VertexLayoutMustCarryTheBoundContext)

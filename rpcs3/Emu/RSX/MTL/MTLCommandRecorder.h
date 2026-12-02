@@ -68,11 +68,6 @@ namespace mtl
 		// RSX thread writes or reads it; the event's own value is the cross-thread
 		// signal the wait polls.
 		u64 completion_value = 0;
-		// The commit generation of the slot.  A late feedback carries the generation
-		// it belongs to, so a feedback of an abandoned commit cannot clear a slot
-		// that a newer commit now owns.  The commit path writes it and the feedback
-		// handler reads it on another thread, so it is atomic.
-		std::atomic<u32> generation{0};
 		// The bytes of the slot's label-staging region that its command buffers
 		// already reference.  The region is reset only when no command buffer of the
 		// slot can still run, because the GPU reads the staged words at execution
@@ -131,12 +126,6 @@ namespace mtl
 		// tracks the slot must not treat that work as complete (Q3).
 		bool begin_frame();
 		void submit();
-
-		// The number of commits of `slot` whose feedback has been delivered.  The
-		// count advances in commit order on one queue, so a later commit proves
-		// every earlier commit of the same slot complete.  The query gate uses it so
-		// a result is readable in the frame that produced it (Q4).
-		u64 completed_commits(u32 slot) const;
 
 		// R1: the completion timeline, for gates that do not need a feedback.  The
 		// open value is the value the commit that is recording will signal, and
@@ -385,8 +374,8 @@ namespace mtl
 		};
 		resolve_params_block alloc_resolve_params();
 		bool allocate_slot(frame_slot& slot);
-		u64 commit_slot(frame_slot& slot, u32 index, u32 generation, MTL4::CommandBuffer* buffer);
-		void on_feedback(u32 index, u32 generation, MTL4::CommitFeedback* feedback);
+		u64 commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer);
+		void on_feedback(u32 index, MTL4::CommitFeedback* feedback);
 
 		// True when the slot's last commit has reached the GPU.  One atomic load,
 		// so a wait that is already satisfied costs the same as a test (SY14).
@@ -499,9 +488,6 @@ namespace mtl
 		// Latched at init from "Metal Frames In Flight" (N27).  The setting is
 		// static in the UI, but a config reload must never remap slots mid-run.
 		u32 m_frames_in_flight = frame_slot_count;
-		// Delivered commit feedback per slot.  The feedback thread writes it and the
-		// RSX thread reads it, so it is atomic.
-		std::array<std::atomic<u64>, frame_slot_count> m_completed{};
 		// The GPU completion timeline.  Every commit takes the next value and the
 		// queue signals it once that commit's work has run, so a slot is complete
 		// when `signaledValue` reaches its value (metal-cpp MTL4CommandQueue.hpp:142;

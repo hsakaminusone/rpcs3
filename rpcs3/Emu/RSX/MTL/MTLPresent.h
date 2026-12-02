@@ -36,21 +36,35 @@ namespace mtl
 
 	// One flip's presentation work, handed from the RSX thread to the present
 	// thread (R6).  It is the flip's snapshot: the source it resolved, the frame's
-	// statistics, and the client area it measured.  Everything the output pass
-	// derives (the drawable's extent, the aspect rectangle, the upscaled source)
-	// is derived on the presenting side, because it describes the drawable that
-	// side acquires and not the frame that was submitted.
+	// statistics, the client area it measured and the AV state the compose reads.
+	// Everything the output pass derives (the drawable's extent, the aspect
+	// rectangle, the upscaled source) is derived on the presenting side, because
+	// it describes the drawable that side acquires and not the frame that was
+	// submitted.
 	struct present_request
 	{
+		// The source is the hand-over snapshot, not the live surface: the flip
+		// copies the pixels the composition will sample, so the RSX thread can
+		// rewrite the surface as soon as the flip returns (A-9).
 		present_source source;
 		rsx::display_flip_info_t info;
 		u32 target_width = 0;
 		u32 target_height = 0;
 
+		// The AV state the composition needs, captured at hand-over so the
+		// present thread never reads the RSX thread's avconf while it changes.
+		f32 gamma = 1.0f;
+		bool limited_range = false;
+		bool stereo = false;
+		u8 aspect = 0;
+		u32 video_width = 0;
+		u32 video_height = 0;
+		u32 video_state = 0;
+
 		// N40: the RSX completion this composition must wait for when it runs on
 		// its own queue.  The value is the flip's last commit, so every write to
-		// `source` and its resolved surfaces is visible before the present reads
-		// them.  Null when the frame encoded nothing.
+		// `source` is visible before the present reads it.  Null when the frame
+		// encoded nothing.
 		MTL::Event* wait_event = nullptr;
 		u64 wait_value = 0;
 

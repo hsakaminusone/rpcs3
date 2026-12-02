@@ -481,9 +481,8 @@ namespace mtl
 			return false;
 		}
 
-		// R6: the present thread.  It composes on the ring above, so it starts only
-		// after that ring exists.
-		if (g_cfg.video.metal_present_thread)
+		// R6/A-9: the composition always runs on the present thread, which encodes
+		// on the present queue.  It starts after the ring above exists.
 		{
 			// The launch-retainer constructor creates the named thread in the
 			// stand-by state; the default constructor starts it at once and the
@@ -628,6 +627,10 @@ namespace mtl
 				return;
 			}
 
+			// The present ring drained, so the RSX side must stop reading its
+			// timeline before the recorder releases the event (A-3).
+			m_frame_resources->resources.clear_external_fence();
+
 			if (!m_frame_resources->recorder.shutdown())
 			{
 				// L2: the drain failed, so the recorder's allocators, buffers and
@@ -729,12 +732,12 @@ namespace mtl
 			return;
 		}
 
-		// F-6: the present side runs on its own queue, so the RSX queue must not
-		// reach the resources the previous composition still reads.  Wait for the
-		// last submitted present commit before any RSX commit of this frame; the
-		// wait is GPU-side, so it never blocks the CPU, and it is already satisfied
-		// in the steady state.
-		if (m_present_thread && m_present_resources)
+		// F-6/A-9: the present side runs on its own queue, so the RSX queue must
+		// not reach the resources the previous composition still reads.  Wait for
+		// the last submitted present commit before any RSX commit of this frame;
+		// the wait is GPU-side, so it never blocks the CPU, and it is already
+		// satisfied in the steady state.
+		if (m_present_resources)
 		{
 			m_frame_resources->recorder.wait_for_event(
 				m_present_resources->recorder.completion_event(),
@@ -759,7 +762,7 @@ namespace mtl
 
 		const u32 slot = m_frame_resources->recorder.slot();
 		m_frame_resources->output.on_slot_complete(slot);
-		m_frame_resources->zcull_control.on_slot_complete(slot, reported);
+		m_frame_resources->zcull_control.on_frame_complete();
 		m_frame_resources->constants.begin_frame(m_frame_resources->recorder.slot());
 		m_frame_resources->scheduler.begin_frame();
 		m_frame_resources->binder.reset();
