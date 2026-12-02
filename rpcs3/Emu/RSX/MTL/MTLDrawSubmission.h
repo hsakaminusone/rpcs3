@@ -63,7 +63,10 @@ namespace mtl
 	{
 		std::array<rsx::interleaved_range_info, 16> blocks{};
 		u32 block_count = 0;
-		std::vector<std::pair<u8, u32>> volatile_blocks;
+		// At most one volatile block per referenced attribute (RSXDrawCommands.cpp:92),
+		// so the snapshot never needs the heap (P-5).
+		std::array<std::pair<u8, u32>, 16> volatile_blocks{};
+		u32 volatile_block_count = 0;
 		rsx::simple_array<u8> referenced_registers;
 		u16 attribute_mask = 0;
 		std::array<rsx::attribute_buffer_placement, 16> attribute_placement{};
@@ -105,7 +108,13 @@ namespace mtl
 		// The state this subdraw's encode must see, captured while its own
 		// dependencies were current (RSXDrawCommands.h, copy_transform_constants).
 		vertex_layout_snapshot layout;
-		std::vector<u128> transform_constants;
+
+		// QW3/P-2: the transform-constant block this subdraw reads, uploaded
+		// while its own registers were live.  A later subdraw can grow the ring
+		// and retire the buffer, so the ring address travels with the index and
+		// the encode binds that buffer instead of the clause's last one.
+		u32 transform_constants_index = 0;
+		u64 transform_constants_ring = 0;
 	};
 }
 

@@ -72,19 +72,65 @@ namespace mtl
 		return state;
 	}
 
-	void apply_encoder_state(MTL4::RenderCommandEncoder* encoder, const encoder_state& state, const MTL::ScissorRect& scissor, depth_stencil_cache& depth_cache)
+	bool operator==(const encoder_state& a, const encoder_state& b)
+	{
+		return a.cull_mode == b.cull_mode &&
+			a.winding == b.winding &&
+			a.fill_mode == b.fill_mode &&
+			a.depth_clip_mode == b.depth_clip_mode &&
+			a.depth_bias == b.depth_bias &&
+			a.depth_slope_scale == b.depth_slope_scale &&
+			a.depth_bias_guest_fixed == b.depth_bias_guest_fixed &&
+			a.depth_bounds_min == b.depth_bounds_min &&
+			a.depth_bounds_max == b.depth_bounds_max &&
+			a.stencil_front == b.stencil_front &&
+			a.stencil_back == b.stencil_back &&
+			a.blend_color == b.blend_color &&
+			a.clip_width == b.clip_width &&
+			a.clip_height == b.clip_height &&
+			a.raster_width == b.raster_width &&
+			a.raster_height == b.raster_height &&
+			a.depth_stencil == b.depth_stencil;
+	}
+
+	void apply_encoder_state(MTL4::RenderCommandEncoder* encoder, const encoder_state& state, const MTL::ScissorRect& scissor, depth_stencil_cache& depth_cache,
+		const encoder_state* previous, const MTL::ScissorRect* previous_scissor)
 	{
 		if (encoder == nullptr)
 		{
 			return;
 		}
 
-		apply_depth_stencil_state(encoder, depth_cache, state.depth_stencil);
+		// QW4/P-3: when the encoder already carries the previous draw's state, only
+		// the fields that changed are re-applied.  A fresh encoder passes null and
+		// gets every field.
+		const bool full = previous == nullptr;
+		const auto changed = [&](auto member) { return full || (state.*member) != (previous->*member); };
 
-		encoder->setCullMode(state.cull_mode);
-		encoder->setFrontFacingWinding(state.winding);
-		encoder->setTriangleFillMode(state.fill_mode);
-		encoder->setDepthClipMode(state.depth_clip_mode);
+		if (full || !(state.depth_stencil == previous->depth_stencil))
+		{
+			apply_depth_stencil_state(encoder, depth_cache, state.depth_stencil);
+		}
+
+		if (changed(&encoder_state::cull_mode))
+		{
+			encoder->setCullMode(state.cull_mode);
+		}
+
+		if (changed(&encoder_state::winding))
+		{
+			encoder->setFrontFacingWinding(state.winding);
+		}
+
+		if (changed(&encoder_state::fill_mode))
+		{
+			encoder->setTriangleFillMode(state.fill_mode);
+		}
+
+		if (changed(&encoder_state::depth_clip_mode))
+		{
+			encoder->setDepthClipMode(state.depth_clip_mode);
+		}
 
 		// The RSX depth-bounds test has no usable native path on this driver.  The
 		// encoder setter reaches -[AGXG17FamilyRenderContext_mtlnext
@@ -105,12 +151,23 @@ namespace mtl
 		// fixed-point guest target.  Scaling the slope factor as well, or scaling
 		// for a target the setting does not describe, changed offsets on every
 		// format (GLDraw.cpp:263-279, VKDraw.cpp:222-236).
-		const f32 bias_scale = state.depth_bias_guest_fixed ? g_cfg.video.metal_depth_bias_scale.get() : 1.0f;
-		encoder->setDepthBias(state.depth_bias * bias_scale, state.depth_slope_scale, 0.0f);
+		if (full || state.depth_bias != previous->depth_bias ||
+			state.depth_slope_scale != previous->depth_slope_scale ||
+			state.depth_bias_guest_fixed != previous->depth_bias_guest_fixed)
+		{
+			const f32 bias_scale = state.depth_bias_guest_fixed ? g_cfg.video.metal_depth_bias_scale.get() : 1.0f;
+			encoder->setDepthBias(state.depth_bias * bias_scale, state.depth_slope_scale, 0.0f);
+		}
 
-		encoder->setStencilReferenceValues(state.stencil_front, state.stencil_back);
+		if (full || state.stencil_front != previous->stencil_front || state.stencil_back != previous->stencil_back)
+		{
+			encoder->setStencilReferenceValues(state.stencil_front, state.stencil_back);
+		}
 
-		encoder->setBlendColor(state.blend_color[0], state.blend_color[1], state.blend_color[2], state.blend_color[3]);
+		if (full || state.blend_color != previous->blend_color)
+		{
+			encoder->setBlendColor(state.blend_color[0], state.blend_color[1], state.blend_color[2], state.blend_color[3]);
+		}
 
 		// The viewport rectangle is the surface clip scaled to the attachment
 		// extent; the RSX viewport transform lives in the vertex env
@@ -120,11 +177,19 @@ namespace mtl
 		// (_EMULATE_ZCLIP_XFORM_*), so gl_Position carries window z.  Applying the
 		// guest clip range again on the viewport would transform it twice; Metal
 		// has no unrestricted depth range, so the viewport is always [0, 1] (C19).
-		constexpr f64 znear = 0.0;
-		constexpr f64 zfar = 1.0;
-		encoder->setViewport(build_viewport(state.raster_width, state.raster_height, znear, zfar));
+		if (full || state.raster_width != previous->raster_width || state.raster_height != previous->raster_height)
+		{
+			constexpr f64 znear = 0.0;
+			constexpr f64 zfar = 1.0;
+			encoder->setViewport(build_viewport(state.raster_width, state.raster_height, znear, zfar));
+		}
 
-		encoder->setScissorRect(scissor);
+		if (full || previous_scissor == nullptr ||
+			scissor.x != previous_scissor->x || scissor.y != previous_scissor->y ||
+			scissor.width != previous_scissor->width || scissor.height != previous_scissor->height)
+		{
+			encoder->setScissorRect(scissor);
+		}
 	}
 }
 

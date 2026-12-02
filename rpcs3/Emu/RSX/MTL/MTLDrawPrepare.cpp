@@ -1738,7 +1738,10 @@ u32 diagnostic_sampled_count = 0;
 					prepared.layout.blocks[index] = *frame.vertex_layout.interleaved_blocks[index];
 				}
 
-				prepared.layout.volatile_blocks = frame.vertex_layout.volatile_blocks;
+				prepared.layout.volatile_block_count = static_cast<u32>(frame.vertex_layout.volatile_blocks.size());
+				ensure(prepared.layout.volatile_block_count <= prepared.layout.volatile_blocks.size());
+				std::copy(frame.vertex_layout.volatile_blocks.begin(), frame.vertex_layout.volatile_blocks.end(),
+					prepared.layout.volatile_blocks.begin());
 				prepared.layout.referenced_registers = frame.vertex_layout.referenced_registers;
 				prepared.layout.attribute_mask = frame.vertex_layout.attribute_mask;
 				prepared.layout.attribute_placement = frame.vertex_layout.attribute_placement;
@@ -1762,15 +1765,50 @@ u32 diagnostic_sampled_count = 0;
 			prepared.persistent_stream_id = frame.constants.persistent_stream().resource_id()._impl;
 			prepared.volatile_stream_id = frame.constants.volatile_stream().resource_id()._impl;
 
-			// The transform constants this subdraw was staged with.  The encode
-			// reads the registers for a fallback, and by then they hold the last
-			// subdraw's file, so a multi-subdraw clause captures every subdraw's file
-			// (R3-16).
-			if ((dependencies & rsx::transform_constants_changed) ||
-				draw_call.pass_count() > 1)
+			// QW3/P-2: the transform constants this subdraw reads, uploaded now,
+			// while its own registers are live (a later decode in the clause moves
+			// them on).  The block is latched across draws; only a change, a ring
+			// grow or a fresh frame re-uploads it.
+			const bool transform_changed =
+				(dependencies & rsx::transform_constants_changed) ||
+				m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::transform_constants);
+
+			if (transform_changed ||
+				!frame.transform_constants_valid ||
+				frame.transform_constants_ring != frame.constants.vertex_constants_address())
 			{
-				RSX(m_ctx)->GRAPH_frontend().copy_transform_constants(prepared.transform_constants);
+				vec4_block* block = frame.constants.alloc_transform_constants();
+				if (!block)
+				{
+					// TODO(excise): level 2; a draw the constant ring could not hold.
+					note_draw_dropped("transform-constants");
+					m_prepared_subdraws.push_back(std::move(prepared));
+					++sub_index;
+
+					if (!advance_subdraw())
+					{
+						break;
+					}
+
+					continue;
+				}
+
+				const std::span<const u16> reloc_table = (frame.compiled_vertex && !frame.compiled_vertex->has_indexed_constants)
+					? std::span<const u16>(frame.compiled_vertex->constant_ids)
+					: std::span<const u16>{};
+
+				RSX(m_ctx)->GRAPH_frontend().fill_vertex_program_constants_data(block, reloc_table);
+
+				frame.transform_constants_index = frame.constants.transform_constants_index();
+				frame.transform_constants_ring = frame.constants.vertex_constants_address();
+				frame.transform_constants_valid = true;
+				m_ctx->draw_state.dirty.clear(rsx::draw_state_t::group::transform_constants);
 			}
+
+			// The encode binds this subdraw's own ring, because a later subdraw may
+			// have grown it and retired the buffer this index was written in (R3-3).
+			prepared.transform_constants_index = frame.transform_constants_index;
+			prepared.transform_constants_ring = frame.transform_constants_ring;
 
 			m_ctx->stats.setup_time += m_profiler.duration();
 
@@ -2607,6 +2645,17 @@ u32 diagnostic_sampled_count = 0;
 			frame.transform_constants_valid = false;
 		}
 
+		// QW2/P-1: the interpreter and the recompiler read the same ABI blocks,
+		// but a toggle is the one point where the latch keys are not obviously
+		// comparable, so the next draw refills them.
+		if (frame.interpreter_active != use_interpreter)
+		{
+			frame.vertex_context_valid = false;
+			frame.fragment_context_valid = false;
+			frame.sampler_info_valid = false;
+			frame.stipple_valid = false;
+		}
+
 		// The fragment constants are relocated against the compiled fragment
 		// program for the same reason (ProgramStateCache.h:141).
 		if (frame.interpreter_active != use_interpreter ||
@@ -2654,11 +2703,21 @@ u32 diagnostic_sampled_count = 0;
 				(static_cast<u64>(m_ctx->program.vertex_program.base_address) << 32) ^
 				(static_cast<u64>(m_ctx->program.vertex_program.entry) << 16) ^
 				static_cast<u64>(m_ctx->program.vertex_program.output_mask) ^
-				(static_cast<u64>(m_ctx->program.vp_metadata.ucode_length) << 48);
+				(static_cast<u64>(m_ctx->program.vp_metadata.ucode_length) << 48) ^
+				static_cast<u64>(m_ctx->register_state->two_side_light_en());
 
-			if (auto found = frame.interpreter_vertex_blocks.find(vertex_key); found != frame.interpreter_vertex_blocks.end())
+			// QW6/P-8: the block a program resolves to is stable within a frame,
+			// so a repeated draw skips the hashed lookup.  The latch is reset at
+			// begin_frame with the per-frame ring.
+			if (frame.interpreter_vertex_key == vertex_key && frame.interpreter_vertex_address)
+			{
+				frame.interpreter_vertex_instructions = frame.interpreter_vertex_address;
+			}
+			else if (auto found = frame.interpreter_vertex_blocks.find(vertex_key); found != frame.interpreter_vertex_blocks.end())
 			{
 				frame.interpreter_vertex_instructions = found->second;
+				frame.interpreter_vertex_key = vertex_key;
+				frame.interpreter_vertex_address = frame.interpreter_vertex_instructions;
 			}
 			else
 			{
@@ -2682,16 +2741,38 @@ u32 diagnostic_sampled_count = 0;
 
 				frame.interpreter_vertex_instructions = ring.address_of(offset);
 				frame.interpreter_vertex_blocks.emplace(vertex_key, frame.interpreter_vertex_instructions);
+				frame.interpreter_vertex_key = vertex_key;
+				frame.interpreter_vertex_address = frame.interpreter_vertex_instructions;
+			}
+
+			// The body switches sampling on the resident mask, so it is part of
+			// the block and of the key that selects it.
+			u32 resident = 0;
+
+			for (u32 unit = 0; unit < 16; ++unit)
+			{
+				if ((m_ctx->program.fp_metadata.referenced_textures_mask & (1u << unit)) &&
+					frame.fragment_textures[unit].texture._impl)
+				{
+					resident |= 1u << unit;
+				}
 			}
 
 			const u64 fragment_key = static_cast<u64>(m_ctx->program.fp_metadata.ucode_hash) ^
 				(static_cast<u64>(m_ctx->register_state->shader_control()) << 32) ^
 				(static_cast<u64>(m_ctx->program.fragment_program.texture_state.texture_dimensions) << 48) ^
-				(static_cast<u64>(m_ctx->program.fp_metadata.program_ucode_length) << 24);
+				(static_cast<u64>(m_ctx->program.fp_metadata.program_ucode_length) << 24) ^
+				(static_cast<u64>(resident) << 40);
 
-			if (auto found = frame.interpreter_fragment_blocks.find(fragment_key); found != frame.interpreter_fragment_blocks.end())
+			if (frame.interpreter_fragment_key == fragment_key && frame.interpreter_fragment_address)
+			{
+				frame.interpreter_fragment_instructions = frame.interpreter_fragment_address;
+			}
+			else if (auto found = frame.interpreter_fragment_blocks.find(fragment_key); found != frame.interpreter_fragment_blocks.end())
 			{
 				frame.interpreter_fragment_instructions = found->second;
+				frame.interpreter_fragment_key = fragment_key;
+				frame.interpreter_fragment_address = frame.interpreter_fragment_instructions;
 			}
 			else
 			{
@@ -2706,17 +2787,6 @@ u32 diagnostic_sampled_count = 0;
 					return false;
 				}
 
-				u32 resident = 0;
-
-				for (u32 unit = 0; unit < 16; ++unit)
-				{
-					if ((m_ctx->program.fp_metadata.referenced_textures_mask & (1u << unit)) &&
-						frame.fragment_textures[unit].texture._impl)
-					{
-						resident |= 1u << unit;
-					}
-				}
-
 				u32* header = static_cast<u32*>(block);
 				header[0] = m_ctx->register_state->shader_control();
 				header[1] = m_ctx->program.fragment_program.texture_state.texture_dimensions;
@@ -2726,6 +2796,8 @@ u32 diagnostic_sampled_count = 0;
 
 				frame.interpreter_fragment_instructions = ring.address_of(offset);
 				frame.interpreter_fragment_blocks.emplace(fragment_key, frame.interpreter_fragment_instructions);
+				frame.interpreter_fragment_key = fragment_key;
+				frame.interpreter_fragment_address = frame.interpreter_fragment_instructions;
 			}
 		}
 		else
@@ -2894,6 +2966,15 @@ u32 diagnostic_sampled_count = 0;
 		policy.pass_key_matches = policy.encoder_open && frame.attachments.can_absorb();
 		policy.samples_attachment = policy.encoder_open && samples_open_pass();
 
+		// L-2: the split above only runs for an open encoder, but the contract it
+		// enforces applies to the pass this draw is about to open as well.  The
+		// shared cache copies a feedback read, so audit builds assert that no
+		// referenced unit is one of the draw's own attachments.
+		if (!policy.encoder_open)
+		{
+			AUDIT(!samples_open_pass(), "a draw samples one of its own attachments");
+		}
+
 		if (policy.samples_attachment)
 		{
 			MTL_PROBE_LATCH(1, "recorder/pass split feedback");
@@ -2929,6 +3010,14 @@ u32 diagnostic_sampled_count = 0;
 
 			MTL_PROBE_LATCH(1, "recorder/pass opened");
 			frame.encoder = encoder;
+
+			// QW4/P-3/P-4: a new encoder starts from the default state and a null
+			// argument table, so the latches must not claim otherwise even if the
+			// driver reuses the previous encoder's address.
+			frame.state_encoder = nullptr;
+			frame.table_encoder = nullptr;
+			frame.last_vertex_table = nullptr;
+			frame.last_fragment_table = nullptr;
 
 			// EXCISE-BEGIN encoder-provenance-frame-capture
 			frame.encoder_stamp = frame.recorder.encoder_stamp();
@@ -2966,7 +3055,16 @@ u32 diagnostic_sampled_count = 0;
 		}
 
 		MTL::RenderPipelineState* const pipeline = use_interpreter ? interpreted->state : program->state;
-		encoder->setRenderPipelineState(pipeline);
+
+		// QW4/P-3: a draw that joins the open pass re-applies only the state the
+		// previous draw did not already leave on this encoder.
+		const bool fresh_encoder = (encoder != frame.state_encoder);
+
+		if (fresh_encoder || frame.last_pipeline != pipeline)
+		{
+			encoder->setRenderPipelineState(pipeline);
+			frame.last_pipeline = pipeline;
+		}
 
 		auto encoder_state = capture_encoder_state(*m_ctx, !!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE), &RSX(m_ctx)->resolution_scaling_config);
 
@@ -2984,7 +3082,13 @@ u32 diagnostic_sampled_count = 0;
 		}
 
 		MTL::ScissorRect scissor = build_scissor_rect(scissor_region.x1, scissor_region.y1, scissor_region.x1 + scissor_region.width(), scissor_region.y1 + scissor_region.height(), encoder_state.raster_width, encoder_state.raster_height);
-		apply_encoder_state(encoder, encoder_state, scissor, frame.depth_cache);
+		apply_encoder_state(encoder, encoder_state, scissor, frame.depth_cache,
+			fresh_encoder ? nullptr : &frame.last_encoder_state,
+			fresh_encoder ? nullptr : &frame.last_scissor);
+
+		frame.state_encoder = encoder;
+		frame.last_encoder_state = encoder_state;
+		frame.last_scissor = scissor;
 
 #if MTL_DEBUG_LOGS
 		// EXCISE-BEGIN skip-fragment-program

@@ -242,7 +242,7 @@ namespace mtl::probe
 	//   dump-tex=<hex> dump-draw=<n> force-fp=<ids> force-fp-tex=<count>
 	//   literal-provenance freeze-fc freeze-fs-offset[=<n>] freeze-present[=<frames>]
 	// Read once.
-	inline std::vector<std::string> variant_tokens()
+	inline const std::vector<std::string>& variant_tokens()
 	{
 		static const std::vector<std::string> value = [] {
 			std::vector<std::string> tokens;

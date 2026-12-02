@@ -113,6 +113,38 @@ namespace mtl
 		bool fragment_constants_valid = false;
 		MTL::GPUAddress fragment_constants_ring = 0;
 
+		// QW2/P-1: the per-subdraw ABI blocks whose contents are a function of a
+		// draw-state group, not of the subdraw.  Each latch stores the block index
+		// and the ring it was allocated in; the ring address is part of the latch
+		// because a ring that grows mid-frame retires the buffer the index names
+		// (MTLConstants.h, block_ring::alloc).  Only the draw parameters and the
+		// push constant that names them are written per subdraw.
+		u32 vertex_context_index = 0;
+		bool vertex_context_valid = false;
+		MTL::GPUAddress vertex_context_ring = 0;
+
+		u32 fragment_context_index = 0;
+		bool fragment_context_valid = false;
+		MTL::GPUAddress fragment_context_ring = 0;
+		// The fragment program's control word is the only program input of the
+		// block, and the interpreter uses the same one, so it is the latch key.
+		u32 fragment_context_ctrl = 0;
+
+		u32 sampler_info_index = 0;
+		bool sampler_info_valid = false;
+		MTL::GPUAddress sampler_info_ring = 0;
+		u32 sampler_info_mask = 0;
+
+		u32 stipple_index = 0;
+		bool stipple_valid = false;
+		MTL::GPUAddress stipple_ring = 0;
+		// The rasteriser half of the stipple block changes with depth, multisample
+		// and the emulate-depth-range bit, not only with the pattern, so the
+		// captured values are part of the latch.
+		f32 stipple_bounds_min = 0.0f;
+		f32 stipple_bounds_max = 1.0f;
+		u32 stipple_sample_mask = 0xFFFF;
+
 		// The indexed-constant tables of the current instanced draw, by address.
 		MTL::GPUAddress instancing_lookup = 0;
 		MTL::GPUAddress instancing_constants = 0;
@@ -159,6 +191,13 @@ namespace mtl
 		std::array<texture_bind, fragment_texture_count> fragment_textures{};
 		std::array<texture_bind, vertex_texture_count> vertex_textures{};
 
+		// QW6/P-7: the sampler resolved for each unit.  A unit whose descriptor
+		// was not uploaded again samples the same registers through the same
+		// view, so the capture and the cache lookup are skipped.  The validity
+		// is reset per frame and whenever the unit is resampled.
+		std::array<MTL::SamplerState*, fragment_texture_count> fragment_sampler_states{};
+		std::array<bool, fragment_texture_count> fragment_sampler_valid{};
+
 		// The depth-as-texture reads of the open clause.  A redirected depth unit
 		// reads the stencil view of its surface at [30..45]; the emulated depth
 		// compare reads the depth mirror at [50] (MTLArgumentBinds.h).
@@ -203,6 +242,21 @@ namespace mtl
 		// binder that still believes the old ones are written would leave the new
 		// tables null for the rest of the frame (command_recorder.h:158).
 		u32 binder_generation = 0;
+
+		// QW4/P-3: the pipeline and encoder state the open encoder already carries.
+		// A draw that joins the open pass re-applies only what changed; a new
+		// encoder resets the latch and receives every field.
+		MTL4::RenderCommandEncoder* state_encoder = nullptr;
+		MTL::RenderPipelineState* last_pipeline = nullptr;
+		encoder_state last_encoder_state{};
+		MTL::ScissorRect last_scissor{};
+
+		// QW4/P-4: the argument tables the open encoder already carries.  Metal 4
+		// captures a table's contents when the draw is encoded, so binding the same
+		// table again on the same encoder is unnecessary.
+		MTL4::ArgumentTable* last_vertex_table = nullptr;
+		MTL4::ArgumentTable* last_fragment_table = nullptr;
+		MTL4::RenderCommandEncoder* table_encoder = nullptr;
 
 		// EXCISE-BEGIN draw-record-state
 		// The state the draw path needs for the per-draw record but that only
