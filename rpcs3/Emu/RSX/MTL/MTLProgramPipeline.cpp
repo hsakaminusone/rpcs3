@@ -701,6 +701,7 @@ namespace mtl
 				}
 
 				m_jobs.clear();
+				m_attention.store(0, std::memory_order_release);
 				abandoned = true;
 			}
 		}
@@ -741,6 +742,7 @@ namespace mtl
 		work->callback = std::move(callback);
 		m_lost_flag = context.device_lost;
 		m_jobs.emplace(id, std::move(work));
+		m_attention.store(static_cast<u32>(m_jobs.size()), std::memory_order_release);
 		m_submitted++;
 		return true;
 	}
@@ -750,7 +752,9 @@ namespace mtl
 		std::lock_guard lock(m_mutex);
 		const key id{ vertex_id, fragment_id, properties };
 		return m_failures.find(id) != m_failures.end();
-	}	bool pipeline_jobs::submit_library(const shader_program& program, MTL4::Compiler* compiler)
+	}
+
+	bool pipeline_jobs::submit_library(const shader_program& program, MTL4::Compiler* compiler)
 	{
 		// The completion handler holds the slot, not the program, so a program the
 		// cache drops while the compile runs cannot leave the handler with a
@@ -907,16 +911,26 @@ namespace mtl
 			entry.second->phase.store(job_phase::abandoned, std::memory_order_release);
 		}
 		m_jobs.clear();
+		m_attention.store(0, std::memory_order_release);
 	}
 
 	void pipeline_jobs::advance()
 	{
+		// P-6: the registry is empty on almost every clause, so do not take the
+		// mutex just to discover that.  The counter is only a hint; the locked
+		// empty check below is still the authority.
+		if (m_attention.load(std::memory_order_acquire) == 0)
+		{
+			return;
+		}
+
 		std::vector<std::shared_ptr<job>> publish;
 		{
 			std::lock_guard lock(m_mutex);
 
 			if (m_jobs.empty())
 			{
+				m_attention.store(0, std::memory_order_release);
 				return;
 			}
 
@@ -1014,6 +1028,8 @@ namespace mtl
 			{
 				m_jobs.erase(work->id);
 			}
+
+			m_attention.store(static_cast<u32>(m_jobs.size()), std::memory_order_release);
 		}
 
 		for (const auto& work : publish)
