@@ -262,6 +262,19 @@ namespace mtl
 
 	void surface::memory_barrier(command_recorder& cmd, rsx::surface_access access_type)
 	{
+		// Metal resources are always visible to the GPU and nothing is spilled,
+		// so a reference is not an access.  Content initialisation belongs to the
+		// access that needs it: the draw's write barrier, the clear's barrier for
+		// an attachment the clear does not define, and the transfer/read barrier
+		// for a sample or a copy.  This is the same position GL and Vulkan take
+		// (GLRenderTargets.cpp:487-493, VKRenderTargets.cpp:948-958); doing the
+		// load or clear here initialised every attachment at bind, including the
+		// ones a full clear was about to overwrite (P-15).
+		if (access_type == rsx::surface_access::gpu_reference)
+		{
+			return;
+		}
+
 		// A surface that is still flagged ready may have had its guest backing
 		// rewritten behind our back (CPU writes, a texture upload, or another
 		// surface aliasing the range).  The shared store can only tell us that

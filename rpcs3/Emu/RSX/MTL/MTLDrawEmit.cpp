@@ -129,7 +129,8 @@ namespace mtl
 				*block = snapshot.blocks[index];
 			}
 
-			layout.volatile_blocks = snapshot.volatile_blocks;
+			layout.volatile_blocks.assign(snapshot.volatile_blocks.begin(),
+				snapshot.volatile_blocks.begin() + snapshot.volatile_block_count);
 			layout.referenced_registers = snapshot.referenced_registers;
 			layout.attribute_mask = snapshot.attribute_mask;
 			layout.attribute_placement = snapshot.attribute_placement;
@@ -708,140 +709,230 @@ namespace mtl
 #endif // MTL_DEBUG_LOGS
 
 		// The ABI blocks of this subdraw (HLD-05 §3.5).  The rings are per frame
-		// slot, so a block is written, never read back.
-		vertex_context* context = frame.constants.alloc_vertex_context();
+		// slot, so a block is written, never read back.  Only the draw parameters
+		// and the push constant that names them change per subdraw; every other
+		// block is a function of one draw-state group, so it is latched across
+		// draws and subdraws until that group changes (QW2/P-1).
+		auto& dirty = m_ctx->draw_state.dirty;
+
 		draw_parameters* params = frame.constants.alloc_draw_parameters();
-		fragment_context* fragment = frame.constants.alloc_fragment_context();
-		sampler_info* sampler = frame.constants.alloc_sampler_info();
-		vec4_block* stipple = frame.constants.alloc_stipple();
 		u32* vs_params = frame.constants.alloc_vertex_draw_params();
 
-		if (!context || !params || !fragment || !sampler || !stipple || !vs_params)
+		if (!params || !vs_params)
 		{
 			note_draw_dropped("draw-constants");
 			return;
 		}
 
-		RSX(m_ctx)->GRAPH_frontend().fill_scale_offset_data(context->scale_offset_mat, false);
-		RSX(m_ctx)->GRAPH_frontend().fill_user_clip_data(&context->user_clip_configuration_bits);
-		context->transform_branch_bits = m_ctx->register_state->transform_branch_bits();
-		context->point_size = m_ctx->register_state->point_size() * RSX(m_ctx)->resolution_scaling_config.scale_factor();
-		context->z_near = m_ctx->register_state->clip_min();
-		context->z_far = m_ctx->register_state->clip_max();
-
-		RSX(m_ctx)->GRAPH_frontend().fill_fragment_state_buffer(fragment, m_ctx->program.fragment_program);
-		m_ctx->program.fragment_program.texture_params.write_to(sampler, m_ctx->program.fp_metadata.referenced_textures_mask);
-
-		// A border colour Metal cannot express in a sampler travels with the unit's
-		// texture parameters and the shader returns it (T11).  The clamp fields are
-		// free here because a clamped coordinate transform took the hardware path.
-		for (u32 i = 0, refs = m_ctx->program.fp_metadata.referenced_textures_mask; refs; refs >>= 1, ++i)
+		vertex_context* context = nullptr;
+		if (!frame.vertex_context_valid ||
+			frame.vertex_context_ring != frame.constants.vertex_context_address() ||
+			dirty.test(rsx::draw_state_t::group::vertex_env))
 		{
-			if (!(refs & 1))
+			context = frame.constants.alloc_vertex_context();
+			if (!context)
 			{
-				continue;
+				note_draw_dropped("draw-constants");
+				return;
 			}
 
-			const sampler_state border = capture_fragment_sampler(*m_ctx->register_state, static_cast<u8>(i));
-			if (!border.border_axis_mask)
-			{
-				continue;
-			}
+			RSX(m_ctx)->GRAPH_frontend().fill_scale_offset_data(context->scale_offset_mat, false);
+			RSX(m_ctx)->GRAPH_frontend().fill_user_clip_data(&context->user_clip_configuration_bits);
+			context->transform_branch_bits = m_ctx->register_state->transform_branch_bits();
+			context->point_size = m_ctx->register_state->point_size() * RSX(m_ctx)->resolution_scaling_config.scale_factor();
+			context->z_near = m_ctx->register_state->clip_min();
+			context->z_far = m_ctx->register_state->clip_max();
 
-			if (m_fs_sampler_descriptors[i] && m_fs_sampler_descriptors[i]->texcoord_xform.clamp)
-			{
-				continue;
-			}
-
-			sampler[i].clamp_min[0] = border.border_value.r;
-			sampler[i].clamp_min[1] = border.border_value.g;
-			sampler[i].clamp_max[0] = border.border_value.b;
-			sampler[i].clamp_max[1] = border.border_value.a;
-			sampler[i].control |= border.border_axis_mask;
+			frame.vertex_context_index = frame.constants.vertex_context_index();
+			frame.vertex_context_ring = frame.constants.vertex_context_address();
+			frame.vertex_context_valid = true;
+			dirty.clear(rsx::draw_state_t::group::vertex_env);
 		}
-		std::memcpy(stipple, m_ctx->register_state->polygon_stipple_pattern(), stipple_pattern_block_count * sizeof(vec4_block));
+
+		// The fragment program's control word is the block's only program input,
+		// and the interpreter uses the same one, so it is the latch key.  The
+		// block also carries the ROP output remap and programmable-blend target
+		// mask, which read the surface format and blend registers; those arrive
+		// as the blend and fragment_program groups, and are not cleared here
+		// because other consumers own their meaning.
+		const u32 fragment_ctrl = m_ctx->program.fragment_program.ctrl;
+		fragment_context* fragment = nullptr;
+		if (!frame.fragment_context_valid ||
+			frame.fragment_context_ring != frame.constants.fragment_context_address() ||
+			frame.fragment_context_ctrl != fragment_ctrl ||
+			dirty.test(rsx::draw_state_t::group::fragment_env) ||
+			dirty.test(rsx::draw_state_t::group::blend) ||
+			dirty.test(rsx::draw_state_t::group::fragment_program))
+		{
+			fragment = frame.constants.alloc_fragment_context();
+			if (!fragment)
+			{
+				note_draw_dropped("draw-constants");
+				return;
+			}
+
+			RSX(m_ctx)->GRAPH_frontend().fill_fragment_state_buffer(fragment, m_ctx->program.fragment_program);
+
+			frame.fragment_context_index = frame.constants.fragment_context_index();
+			frame.fragment_context_ring = frame.constants.fragment_context_address();
+			frame.fragment_context_ctrl = fragment_ctrl;
+			frame.fragment_context_valid = true;
+			dirty.clear(rsx::draw_state_t::group::fragment_env);
+		}
+
+		// The referenced mask selects the units `write_to` fills, so a program
+		// change that moves the mask also invalidates the block.
+		const u32 sampler_mask = m_ctx->program.fp_metadata.referenced_textures_mask;
+		sampler_info* sampler = nullptr;
+		if (!frame.sampler_info_valid ||
+			frame.sampler_info_ring != frame.constants.sampler_info_address() ||
+			frame.sampler_info_mask != sampler_mask ||
+			dirty.test(rsx::draw_state_t::group::fragment_texture_env))
+		{
+			sampler = frame.constants.alloc_sampler_info();
+			if (!sampler)
+			{
+				note_draw_dropped("draw-constants");
+				return;
+			}
+
+			m_ctx->program.fragment_program.texture_params.write_to(sampler, sampler_mask);
+
+			// A border colour Metal cannot express in a sampler travels with the unit's
+			// texture parameters and the shader returns it (T11).  The clamp fields are
+			// free here because a clamped coordinate transform took the hardware path.
+			for (u32 i = 0, refs = sampler_mask; refs; refs >>= 1, ++i)
+			{
+				if (!(refs & 1))
+				{
+					continue;
+				}
+
+				const sampler_state border = capture_fragment_sampler(*m_ctx->register_state, static_cast<u8>(i));
+				if (!border.border_axis_mask)
+				{
+					continue;
+				}
+
+				if (m_fs_sampler_descriptors[i] && m_fs_sampler_descriptors[i]->texcoord_xform.clamp)
+				{
+					continue;
+				}
+
+				sampler[i].clamp_min[0] = border.border_value.r;
+				sampler[i].clamp_min[1] = border.border_value.g;
+				sampler[i].clamp_max[0] = border.border_value.b;
+				sampler[i].clamp_max[1] = border.border_value.a;
+				sampler[i].control |= border.border_axis_mask;
+			}
+
+			frame.sampler_info_index = frame.constants.sampler_info_index();
+			frame.sampler_info_ring = frame.constants.sampler_info_address();
+			frame.sampler_info_mask = sampler_mask;
+			frame.sampler_info_valid = true;
+			dirty.clear(rsx::draw_state_t::group::fragment_texture_env);
+		}
 
 		// The block beside the pattern carries the two pieces of rasteriser state
 		// Metal has no pipeline field for (MTLConstants.h): the depth-bounds range
 		// and the guest sample mask.  The capture reports [0,1] whenever the guest
 		// test is off, so the shader compare always passes then.
+		const bool emulate_depth_range = !!(fragment_ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
+		const depth_bounds bounds = capture_depth_bounds(m_ctx->draw_state.depth_stencil, emulate_depth_range);
+		// The mask is only meaningful on a multisampled target, and the
+		// program-key rewrite in prepare applies the same gate (R3-13).
+		const bool sample_mask_emulation =
+			m_ctx->draw_state.multisample.msaa_enabled &&
+			m_ctx->fb.layout.aa_mode != rsx::surface_antialiasing::center_1_sample &&
+			m_ctx->draw_state.multisample.sample_mask != 0xFFFF;
+		const u32 sample_mask = sample_mask_emulation ? m_ctx->draw_state.multisample.sample_mask : 0xFFFFu;
+
+		vec4_block* stipple = nullptr;
+		if (!frame.stipple_valid ||
+			frame.stipple_ring != frame.constants.stipple_address() ||
+			frame.stipple_bounds_min != bounds.min ||
+			frame.stipple_bounds_max != bounds.max ||
+			frame.stipple_sample_mask != sample_mask ||
+			dirty.test(rsx::draw_state_t::group::stipple))
 		{
-			const bool emulate_depth_range = !!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
-			const depth_bounds bounds = capture_depth_bounds(m_ctx->draw_state.depth_stencil, emulate_depth_range);
-			// The mask is only meaningful on a multisampled target, and the
-			// program-key rewrite in prepare applies the same gate (R3-13).
-			const bool sample_mask_emulation =
-				m_ctx->draw_state.multisample.msaa_enabled &&
-				m_ctx->fb.layout.aa_mode != rsx::surface_antialiasing::center_1_sample &&
-				m_ctx->draw_state.multisample.sample_mask != 0xFFFF;
+			stipple = frame.constants.alloc_stipple();
+			if (!stipple)
+			{
+				note_draw_dropped("draw-constants");
+				return;
+			}
+
+			std::memcpy(stipple, m_ctx->register_state->polygon_stipple_pattern(), stipple_pattern_block_count * sizeof(vec4_block));
 
 			vec4_block& rasteriser_state = stipple[stipple_pattern_block_count];
 			rasteriser_state.v[0] = bounds.min;
 			rasteriser_state.v[1] = bounds.max;
-			rasteriser_state.v[2] = std::bit_cast<f32>(static_cast<u32>(
-				sample_mask_emulation ? m_ctx->draw_state.multisample.sample_mask : 0xFFFFu));
+			rasteriser_state.v[2] = std::bit_cast<f32>(sample_mask);
 			rasteriser_state.v[3] = 0.0f;
+
+			frame.stipple_index = frame.constants.stipple_index();
+			frame.stipple_ring = frame.constants.stipple_address();
+			frame.stipple_bounds_min = bounds.min;
+			frame.stipple_bounds_max = bounds.max;
+			frame.stipple_sample_mask = sample_mask;
+			frame.stipple_valid = true;
+			dirty.clear(rsx::draw_state_t::group::stipple);
 		}
-
-		// The transform constants.  The full 468-vec4 file is re-uploaded only when
-		// the shared state flag says the file changed
-		// (Core/RSXDriverState.h:15).  The shader reads the compacted file, so the
-		// upload applies the program's relocation table (GLGSRender.cpp:1159-1171).
-		// The captured file is the one this subdraw's dependencies produced; the live
-		// registers hold the clause's last subdraw by now.  Without a capture the
-		// registers are still this subdraw's, because no later decode has run.
-		if (!prepared.transform_constants.empty() ||
-			!frame.transform_constants_valid ||
-			frame.transform_constants_ring != frame.constants.vertex_constants_address() ||
-			m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::transform_constants))
-		{
-			vec4_block* block = frame.constants.alloc_transform_constants();
-			if (!block)
-			{
-				note_draw_dropped("transform-constants");
-				return;
-			}
-
-			const std::span<const u16> reloc_table = (frame.compiled_vertex && !frame.compiled_vertex->has_indexed_constants)
-				? std::span<const u16>(frame.compiled_vertex->constant_ids)
-				: std::span<const u16>{};
-
-			if (!prepared.transform_constants.empty())
-			{
-				rsx::draw_command_processor::fill_vertex_program_constants_data(prepared.transform_constants.data(), block, reloc_table);
-			}
-			else
-			{
-				RSX(m_ctx)->GRAPH_frontend().fill_vertex_program_constants_data(block, reloc_table);
-			}
-			frame.transform_constants_index = frame.constants.transform_constants_index();
-			frame.transform_constants_ring = frame.constants.vertex_constants_address();
-			frame.transform_constants_valid = true;
-			m_ctx->draw_state.dirty.clear(rsx::draw_state_t::group::transform_constants);
 
 #if MTL_DEBUG_LOGS
-			// TODO(excise): level 5; the transform constants of a bounded prefix.
-			if (diagnostic_trace)
-			{
-				MTL_NOTE(5, "Metal 4: transform constants, index %u, reloc %u, vp base 0x%x, [0] %.4f %.4f %.4f %.4f [1] %.4f %.4f %.4f %.4f [2] %.4f %.4f %.4f %.4f [3] %.4f %.4f %.4f %.4f",
-					frame.transform_constants_index, static_cast<u32>(reloc_table.size()), m_ctx->program.vertex_program.base_address,
-					static_cast<f64>(block[0].v[0]), static_cast<f64>(block[0].v[1]), static_cast<f64>(block[0].v[2]), static_cast<f64>(block[0].v[3]),
-					static_cast<f64>(block[1].v[0]), static_cast<f64>(block[1].v[1]), static_cast<f64>(block[1].v[2]), static_cast<f64>(block[1].v[3]),
-					static_cast<f64>(block[2].v[0]), static_cast<f64>(block[2].v[1]), static_cast<f64>(block[2].v[2]), static_cast<f64>(block[2].v[3]),
-					static_cast<f64>(block[3].v[0]), static_cast<f64>(block[3].v[1]), static_cast<f64>(block[3].v[2]), static_cast<f64>(block[3].v[3]));
-			}
-#endif // MTL_DEBUG_LOGS
+		// The traces below read the blocks by index; the pointers above are only
+		// set when a block was written this draw.
+		if (!context)
+		{
+			context = frame.constants.vertex_context_block(frame.vertex_context_index);
 		}
+		if (!fragment)
+		{
+			fragment = frame.constants.fragment_context_block(frame.fragment_context_index);
+		}
+		if (!sampler)
+		{
+			sampler = frame.constants.sampler_info_block(frame.sampler_info_index);
+		}
+		if (!stipple)
+		{
+			stipple = frame.constants.stipple_block(frame.stipple_index);
+		}
+#endif // MTL_DEBUG_LOGS
 
+		// QW3/P-2: the transform constants were uploaded by the prepare phase,
+		// while this subdraw's registers were still live, and the block index
+		// travels with the subdraw.  The ring address is bound below because a
+		// later subdraw may have grown the ring since.
 		params->vertex_base_index = input.index_rebase ? input.min_index : 0;
 		params->vertex_index_offset = input.vertex_index_offset;
 		params->draw_id = 0;
-		params->xform_constants_offset = frame.transform_constants_index;
-		params->vs_context_offset = frame.constants.vertex_context_index();
-		params->fs_context_offset = frame.constants.fragment_context_index();
-		params->fs_texture_base_index = frame.constants.sampler_info_index();
-		params->fs_stipple_pattern_offset = frame.constants.stipple_index();
+		params->xform_constants_offset = prepared.transform_constants_index;
+		params->vs_context_offset = frame.vertex_context_index;
+		params->fs_context_offset = frame.fragment_context_index;
+		params->fs_texture_base_index = frame.sampler_info_index;
+		params->fs_stipple_pattern_offset = frame.stipple_index;
 		params->reserved = 0;
+
+#if MTL_DEBUG_LOGS
+		// TODO(excise): level 5; the transform constants of a bounded prefix.  The
+		// block lives in this subdraw's ring, which may be a retired buffer by
+		// now, so the values are printed only while the current ring owns it.
+		if (diagnostic_trace && prepared.transform_constants_ring == frame.constants.vertex_constants_address())
+		{
+			const vec4_block* block = frame.constants.transform_constants_data() + prepared.transform_constants_index;
+			const u32 reloc_count = (frame.compiled_vertex && !frame.compiled_vertex->has_indexed_constants)
+				? static_cast<u32>(frame.compiled_vertex->constant_ids.size())
+				: 0u;
+
+			MTL_NOTE(5, "Metal 4: transform constants, index %u, reloc %u, vp base 0x%x, [0] %.4f %.4f %.4f %.4f [1] %.4f %.4f %.4f %.4f [2] %.4f %.4f %.4f %.4f [3] %.4f %.4f %.4f %.4f",
+				prepared.transform_constants_index, reloc_count, m_ctx->program.vertex_program.base_address,
+				static_cast<f64>(block[0].v[0]), static_cast<f64>(block[0].v[1]), static_cast<f64>(block[0].v[2]), static_cast<f64>(block[0].v[3]),
+				static_cast<f64>(block[1].v[0]), static_cast<f64>(block[1].v[1]), static_cast<f64>(block[1].v[2]), static_cast<f64>(block[1].v[3]),
+				static_cast<f64>(block[2].v[0]), static_cast<f64>(block[2].v[1]), static_cast<f64>(block[2].v[2]), static_cast<f64>(block[2].v[3]),
+				static_cast<f64>(block[3].v[0]), static_cast<f64>(block[3].v[1]), static_cast<f64>(block[3].v[2]), static_cast<f64>(block[3].v[3]));
+		}
+#endif // MTL_DEBUG_LOGS
 
 		// The fragment literals, when the program has any
 		// (ProgramStateCache.h:141).  The relocation table is the compiled
@@ -2010,7 +2101,9 @@ namespace mtl
 		// own block (HLD-05 §3.5).
 		argument_binds binds;
 		binds.vertex_context = frame.constants.vertex_context_address();
-		binds.vertex_constants = frame.constants.vertex_constants_address();
+		// QW3/P-2: the ring this subdraw's transform block lives in, which is not
+		// necessarily the clause's last one if a later subdraw grew it (R3-3).
+		binds.vertex_constants = prepared.transform_constants_ring;
 		// The rings may have grown since this subdraw was staged.  Bind the buffer
 		// this subdraw's offsets were reserved in, not the clause's last one (R3-3).
 		binds.vertex_persistent_stream = MTL::ResourceID{ prepared.persistent_stream_id };
@@ -2262,8 +2355,23 @@ namespace mtl
 			}
 			// EXCISE-END encoder-provenance-check
 
-			encoder->setArgumentTable(vertex_argument_table, MTL::RenderStageVertex);
-			encoder->setArgumentTable(fragment_argument_table, MTL::RenderStageFragment);
+			// QW4/P-4: Metal 4 captures a table's contents when the draw is
+			// encoded, not at setArgumentTable, so the same table on the same
+			// encoder does not need naming again.  A re-entered slot with fresh
+			// tables changes the pointer, and a new encoder changes the latch.
+			if (frame.table_encoder != encoder || frame.last_vertex_table != vertex_argument_table)
+			{
+				encoder->setArgumentTable(vertex_argument_table, MTL::RenderStageVertex);
+				frame.last_vertex_table = vertex_argument_table;
+			}
+
+			if (frame.table_encoder != encoder || frame.last_fragment_table != fragment_argument_table)
+			{
+				encoder->setArgumentTable(fragment_argument_table, MTL::RenderStageFragment);
+				frame.last_fragment_table = fragment_argument_table;
+			}
+
+			frame.table_encoder = encoder;
 		}
 
 		// TODO(excise): level 2; the argument-table bind stream.  A bind runs once per

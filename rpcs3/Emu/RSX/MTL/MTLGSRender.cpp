@@ -775,6 +775,13 @@ namespace mtl
 		m_frame_resources->interpreter_fragment_blocks.clear();
 		m_frame_resources->transform_constants_valid = false;
 		m_frame_resources->fragment_constants_valid = false;
+		// QW2/P-1: the rings restarted, so a latched index no longer names a block
+		// this frame wrote.
+		m_frame_resources->vertex_context_valid = false;
+		m_frame_resources->fragment_context_valid = false;
+		m_frame_resources->sampler_info_valid = false;
+		m_frame_resources->stipple_valid = false;
+		m_frame_resources->fragment_sampler_valid.fill(false);
 		m_frame_open = true;
 
 		// A rotation happens only here: the frame boundary is the one point where
@@ -844,28 +851,11 @@ namespace mtl
 
 		open_frame();
 
-		// N14: the core calls this hook even when the layout did not change, and a
-		// blit into a bound target can set require_unresolve without changing the
-		// registers.  The flag test therefore runs on every draw, before the pass
-		// opens, not only on a rebind (VKDraw.cpp:1334-1341).
-		if (m_frame_resources->attachments.valid())
-		{
-			for (u32 index = 0; index < m_frame_resources->attachments.color_count(); ++index)
-			{
-				if (surface* color = m_frame_resources->attachments.color(index))
-				{
-					color->write_barrier(m_frame_resources->recorder);
-				}
-			}
-
-			if (surface* depth = m_frame_resources->attachments.depth())
-			{
-				depth->write_barrier(m_frame_resources->recorder);
-			}
-		}
-
-		// The core calls this hook even when the layout did not change, so the bound
-		// set is still current and must not be rebuilt (RSXGraphEngine.cpp:827-839).
+		// N14/P-16: the core calls this hook even when the layout did not change,
+		// and a blit into a bound target can set require_unresolve without changing
+		// the registers.  end_draw tests that flag on every draw before the pass
+		// opens; this hook owns the barriers for the surfaces the bind below just
+		// loaded, and returns early when the bound set is still current.
 		if (layout.ignore_change && m_frame_resources->attachments.valid())
 		{
 			return true;
@@ -1197,7 +1187,38 @@ namespace mtl
 
 		framebuffer& attachments = m_frame_resources->attachments;
 
-		if (clear.scissor_covers_surface && (!write_color || clear.color_mask_full) && !partial_stencil)
+		// P-15: the bind-time reference barrier no longer initialises content, so
+		// a clear that does not define an attachment's whole surface initialises
+		// it here.  A whole-attachment clear is a load action and defines every
+		// attachment it names; a scissored fill leaves the area outside the
+		// scissor in place, and a mixed clear loads the attachment it does not
+		// name.  This mirrors VKGSRender.cpp:1602-1658.
+		const bool whole_attachment =
+			clear.scissor_covers_surface && (!write_color || clear.color_mask_full) && !partial_stencil;
+
+		const bool clear_color_fast = whole_attachment && write_color;
+		const bool clear_depth_fast = whole_attachment && write_depth;
+
+		if (!clear_color_fast)
+		{
+			for (u32 index = 0; index < attachments.color_count(); ++index)
+			{
+				if (mtl::surface* color = attachments.color(index))
+				{
+					color->write_barrier(m_frame_resources->recorder);
+				}
+			}
+		}
+
+		if (!clear_depth_fast)
+		{
+			if (mtl::surface* depth = attachments.depth())
+			{
+				depth->write_barrier(m_frame_resources->recorder);
+			}
+		}
+
+		if (whole_attachment)
 		{
 			// TODO(excise): level 2; which clear path ran.  The whole-attachment
 			// clear is a load action; the other path is a scissored fill.
@@ -1413,30 +1434,49 @@ namespace mtl
 			// sampler object.
 			texture* image = frame.textures.resolve_texture_image(frame.recorder, descriptor, deferred);
 
-			// A clamped coordinate transform already keeps the coordinate inside
-			// the subresource, so the hardware border is never reached and the
-			// clamp fields carry the region, not a border colour (T11).
-			sampler_state sampler_capture = capture_fragment_sampler(
-				*m_ctx->register_state, static_cast<u8>(i), &descriptor->format_ex);
-			if (descriptor->texcoord_xform.clamp)
+			// QW6/P-7: a unit that was not uploaded again samples the same
+			// registers through the same format, so its resolved sampler is
+			// reused instead of re-capturing and looking it up per draw.
+			MTL::SamplerState* sampler_object = nullptr;
+
+			if (image)
 			{
-				sampler_capture.border_axis_mask = 0;
+				if (!resampled && frame.fragment_sampler_valid[i])
+				{
+					sampler_object = frame.fragment_sampler_states[i];
+				}
+				else
+				{
+					// A clamped coordinate transform already keeps the coordinate
+					// inside the subresource, so the hardware border is never reached
+					// and the clamp fields carry the region, not a border colour (T11).
+					sampler_state sampler_capture = capture_fragment_sampler(
+						*m_ctx->register_state, static_cast<u8>(i), &descriptor->format_ex);
+					if (descriptor->texcoord_xform.clamp)
+					{
+						sampler_capture.border_axis_mask = 0;
+					}
+
+					// L26: the guest mip count describes a chain the host did not
+					// build.  A source that is not an ordinary shader read - a render
+					// target read back as a texture, or the temporary a deferred
+					// request resolves into - is one level, so the LOD range and the
+					// bias are zeroed instead of clamped to a chain that does not
+					// exist (VKDraw.cpp:482-518).
+					if (descriptor->upload_context != rsx::texture_upload_context::shader_read)
+					{
+						sampler_capture.min_lod = 0.0f;
+						sampler_capture.max_lod = 0.0f;
+						sampler_capture.lod_bias = 0.0f;
+					}
+
+					sampler_object = frame.samplers.get(sampler_capture);
+					frame.fragment_sampler_states[i] = sampler_object;
+					frame.fragment_sampler_valid[i] = true;
+				}
 			}
 
-			// L26: the guest mip count describes a chain the host did not build.
-			// A source that is not an ordinary shader read - a render target read
-			// back as a texture, or the temporary a deferred request resolves into
-			// - is one level, so the LOD range and the bias are zeroed instead of
-			// clamped to a chain that does not exist (VKDraw.cpp:482-518).
-			if (descriptor->upload_context != rsx::texture_upload_context::shader_read)
-			{
-				sampler_capture.min_lod = 0.0f;
-				sampler_capture.max_lod = 0.0f;
-				sampler_capture.lod_bias = 0.0f;
-			}
-
-			frame.fragment_textures[i] = texture_cache::make_texture_bind(
-				image, image ? frame.samplers.get(sampler_capture) : nullptr);
+			frame.fragment_textures[i] = texture_cache::make_texture_bind(image, sampler_object);
 
 #if MTL_DEBUG_LOGS
 			// TODO(excise): level 5; the feedback witness.  The shared cache sets

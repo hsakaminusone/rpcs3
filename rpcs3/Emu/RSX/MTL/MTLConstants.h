@@ -238,6 +238,10 @@ namespace mtl
 		bool valid() const { return m_buffer != nullptr; }
 		MTL::GPUAddress address() const { return m_buffer ? m_buffer->gpuAddress() : 0; }
 
+		// The block a previously returned index names, for a caller that latched
+		// the index instead of the pointer (QW2/P-1).
+		T* at(u32 index) { return m_buffer ? static_cast<T*>(m_buffer->contents()) + index : nullptr; }
+
 		// TODO(excise): whole-unit; level 5; the raw ring, so a screenshot can record the exact
 		// bytes the GPU read for the frame it photographed.  `used` is in elements.
 		const void* data() const { return m_buffer ? m_buffer->contents() : nullptr; }
@@ -559,6 +563,12 @@ namespace mtl
 		u32 fragment_context_index() const { return m_sets[m_slot].fragment_context.index(); }
 		u32 sampler_info_index() const { return m_sets[m_slot].sampler_info.index(); }
 		u32 stipple_index() const { return m_sets[m_slot].stipple.index(); }
+
+		// The latched blocks of a draw whose state group did not change (QW2/P-1).
+		vertex_context* vertex_context_block(u32 index) { return m_sets[m_slot].vertex_context.at(index); }
+		fragment_context* fragment_context_block(u32 index) { return m_sets[m_slot].fragment_context.at(index); }
+		sampler_info* sampler_info_block(u32 index) { return m_sets[m_slot].sampler_info.at(index); }
+		vec4_block* stipple_block(u32 index) { return m_sets[m_slot].stipple.at(index); }
 		// TODO(excise): whole-unit; level 5; only the per-draw capture record prints it.
 		u32 blend_values_index() const { return m_sets[m_slot].blend_values.index(); }
 		u32 fragment_constants_index() const { return m_sets[m_slot].fragment_constants.index(); }

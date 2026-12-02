@@ -74,6 +74,11 @@ namespace mtl
 		depth_stencil_state depth_stencil{};
 	};
 
+	// The per-draw encoder state.  Two captures are equal when every field the
+	// encoder setters consume is equal, so the draw path can skip the setters the
+	// previous draw already applied to the same encoder (QW4/P-3).
+	bool operator==(const encoder_state& a, const encoder_state& b);
+
 	// Capture the per-draw encoder state from the core-decoded draw state.  It
 	// composes the latches in MTLRasterState, MTLDepthStencil and MTLBlendState; it
 	// does not re-read the register file.  `emulate_depth_range` is the draw's
@@ -83,8 +88,11 @@ namespace mtl
 
 	// Apply the state to the open encoder.  The scissor is the caller's: it comes
 	// from graph_engine::resolve_scissor, which owns the viewport-rect intersection,
-	// the window clamp and the invalid case (MTLRasterState.h).
-	void apply_encoder_state(MTL4::RenderCommandEncoder* encoder, const encoder_state& state, const MTL::ScissorRect& scissor, depth_stencil_cache& depth_cache);
+	// the window clamp and the invalid case (MTLRasterState.h).  `previous` is the
+	// state the same encoder already carries; when it is non-null only the changed
+	// fields are re-applied (QW4/P-3).
+	void apply_encoder_state(MTL4::RenderCommandEncoder* encoder, const encoder_state& state, const MTL::ScissorRect& scissor, depth_stencil_cache& depth_cache,
+		const encoder_state* previous = nullptr, const MTL::ScissorRect* previous_scissor = nullptr);
 }
 
 #endif // RSX_ENABLE_METAL4

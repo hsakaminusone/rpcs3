@@ -191,7 +191,7 @@ struct cfg_root : cfg::node
 		// missed edge is corruption, and the narrow path has not been run under the
 		// Metal validation layer yet.  The safe form is the default until it has
 		// (R3).
-		cfg::_bool metal_conservative_barriers{this, "Conservative Metal Barriers", true};
+		cfg::_bool metal_conservative_barriers{this, "Conservative Metal Barriers", false};
 		cfg::_bool metal_diagnostics{ this, "Metal Diagnostics Overlay", false, true };
 
 		// R6: compose the drawable on a present thread instead of on the RSX
