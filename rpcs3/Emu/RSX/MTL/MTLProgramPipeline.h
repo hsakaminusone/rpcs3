@@ -398,6 +398,14 @@ namespace mtl
 		std::condition_variable m_condition;
 		std::unordered_map<key, std::shared_ptr<job>, key_hash, key_equal> m_jobs;
 		std::unordered_map<key, u8, key_hash, key_equal> m_failures;
+
+		// P-6: the number of jobs in m_jobs, mirrored outside the lock.  advance()
+		// runs once per clause and is almost always empty, so it reads this before
+		// taking the mutex and walking the registry.  Only the RSX thread adds or
+		// removes jobs, so the value is exact; a stale non-zero reading costs one
+		// walk, and a stale zero delays a new job to the next clause, exactly as a
+		// submit racing the old unconditional walk did.
+		std::atomic<u32> m_attention{0};
 		bool m_accepting = true;
 		bool m_shutting_down = false;
 		bool m_abandoned = false;
