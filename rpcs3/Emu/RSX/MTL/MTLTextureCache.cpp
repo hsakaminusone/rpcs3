@@ -146,7 +146,9 @@ namespace mtl
 			.alignment = 4
 		};
 
-		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute();
+		// MR1: this command writes only `dst`, so a batch of uploads to different
+		// textures does not need the intra-encoder edge between them.
+		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(dst->value());
 		if (!encoder)
 		{
 			return;
@@ -232,8 +234,10 @@ namespace mtl
 			return;
 		}
 
-		MTL::Buffer* staging = cmd.resources().new_buffer(total_size, MTL::StorageModeShared);
-		if (!staging)
+		// MR2: one block from the slot's upload ring, not a fresh buffer per
+		// upload.  The block lives until the slot is recycled.
+		const command_recorder::upload_allocation staging = cmd.alloc_upload(total_size);
+		if (!staging.data)
 		{
 			// A failed allocation skips the upload rather than faulting: the
 			// destination keeps what it held, which is what the clear path does.
@@ -242,11 +246,10 @@ namespace mtl
 			return;
 		}
 
-		u8* const staging_base = static_cast<u8*>(staging->contents());
+		u8* const staging_base = static_cast<u8*>(staging.data);
 		if (!staging_base)
 		{
 			rsx_log.error("Metal 4: the upload staging buffer has no CPU address");
-			cmd.resources().defer_release(staging);
 			return;
 		}
 
@@ -467,27 +470,25 @@ namespace mtl
 			{
 				const u32 plane_pitch = layout.width_in_texel * 4;
 				const u32 plane_rows = layout.height_in_texel * layout.depth;
-				MTL::Buffer* plane = cmd.resources().new_buffer(plane_pitch * plane_rows, MTL::StorageModeShared);
-				if (!plane)
+				const command_recorder::upload_allocation plane =
+					cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows);
+				if (!plane.data)
 				{
-					// A failed allocation skips the remaining uploads rather than faulting on
-					// plane->contents().  The shared staging still has to be returned.
+					// A failed allocation skips the remaining uploads rather than
+					// faulting on a null CPU address.
 					rsx_log.error("Metal 4: the %llu byte depth upload plane buffer could not be created",
 						static_cast<unsigned long long>(plane_pitch) * plane_rows);
-					cmd.resources().defer_release(staging);
 					return;
 				}
 
-				decode_depth_plane(plane->contents(), staging_data,
+				decode_depth_plane(plane.data, staging_data,
 					layout.width_in_texel, plane_rows, span.row_pitch,
 					rsx::get_format_block_size_in_bytes(gcm_format), depth_format, source_order::host_native);
 
-				encoder->copyFromBuffer(plane, 0, plane_pitch, plane_pitch * layout.height_in_texel,
+				encoder->copyFromBuffer(plane.buffer, plane.offset, plane_pitch, plane_pitch * layout.height_in_texel,
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
 					dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z),
 					get_depth_plane_option(dst->value()->pixelFormat(), false));
-
-				cmd.resources().defer_release(plane);
 
 				if (rsx::is_depth_stencil_format(depth_format))
 				{
@@ -497,21 +498,19 @@ namespace mtl
 					// whatever its allocation held, which a later blit or read-back
 					// would expose.
 					const u32 stencil_pitch = utils::align<u32>(layout.width_in_texel, 4);
-					MTL::Buffer* stencil = cmd.resources().new_buffer(
-						static_cast<u64>(stencil_pitch) * plane_rows, MTL::StorageModeShared);
+					const command_recorder::upload_allocation stencil =
+						cmd.alloc_upload(static_cast<u64>(stencil_pitch) * plane_rows);
 
-					if (stencil)
+					if (stencil.data)
 					{
-						decode_stencil_plane(stencil->contents(), staging_data,
+						decode_stencil_plane(stencil.data, staging_data,
 							layout.width_in_texel, plane_rows, span.row_pitch,
 							rsx::get_format_block_size_in_bytes(gcm_format), stencil_pitch, source_order::host_native);
 
-						encoder->copyFromBuffer(stencil, 0, stencil_pitch, stencil_pitch * layout.height_in_texel,
+						encoder->copyFromBuffer(stencil.buffer, stencil.offset, stencil_pitch, stencil_pitch * layout.height_in_texel,
 							MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
 							dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z),
 							get_depth_plane_option(dst->value()->pixelFormat(), true));
-
-						cmd.resources().defer_release(stencil);
 					}
 					else
 					{
@@ -522,13 +521,12 @@ namespace mtl
 			}
 			else
 			{
-				encoder->copyFromBuffer(staging, span.offset, span.row_pitch, span.row_pitch * span.image_rows,
+				encoder->copyFromBuffer(staging.buffer, staging.offset + span.offset,
+					span.row_pitch, span.row_pitch * span.image_rows,
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
 					dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z));
 			}
 		}
-
-		cmd.resources().defer_release(staging);
 	}
 
 	void texture_cache::clear_texture(command_recorder& cmd, const texture* image, u32 gcm_format, u8 first_level, u8 level_count, u32 fill_word) const
@@ -553,7 +551,9 @@ namespace mtl
 		const u32 base_height = static_cast<u32>(image->value()->height());
 		const u32 base_depth = (type == MTL::TextureType3D) ? static_cast<u32>(image->value()->depth()) : 1u;
 
-		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute();
+		// MR1: the clear writes only `image`; consecutive clears of different
+		// images are disjoint.
+		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(image->value());
 		if (!encoder)
 		{
 			return;
@@ -580,17 +580,15 @@ namespace mtl
 			const u64 size = static_cast<u64>(extent.row_bytes) * extent.rows * extent.depth;
 
 			// A shared buffer's contents are undefined too, so the fill is
-			// explicit rather than an assumption about the allocator.
-			MTL::Buffer* staging = cmd.resources().new_buffer(size, MTL::StorageModeShared);
-			if (!staging)
+			// explicit rather than an assumption about the allocator.  MR2: the
+			// block comes from the slot's upload ring.
+			const command_recorder::upload_allocation staging = cmd.alloc_upload(size, 4);
+			if (!staging.data)
 			{
 				return;
 			}
 
-			if (void* bytes = staging->contents())
-			{
-				fill_staging_words(bytes, size, fill_word);
-			}
+			fill_staging_words(staging.data, size, fill_word);
 
 			// A cube keeps its six faces in the slice dimension.  A 3-D volume
 			// carries its depth in the copy size.  Only the cube repeats the copy.
@@ -598,12 +596,10 @@ namespace mtl
 
 			for (u32 slice = 0; slice < slices; ++slice)
 			{
-				encoder->copyFromBuffer(staging, 0, extent.row_bytes, extent.row_bytes * extent.rows,
+				encoder->copyFromBuffer(staging.buffer, staging.offset, extent.row_bytes, extent.row_bytes * extent.rows,
 					MTL::Size::Make(extent.width, extent.height, extent.depth),
 					image->value(), slice, level, MTL::Origin::Make(0, 0, 0));
 			}
-
-			cmd.resources().defer_release(staging);
 		}
 
 		// The reused image may hold tile content of the pass that wrote it, and the copies above are blits:
@@ -873,9 +869,10 @@ namespace mtl
 			const u32 bpp = rsx::get_format_block_size_in_bytes(gcm_format);
 			const u32 plane_pitch = transfer_width * 4;
 			const u32 plane_rows = transfer_height;
-			MTL::Buffer* plane = cmd.resources().new_buffer(static_cast<u64>(plane_pitch) * plane_rows, MTL::StorageModeShared);
+			const command_recorder::upload_allocation plane =
+				cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows, 4);
 
-			if (!plane)
+			if (!plane.data)
 			{
 				rsx_log.error("Metal 4: the depth read-back staging buffer could not be created");
 				return;
@@ -884,26 +881,25 @@ namespace mtl
 			encoder->copyFromTexture(source, 0, 0,
 				MTL::Origin::Make(transfer_x, transfer_y, 0),
 				MTL::Size::Make(transfer_width, transfer_height, 1),
-				plane, 0, plane_pitch, plane_pitch * plane_rows,
+				plane.buffer, plane.offset, plane_pitch, plane_pitch * plane_rows,
 				get_depth_plane_option(format, false));
 
-			MTL::Buffer* stencil = nullptr;
 			const u32 stencil_pitch = (transfer_width + 3u) & ~3u;
 			const bool combined = rsx::is_depth_stencil_format(depth_format);
+			command_recorder::upload_allocation stencil{};
 			if (combined)
 			{
-				stencil = cmd.resources().new_buffer(static_cast<u64>(stencil_pitch) * plane_rows, MTL::StorageModeShared);
-				if (!stencil)
+				stencil = cmd.alloc_upload(static_cast<u64>(stencil_pitch) * plane_rows, 4);
+				if (!stencil.data)
 				{
 					rsx_log.error("Metal 4: the stencil read-back staging buffer could not be created");
-					cmd.resources().defer_release(plane);
 					return;
 				}
 
 				encoder->copyFromTexture(source, 0, 0,
 					MTL::Origin::Make(transfer_x, transfer_y, 0),
 					MTL::Size::Make(transfer_width, transfer_height, 1),
-					stencil, 0, stencil_pitch, stencil_pitch * plane_rows,
+					stencil.buffer, stencil.offset, stencil_pitch, stencil_pitch * plane_rows,
 					get_depth_plane_option(format, true));
 			}
 
@@ -911,14 +907,8 @@ namespace mtl
 			m_readback_cmd = nullptr;
 
 			encode_depth_plane(static_cast<u8*>(m_staging->value()->contents()) + dst_offset,
-				plane->contents(), transfer_width, transfer_height, rsx_pitch, bpp, depth_format,
-				stencil ? stencil->contents() : nullptr, stencil ? stencil_pitch : 0);
-
-			cmd.resources().defer_release(plane);
-			if (stencil)
-			{
-				cmd.resources().defer_release(stencil);
-			}
+				plane.data, transfer_width, transfer_height, rsx_pitch, bpp, depth_format,
+				stencil.data, stencil.data ? stencil_pitch : 0);
 
 			// TODO(excise): level 1; running total.
 			MTL_PERF_COUNT(1, "texture/readback bytes", static_cast<u64>(rsx_pitch) * transfer_height);
@@ -942,9 +932,10 @@ namespace mtl
 				{
 					const u32 plane_pitch = transfer_width * 2;
 					const u32 plane_rows = transfer_height;
-					MTL::Buffer* plane = cmd.resources().new_buffer(static_cast<u64>(plane_pitch) * plane_rows, MTL::StorageModeShared);
+					const command_recorder::upload_allocation plane =
+						cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows, 4);
 
-					if (!plane)
+					if (!plane.data)
 					{
 						rsx_log.error("Metal 4: the packed colour read-back staging buffer could not be created");
 						return;
@@ -953,15 +944,13 @@ namespace mtl
 					encoder->copyFromTexture(source, 0, 0,
 						MTL::Origin::Make(transfer_x, transfer_y, 0),
 						MTL::Size::Make(transfer_width, transfer_height, 1),
-						plane, 0, plane_pitch, plane_pitch * plane_rows);
+						plane.buffer, plane.offset, plane_pitch, plane_pitch * plane_rows);
 
 					cmd.flush_for_readback();
 					m_readback_cmd = nullptr;
 
 					encode_packed16_plane(static_cast<u8*>(m_staging->value()->contents()) + dst_offset,
-						plane->contents(), transfer_width, transfer_height, rsx_pitch, color_format);
-
-					cmd.resources().defer_release(plane);
+						plane.data, transfer_width, transfer_height, rsx_pitch, color_format);
 
 					// TODO(excise): level 1; running total.
 					MTL_PERF_COUNT(1, "texture/readback bytes", static_cast<u64>(rsx_pitch) * transfer_height);
@@ -987,9 +976,10 @@ namespace mtl
 		{
 			const u32 plane_pitch = transfer_width * 4;
 			const u32 plane_rows = transfer_height;
-			MTL::Buffer* plane = cmd.resources().new_buffer(static_cast<u64>(plane_pitch) * plane_rows, MTL::StorageModeShared);
+			const command_recorder::upload_allocation plane =
+				cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows, 4);
 
-			if (!plane)
+			if (!plane.data)
 			{
 				rsx_log.error("Metal 4: the r6g5b5 read-back staging buffer could not be created");
 				return;
@@ -998,15 +988,13 @@ namespace mtl
 			encoder->copyFromTexture(source, 0, 0,
 				MTL::Origin::Make(transfer_x, transfer_y, 0),
 				MTL::Size::Make(transfer_width, transfer_height, 1),
-				plane, 0, plane_pitch, plane_pitch * plane_rows);
+				plane.buffer, plane.offset, plane_pitch, plane_pitch * plane_rows);
 
 			cmd.flush_for_readback();
 			m_readback_cmd = nullptr;
 
 			encode_r6g5b5_plane(static_cast<u8*>(m_staging->value()->contents()) + dst_offset,
-				plane->contents(), transfer_width, transfer_height, rsx_pitch);
-
-			cmd.resources().defer_release(plane);
+				plane.data, transfer_width, transfer_height, rsx_pitch);
 
 			// TODO(excise): level 1; running total.
 			MTL_PERF_COUNT(1, "texture/readback bytes", static_cast<u64>(rsx_pitch) * transfer_height);
