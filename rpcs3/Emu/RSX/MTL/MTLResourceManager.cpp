@@ -409,13 +409,9 @@ namespace mtl
 		return m_published.count(allocation) != 0;
 	}
 
-	void resource_manager::init(const device& dev, u32 frame_count, MTL4::CommandQueue* queue)
+	void resource_manager::init(const device& dev, u32 /*frame_count*/, MTL4::CommandQueue* queue)
 	{
 		m_device = dev.dev();
-		// N27: the slot rotation is latched once, so a config reload cannot map
-		// two frames onto one slot while the other slot's GPU work is in flight.
-		m_frames_in_flight = frame_count >= 2 && frame_count <= frame_slot_count
-			? frame_count : frame_slot_count;
 		m_guest = dev.window().buffer;
 		m_supports_bc = m_device->supportsBCTextureCompression();
 
@@ -858,32 +854,44 @@ namespace mtl
 		m_residency.flush();
 	}
 
-	void resource_manager::on_frame_begin(u32 index)
+	void resource_manager::on_frame_begin(u32 /*index*/)
 	{
-		m_frame_slot = index % m_frames_in_flight;
-		m_slot_serial[m_frame_slot] = ++m_frame_serial;
+		++m_frame_serial;
 	}
 
-	bool resource_manager::is_frame_complete(u64 serial, u32 slot) const
+	void resource_manager::on_commit_complete(u64 signaled_value)
 	{
-		if (slot >= frame_slot_count)
+		m_rsx_signaled = std::max(m_rsx_signaled, signaled_value);
+	}
+
+	bool resource_manager::rsx_complete(u64 value) const
+	{
+		if (!value)
 		{
-			return false;
+			return true;
 		}
 
-		// A zero serial means the surface was invalidated before the frame clock
-		// existed (or outside a frame), so there is nothing to wait for.
-		return serial == 0 || m_slot_completed[slot] >= serial;
+		if (m_rsx_event)
+		{
+			return m_rsx_event->signaledValue() >= value;
+		}
+
+		return value <= m_rsx_signaled;
 	}
 
-	void resource_manager::on_commit_complete(u32 index)
+	bool resource_manager::present_complete(u64 value) const
 	{
-		// Must use the same mapping as on_frame_begin, or a slot with a shorter
-		// rotation would mark another slot's serial complete.
-		index %= m_frames_in_flight;
-		// begin_frame calls this before on_frame_begin, so m_slot_serial still
-		// names the frame the slot has just finished.
-		m_slot_completed[index] = m_slot_serial[index];
+		if (!value)
+		{
+			return true;
+		}
+
+		if (MTL::SharedEvent* const event = m_external_event.load(std::memory_order_acquire))
+		{
+			return event->signaledValue() >= value;
+		}
+
+		return value <= m_external_value.load(std::memory_order_acquire);
 	}
 
 	void resource_manager::check_residency(MTL::Heap* heap)
@@ -912,7 +920,7 @@ namespace mtl
 		m_spans.emplace(allocation, allocation_span{ &pool, block, offset, size });
 	}
 
-	void resource_manager::defer_release(MTL::Allocation* allocation)
+	void resource_manager::defer_release(MTL::Allocation* allocation, MTL::SharedEvent* event, u64 event_value)
 	{
 		if (!allocation)
 		{
@@ -924,7 +932,7 @@ namespace mtl
 		// first safe moment (one queue, monotone values).
 		if (m_open_commit_value)
 		{
-			m_pending_releases.push_back({ m_open_commit_value, allocation });
+			m_pending_releases.push_back({ m_open_commit_value, allocation, event, event_value });
 			return;
 		}
 
@@ -972,6 +980,11 @@ namespace mtl
 
 	void resource_manager::collect_releases(u64 signaled_value)
 	{
+		// A-3: the RSX timeline is the primary gate, and the value is remembered
+		// even when no release is queued, so a surface can be tested against it
+		// without touching the event.
+		m_rsx_signaled = std::max(m_rsx_signaled, signaled_value);
+
 		if (!signaled_value || m_pending_releases.empty())
 		{
 			return;
@@ -993,7 +1006,10 @@ namespace mtl
 		{
 			pending_release& entry = m_pending_releases[index];
 
-			if (entry.value <= signaled_value)
+			const bool rsx_done = entry.value <= signaled_value;
+			const bool present_done = !entry.event || entry.event->signaledValue() >= entry.event_value;
+
+			if (rsx_done && present_done)
 			{
 				retire(entry.allocation);
 				continue;

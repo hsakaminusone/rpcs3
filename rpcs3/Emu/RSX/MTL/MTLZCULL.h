@@ -29,7 +29,7 @@ namespace mtl
 	// holds the current encoder and calls apply, which emits the mode on it.
 	//
 	// Every call site is the RSX thread: the shared report machinery calls the five
-	// overrides and the draw path calls apply and on_slot_complete (HLD-04 §2.3).
+	// overrides and the draw path calls apply and on_frame_complete (HLD-04 §2.3).
 	// The state therefore needs no lock.
 	class zcull : public rsx::reports::occlusion_query_provider
 	{
@@ -57,25 +57,20 @@ namespace mtl
 		// It is a no-op when neither the mode nor the encoder changed.
 		void apply(MTL4::RenderCommandEncoder* encoder);
 
-		// The slot's previous frame has completed when `reported` is true.  Bump its
-		// generation and free the counters whose completion gate has passed.  On an
-		// abandoned frame neither happens, because the abandoned command buffer can
-		// still write its counter (Q3).
-		void on_slot_complete(u32 slot, bool reported);
+		// The completion timeline has advanced.  Free the counters whose recorded
+		// value it has reached; a counter from an abandoned commit keeps its gate
+		// closed, because its command buffer can still write (A-3).
+		void on_frame_complete();
 
 	private:
-		// One RSX query's counter.  `end_slot`/`end_generation` are the completion
-		// gate, captured when the query stopped counting.
+		// One RSX query's counter.  `end_value` is the completion gate, captured
+		// when the query stopped counting (A-3).
 		struct query_counter
 		{
 			u32 index = 0;
-			u32 end_slot = 0;
-			u64 end_generation = 0;
-			// R1: the completion value the open commit will signal when the query
-			// stopped counting.  The gate passes when the timeline reaches it, with no
-			// feedback round trip (N25).  A delivered-commit count is not a valid
-			// primary gate: a chunk in flight can report for the same slot while the
-			// open buffer that holds the counters is still uncommitted.
+			// The completion value the open commit will signal when the query
+			// stopped counting.  The gate passes when the timeline reaches it, with
+			// no feedback round trip (N25).
 			u64 end_value = 0;
 			bool owned = false;
 			bool counted = false;
@@ -83,13 +78,11 @@ namespace mtl
 		};
 
 		// A counter whose gate had not passed when it was released.  It returns to
-		// the pool from on_slot_complete, after the slot that could still write it
-		// completes.
+		// the pool once the timeline reaches the value that could still write it.
 		struct deferred_release
 		{
 			u32 index = 0;
-			u32 slot = 0;
-			u64 generation = 0;
+			u64 value = 0;
 		};
 
 		// The five shared hooks.
@@ -113,14 +106,11 @@ namespace mtl
 		command_recorder* m_recorder = nullptr;
 		resource_manager* m_resources = nullptr;
 		MTL::Buffer* m_visibility = nullptr;
-		std::array<u64, frame_slot_count> m_generations{};
 		std::array<query_counter, counter_capacity> m_counters{};
 		std::array<u32, counter_capacity> m_free{};
 		u32 m_free_count = 0;
 		std::array<deferred_release, counter_capacity> m_deferred{};
 		u32 m_deferred_count = 0;
-
-		u32 m_current_slot = 0;
 
 		// The recorded mode.  begin_occlusion_query turns counting on for a query,
 		// end_occlusion_query turns it off; apply emits it.

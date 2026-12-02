@@ -31,7 +31,9 @@ namespace mtl
 {
 	class device;
 	class command_recorder;
+	class resource_manager;
 	struct present_request;
+	struct present_source;
 
 	// The Metal 4 render backend (docs/research/metal4/08 §2.1; 10 §4.7).  The
 	// core owns the frame and draw lifecycle and hands this backend decoded state;
@@ -82,11 +84,17 @@ namespace mtl
 		void clear() override;
 		void emit_geometry(u32 sub_index) override;
 
-		// R3 step 2: the clause's index arrays and vertex streams, resolved before
-		// the first encoder opens.  The encode half only consumes the result.
-		// Stage the clause before its pass opens.  A hardware-instanced draw encodes
-		// only its first subdraw, so it prepares only that one (R3-14).
+		// A-2: resolve every guest range the clause's encode will read, before the
+		// first encoder opens.  The pre-pass walks the clause's pipeline
+		// dependencies with no copies, so the reads that happen inside the open
+		// pass cannot fault.  A hardware-instanced draw encodes only its first
+		// subdraw, so it resolves only that one (R3-14).
 		void prepare_draw_phase(bool first_subdraw_only = false);
+
+		// A-2: run the index/vertex visitor over the current draw command.  The
+		// pre-pass calls it in resolve-only mode, the encode in staging mode; both
+		// must see the same layout and the same flat-shading predicate.
+		vertex_input_state build_draw_command(bool resolve_only, bool& ring_dropped);
 		bool resolve_sampler_state(rsx::flags32_t& invalidated_programs) override;
 
 		bool present_frame(const rsx::display_flip_info_t& info) override;
@@ -128,22 +136,25 @@ namespace mtl
 		void get_present_source(u32 address, u32& width, u32& height, u32 pitch, u32 format, u8 eye,
 			MTL::Texture*& image);
 
+		// A-9 step 4: copy the resolved source into textures that belong to the
+		// request.  The composition then reads pixels no later frame can rewrite,
+		// so the flip never waits for it.
+		present_source snapshot_present_source(resource_manager& resources, command_recorder& recorder,
+			const present_source& source);
+
 		// The presentation half of a flip (R6).  `present_compose` acquires the
 		// drawable, runs the upscale and the compose into it, and submits; it always
 		// encodes on the present recorder, so it always runs on the present queue
-		// (M-10).  `submit_present_request` is what the RSX thread calls; with
-		// `metal_present_thread` off it calls `present_compose` inline, so the RSX
-		// thread waits for its own composition but the drawable wait never sits in
-		// front of an RSX commit.
+		// (M-10).  `submit_present_request` queues the request for the present
+		// thread; the RSX thread never encodes a drawable.
 		bool present_compose(const present_request& request);
 		bool submit_present_request(present_request&& request);
 
-		// R6: the present thread.  It is off by default (N39): every flip still waits
-		// for its own composition, because the composition reads the overlay
-		// manager and the texture cache of the RSX thread, so the extra thread hop
-		// has no overlap to win until those reads are double-buffered.  The queue
-		// holds two requests, one composing and one waiting, and the flip waits for
-		// its own to complete.  With the setting off the request is composed inline.
+		// A-9: the composition always runs on the present thread, on the present
+		// queue.  The queue holds two requests, one composing and one waiting; a
+		// full queue is the back pressure, so the RSX thread never waits on the
+		// display.  The request carries a source snapshot and the AV state the
+		// compose reads, so the RSX thread owns nothing the present side touches.
 		// The present half itself is defined in MTLPresentFrame.cpp.
 		void present_worker();
 		void present_drain();
@@ -173,24 +184,13 @@ namespace mtl
 		std::mutex m_present_mutex;
 		std::condition_variable m_present_ready;
 		std::condition_variable m_present_space;
-		std::condition_variable m_present_idle;
 		bool m_present_quit = false;
 		std::deque<std::unique_ptr<present_request>> m_present_queue;
-
-		// Handed over, and finished by the present side.  The flip retires the
-		// frame's temporaries only once the present of that frame completed, which
-		// is the one place the RSX thread waits on the present thread.
-		// One entry per subdraw of the clause end_draw is encoding, filled by
-		// prepare_draw_phase() and read back by emit_geometry().
-		std::vector<prepared_subdraw> m_prepared_subdraws;
 
 		// The N4 emulation bits of the last draw's fragment key.  A draw-state
 		// group change does not touch the program cache hint, so a change of these
 		// bits has to invalidate the hinted fragment program explicitly (R3-8).
 		u32 m_last_emulation_bits = 0;
-
-		u64 m_present_queued = 0;
-		std::atomic<u64> m_present_completed{0};
 
 		// F-6: the present queue's last committed timeline value.  The RSX queue
 		// waits on it before a frame reuses present-read resources.
@@ -198,7 +198,6 @@ namespace mtl
 		// F4: flips dropped because the present side was behind past the bound.
 		// A flip that never blocks the RSX thread is worth a stale display frame.
 		std::atomic<u64> m_present_dropped{0};
-
 
 		// Write the bound surfaces into the context's layout identity and tell the
 		// caches which ranges the surface store now owns.

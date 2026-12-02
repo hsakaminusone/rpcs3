@@ -2990,22 +2990,6 @@
                    </widget>
                   </item>
                   <item>
-                   <widget class="QGroupBox" name="metalPresentGroup">
-                    <property name="title">
-                     <string>Metal Present</string>
-                    </property>
-                    <layout class="QVBoxLayout" name="metalPresentGroup_layout">
-                     <item>
-                      <widget class="QCheckBox" name="metalPresentThread">
-                       <property name="text">
-                        <string>Present On Its Own Thread</string>
-                       </property>
-                      </widget>
-                     </item>
-                    </layout>
-                   </widget>
-                  </item>
-                  <item>
                    <widget class="QGroupBox" name="metalFramesInFlightGroup">
                     <property name="title">
                      <string>Metal Frames In Flight</string>

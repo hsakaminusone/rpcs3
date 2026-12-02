@@ -3,6 +3,8 @@
 #include "util/types.hpp"
 #include "MTLAvailability.h"
 
+#include <atomic>
+
 #ifdef RSX_ENABLE_METAL4
 
 // The AppKit half of the presenter (HLD-04 §4.1).  metal-cpp carries no AppKit, so
@@ -63,6 +65,16 @@ namespace mtl
 	// MTL::ResidencySet*.  The drawables are not in the resource manager's sets, so
 	// this one must join the queue (Apple, presenting metal drawables).
 	void* metal_layer_residency_set(void* layer);
+
+	// A display-paced drawable source (A-9).  `run` blocks the calling thread,
+	// adds a CAMetalDisplayLink for `layer` to that thread's run loop with
+	// preferredFrameLatency = 2, and delivers each update's drawable, retained, to
+	// `deliver` on the display's cadence.  The caller takes ownership of the
+	// delivered drawable and must release it.  It returns when `stop` is set; a
+	// layer that cannot carry a display link falls back to nextDrawable on the same
+	// thread, so acquisition still works without the display's pacing.
+	void metal_display_link_run(void* layer, void (*deliver)(void* ctx, void* drawable), void* ctx,
+		std::atomic<bool>* stop);
 
 	// TODO(excise): temporary diagnostic declaration; remove with the MTL diagnostics.
 	// The layer-state walk of one acquire stall.  It runs at level 4.

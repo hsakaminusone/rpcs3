@@ -78,6 +78,9 @@ namespace mtl
 			return false;
 		}
 
+		// A-3: the surface store and the release queue test this timeline directly.
+		resources.set_rsx_event(m_completion_event);
+
 		for (frame_slot& slot : m_slots)
 		{
 			if (!allocate_slot(slot))
@@ -85,11 +88,6 @@ namespace mtl
 				rsx_log.error("Metal 4: the command-recorder ring could not be created");
 				return false;
 			}
-		}
-
-		for (std::atomic<u64>& completed : m_completed)
-		{
-			completed.store(0, std::memory_order_relaxed);
 		}
 
 		m_label_staging = resources.new_buffer(static_cast<u64>(frame_slot_count) * label_staging_bytes, MTL::StorageModeShared);
@@ -1678,16 +1676,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return true;
 	}
 
-	u64 command_recorder::completed_commits(u32 slot) const
-	{
-		if (slot >= frame_slot_count)
-		{
-			return 0;
-		}
-
-		return m_completed[slot].load(std::memory_order_acquire);
-	}
-
 	// EXCISE-BEGIN encoder-provenance-impl
 	// TODO(excise): level 1; see encoder_stamp().
 	const char* command_recorder::encoder_event_name(encoder_event event)
@@ -2010,6 +1998,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// The queue would signal a released event on a late commit.
 			if (m_completion_event)
 			{
+				// A-3: the surface store and the release queue must stop reading the
+				// timeline before the event is released.
+				m_resources->set_rsx_event(nullptr);
 				m_completion_event->release();
 				m_completion_event = nullptr;
 			}
@@ -2170,17 +2161,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		// The frame clock must observe the completion before it is advanced to the
-		// new frame: the surface reuse test needs to know which frame the slot has
-		// just finished, not the one it is about to record.
-		m_resources->on_commit_complete(m_slot);
+		// new frame: the surface reuse test needs the value the GPU has reached,
+		// not the one the slot is about to record (A-3).
+		const u64 signaled = m_completion_event ? m_completion_event->signaledValue() : 0;
+		m_resources->on_commit_complete(signaled);
 		m_resources->on_frame_begin(m_slot);
 
 		// R2: retire what the timeline has already passed, and stamp later releases
 		// with the value this frame's next commit will signal.
-		if (m_completion_event)
-		{
-			m_resources->collect_releases(m_completion_event->signaledValue());
-		}
+		m_resources->collect_releases(signaled);
 
 		m_resources->set_open_commit_value(m_completion_sequence + 1);
 
@@ -2377,8 +2366,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.buffer_open = false;
 		}
 
-		const u32 generation = slot.generation.fetch_add(1, std::memory_order_relaxed) + 1;
-		const u64 value = commit_slot(slot, m_slot, generation, slot.buffers[slot.buffer_index - 1]);
+		const u64 value = commit_slot(slot, m_slot, slot.buffers[slot.buffer_index - 1]);
 
 		// Every label staged so far is carried by this commit, so a later acquire
 		// on one of them needs this value rather than the open buffer.
@@ -2890,7 +2878,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_compute_encoder = nullptr;
 	}
 
-	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, u32 generation, MTL4::CommandBuffer* buffer)
+	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer)
 	{
 		stats::get().commits.fetch_add(1, std::memory_order_relaxed);
 		// TODO(excise): level 1; block timer.
@@ -2914,14 +2902,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			if (owner)
 			{
 				owner->in_flight.fetch_add(1, std::memory_order_acq_rel);
-				options->addFeedbackHandler([owner, index, generation](MTL4::CommitFeedback* feedback)
+				options->addFeedbackHandler([owner, index](MTL4::CommitFeedback* feedback)
 					{
 						{
 							std::lock_guard lock(owner->lock);
 
 							if (owner->recorder)
 							{
-								owner->recorder->on_feedback(index, generation, feedback);
+								owner->recorder->on_feedback(index, feedback);
 							}
 						}
 
@@ -2958,7 +2946,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return completion;
 	}
 
-	void command_recorder::on_feedback(u32 index, u32 generation, MTL4::CommitFeedback* feedback)
+	void command_recorder::on_feedback(u32 index, MTL4::CommitFeedback* feedback)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/feedback");
@@ -3011,16 +2999,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			feedback->GPUStartTime() - m_slots[index].diagnostic_commit_time.load(std::memory_order_relaxed),
 			debug_now_seconds() - feedback->GPUEndTime());
 
-		// A feedback of a commit the ring already abandoned carries an older
-		// generation, so it must not count against the slot a newer commit now owns.
-		if (m_slots[index].generation.load(std::memory_order_relaxed) != generation)
-		{
-			return;
-		}
-
-		// The commit is done.  A later commit of this slot proves every earlier
-		// commit of the slot done as well, because the queue is serialized (Q4).
-		m_completed[index].fetch_add(1, std::memory_order_release);
+		// The feedback is the error and timing channel; completion is the timeline
+		// value the queue signals (A-3).
 	}
 
 	bool command_recorder::ring_idle() const

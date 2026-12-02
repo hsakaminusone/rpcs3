@@ -75,67 +75,37 @@ namespace mtl
 		metal_layer_request_state_refresh(m_view, m_layer);
 
 		// R6/P1: the drawable fetch moves off the RSX thread before the first
-		// present, so no flip can wait on the display.
-		m_acquire_quit = false;
-		m_acquire_request = false;
+		// present, so no flip can wait on the display.  The display link drives
+		// acquisition on the display's cadence (A-9).
+		m_acquire_stop.store(false, std::memory_order_release);
 		m_acquire_thread = std::thread([this] { acquire_worker(); });
-
-		// Ask for the first drawable now; the first frame takes it if the display
-		// has already handed it over.
-		{
-			std::lock_guard lock(m_acquire_mutex);
-			m_acquire_request = true;
-		}
-		m_acquire_cv.notify_all();
 
 		return true;
 	}
 
 	void presenter::acquire_worker()
 	{
-		std::unique_lock lock(m_acquire_mutex);
+		metal_display_link_run(m_layer, &presenter::deliver_drawable, this, &m_acquire_stop);
+	}
 
-		while (!m_acquire_quit)
+	void presenter::deliver_drawable(void* ctx, void* drawable)
+	{
+		static_cast<presenter*>(ctx)->on_delivered_drawable(static_cast<MTL::Drawable*>(drawable));
+	}
+
+	void presenter::on_delivered_drawable(MTL::Drawable* drawable)
+	{
+		std::lock_guard lock(m_acquire_mutex);
+
+		if (m_acquired)
 		{
-			// N44: wait for a request *and* an empty handover slot.  A request that
-			// arrives while a prefetched drawable is still waiting must not replace
-			// it, or the frame that drawable was fetched for presents nothing.
-			m_acquire_cv.wait(lock, [this] { return m_acquire_quit || (m_acquire_request && !m_acquired); });
-
-			if (m_acquire_quit)
-			{
-				break;
-			}
-
-			m_acquire_request = false;
-			lock.unlock();
-
-			// nextDrawable blocks until the display services the layer, and it calls
-			// back into frameworks, so the pool is bounded here rather than leaking
-			// into a thread with none.
-			MTL::Drawable* drawable = nullptr;
-			NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
-
-			drawable = static_cast<CA::MetalLayer*>(m_layer)->nextDrawable();
-
-			if (drawable)
-			{
-				drawable->retain();
-			}
-
-			pool->release();
-
-			lock.lock();
-
-			if (m_acquired)
-			{
-				// The frame that was about to use it was dropped for another reason.
-				m_acquired->release();
-			}
-
-			m_acquired = drawable;
-			m_acquire_cv.notify_all();
+			// The frame that was about to use it was dropped for another reason, or
+			// the display ran ahead of the present.  The newest drawable wins.
+			m_acquired->release();
 		}
+
+		m_acquired = drawable;
+		m_acquire_cv.notify_all();
 	}
 
 	void presenter::shutdown()
@@ -146,7 +116,7 @@ namespace mtl
 		{
 			{
 				std::lock_guard lock(m_acquire_mutex);
-				m_acquire_quit = true;
+				m_acquire_stop.store(true, std::memory_order_release);
 			}
 
 			m_acquire_cv.notify_all();
@@ -236,10 +206,10 @@ namespace mtl
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "present/acquire/take drawable");
 
-			// R6/P1: the acquire thread already called nextDrawable, so this is a
-			// handover, not a wait.  A short bounded wait covers the first frames
-			// and a slow display; anything longer drops the frame instead of
-			// stalling the RSX thread.
+			// R6/P1: the display link delivers a drawable on the display's cadence,
+			// so this is a handover, not a wait.  A short bounded wait covers the
+			// first frames and a display that has not ticked yet; anything longer
+			// drops the frame instead of stalling the present side.
 			std::unique_lock lock(m_acquire_mutex);
 			// N52: a 2 ms handover bound keeps this thread responsive to the quit
 			// flag without spinning; a drawable that arrives inside it is taken by
@@ -249,12 +219,7 @@ namespace mtl
 
 			drawable = static_cast<CA::MetalDrawable*>(m_acquired);
 			m_acquired = nullptr;
-
-			// Ask for the next drawable now, so the worker fetches it while this
-			// frame is encoded, committed and presented.
-			m_acquire_request = true;
 			lock.unlock();
-			m_acquire_cv.notify_all();
 		}
 
 #if MTL_DEBUG_LOGS

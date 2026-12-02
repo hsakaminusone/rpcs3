@@ -203,6 +203,23 @@ namespace rsx
 			return (command == rsx::draw_command::inlined_array) ? inline_vertex_array.empty() : draw_command_ranges.empty();
 		}
 
+		// Whether the clause replays a transform-constant update from guest
+		// memory.  Such a barrier's `execute_pipeline_dependencies` reads the
+		// guest image and decodes it into the live constant file, so a walk that
+		// is only resolving ranges has to save and restore that file.
+		bool has_transform_constant_update() const
+		{
+			for (const auto& barrier : draw_command_barriers)
+			{
+				if (barrier.type == transform_constant_update_barrier)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
 		u32 pass_count() const
 		{
 			if (draw_command_ranges.empty())

@@ -219,24 +219,6 @@ namespace mtl
 		u32 encoder_stamp = 0;
 		// EXCISE-END encoder-provenance-frame-stamp
 
-		// The pass this draw opened and what the open encoder carries, so a guest
-		// read inside the draw can be repaired.  Such a read (the vertex/index
-		// copy, the constant fill, a pipeline-dependency decode) can fault on a
-		// page the texture cache protects; the fault flushes a cached surface
-		// (texture_cache.h:795 -> cached_texture_section::copy_texture ->
-		// command_recorder::open_compute), which ends this render encoder and may
-		// re-enter the slot.  The draw then owns an encoder the recorder already
-		// ended, and the driver faults inside setArgumentTable:atStages: on it
-		// (EXPERIMENT-argtable-lifetime.mm: ended-encoder-vertex faults at 0x28a0
-		// in AGXMetalG17P).  emit_geometry reopens the pass from this record and
-		// replays the state before it encodes.  The clear is consumed by the first
-		// open only; a restart loads, or it would wipe the draws already encoded.
-		surface_state pass_surface{};
-		MTL::RenderPipelineState* pass_pipeline = nullptr;
-		encoder_state pass_encoder_state{};
-		MTL::ScissorRect pass_scissor{};
-		bool pass_restartable = false;
-
 		// The recorder's argument-table generation the binders below have seen.
 		// A re-entered slot that had to take fresh objects has new tables, and a
 		// binder that still believes the old ones are written would leave the new

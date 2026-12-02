@@ -118,7 +118,6 @@ enum class emu_settings_type
 	MetalPipelineArchive,
 	MetalConservativeBarriers,
 	MetalDiagnostics,
-	MetalPresentThread,
 	MetalCaptureFrame,
 	MetalMemoryBudget,
 	MetalDepthBiasScale,

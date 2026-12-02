@@ -4,6 +4,7 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -27,9 +28,9 @@ namespace mtl
 
 		// `view` is the Qt NSView (GSFrameBase::handle).  False when the view is
 		// unusable, which is not fatal: the frame then runs without a present.
-		// `queue` is the queue the recorder that submits this present uses.  With the
-		// present thread on it is the device's present queue (N40); otherwise it is
-		// the RSX queue, because the drawable is signalled by the RSX recorder.
+		// `queue` is the queue the recorder that submits this present uses.  It is
+		// always the device's present queue (N40/A-9), so the drawable is signalled
+		// by the present recorder and never by the RSX queue.
 		bool init(const device& dev, void* view, MTL4::CommandQueue* queue);
 		void shutdown();
 
@@ -39,10 +40,9 @@ namespace mtl
 		// texture as the render target.  False when no drawable is available or the
 		// window is not on screen, which means the frame is dropped: the display
 		// services only a window it composites, and waiting on one it does not would
-		// block the RSX thread for the layer's whole acquire timeout.
-		// The drawable is fetched by the acquire thread (R6), so this call never
-		// waits on the display: it takes the drawable that is ready and asks for
-		// the next one, which is fetched while this frame is encoded and presented.
+		// block the present side for the layer's whole acquire timeout.
+		// The drawable is delivered by the display link (A-9), so this call never
+		// waits on the display: it takes the drawable that is ready.
 		// False when none is ready yet, which drops the frame.
 		bool acquire(command_recorder& recorder, u32 width, u32 height, MTL::Texture*& target);
 
@@ -86,19 +86,20 @@ namespace mtl
 		[[maybe_unused]] f64 m_present_gap_ms = 0.0;
 		[[maybe_unused]] u64 m_last_present_ns = 0;
 
-		// R6/P1: the acquire thread.  It calls nextDrawable, which blocks until the
-		// display hands over a drawable (up to the layer's one-second timeout), so
-		// the RSX thread never does.  One request is outstanding at a time: the
-		// drawable it fetches is used by the next frame while the frame after that
-		// is already being fetched.
+		// R6/P1: the drawable fetch.  A display link on this thread delivers a
+		// drawable on the display's cadence (A-9), so the RSX thread never waits on
+		// the display and acquisition is paced rather than timeout-driven.  One
+		// drawable is held for the next frame; a later update replaces an unconsumed
+		// one, so a stalled present cannot build a queue of drawables.
 		std::thread m_acquire_thread;
 		std::mutex m_acquire_mutex;
 		std::condition_variable m_acquire_cv;
-		bool m_acquire_quit = false;
-		bool m_acquire_request = false;
+		std::atomic<bool> m_acquire_stop{false};
 		MTL::Drawable* m_acquired = nullptr;
 
 		void acquire_worker();
+		static void deliver_drawable(void* ctx, void* drawable);
+		void on_delivered_drawable(MTL::Drawable* drawable);
 	};
 }
 
