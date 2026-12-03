@@ -212,6 +212,9 @@ namespace mtl
 			m_retired.push_back(m_buffer);
 			m_buffer = next;
 			m_capacity = reservation.capacity;
+			// A-7: a cached offset names the buffer it was staged into.  The
+			// generation lets the draw path discard a cache the growth split.
+			++m_generation;
 		}
 
 		m_count = reservation.end;

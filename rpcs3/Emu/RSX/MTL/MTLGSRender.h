@@ -91,10 +91,12 @@ namespace mtl
 		// subdraw, so it resolves only that one (R3-14).
 		void prepare_draw_phase(bool first_subdraw_only = false);
 
-		// A-2: run the index/vertex visitor over the current draw command.  The
-		// pre-pass calls it in resolve-only mode, the encode in staging mode; both
+		// A-2/A-7: run the index/vertex visitor over the current draw command
+		// and stage the index array into the ring.  The pre-pass is the normal
+		// caller and caches the result for the encode; the encode calls it only
+		// when the cache was discarded by an index-ring growth.  Both callers
 		// must see the same layout and the same flat-shading predicate.
-		vertex_input_state build_draw_command(bool resolve_only, bool& ring_dropped);
+		vertex_input_state build_draw_command(bool& ring_dropped);
 		bool resolve_sampler_state(rsx::flags32_t& invalidated_programs) override;
 
 		bool present_frame(const rsx::display_flip_info_t& info) override;

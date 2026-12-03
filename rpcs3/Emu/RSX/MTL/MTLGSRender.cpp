@@ -785,6 +785,9 @@ namespace mtl
 		m_frame_resources->sampler_info_valid = false;
 		m_frame_resources->stipple_valid = false;
 		m_frame_resources->fragment_sampler_valid.fill(false);
+		// A-7: the pre-pass stages into this frame's index ring.
+		m_frame_resources->prepared_inputs.clear();
+		m_frame_resources->prepared_valid = false;
 		m_frame_open = true;
 
 		// A rotation happens only here: the frame boundary is the one point where

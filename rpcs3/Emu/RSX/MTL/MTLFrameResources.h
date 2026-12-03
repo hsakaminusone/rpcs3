@@ -96,6 +96,14 @@ namespace mtl
 		rsx::vertex_input_layout vertex_layout;
 		argument_binder binder;
 
+		// A-7: the pre-pass stages every subdraw's index array and records the
+		// result here; the encode replays it instead of converting the guest
+		// indices a second time.  The cache is valid only while the index ring
+		// keeps the buffer it staged into, because a ring growth starts a fresh
+		// buffer and leaves the earlier offsets behind (byte_ring::generation).
+		std::vector<vertex_input_state> prepared_inputs;
+		bool prepared_valid = false;
+
 		// The transform-constant file changes rarely, so it is uploaded only when
 		// the shared state flag says so (Core/RSXDriverState.h:15) and the block
 		// index is remembered between draws.
