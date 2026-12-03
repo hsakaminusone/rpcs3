@@ -955,10 +955,9 @@ u32 diagnostic_sampled_count = 0;
 	// draw would then encode into an ended encoder.  Resolving the same ranges
 	// first makes the encode's reads fault-free (`pass_restarts == 0`).
 	//
-	// The ranges are computed with the same walk the encode uses and no copies:
-	// the dependency walk leaves each subdraw's registers live, the layout is
-	// analysed from them, and the bounds the encode's writer would compute are
-	// produced into a scratch block instead of the index ring.
+	// The ranges are computed with the same walk the encode uses.  A-7: the
+	// index array is staged into the ring and cached here, so the encode does
+	// not read or convert the guest indices a second time.
 	//
 	// The walk mutates the registers the clause's later subdraws decode, so a
 	// multi-subdraw clause saves and restores them.  A single-subdraw clause
@@ -1070,14 +1069,21 @@ u32 diagnostic_sampled_count = 0;
 			}
 		};
 
-		// Resolve this subdraw's index span and vertex spans.  The index visitor
-		// runs in resolve-only mode: it reads the guest indices and computes the
-		// exact bounds the encode's writer will compute, but it writes into a
-		// scratch block and reserves no ring space.
+		// A-7: stage this subdraw's index array once, here, and cache the result
+		// for the encode.  The guest indices are read and converted a single time
+		// per draw; the encode replays the ring offset instead of converting them
+		// again.  The bounds the visitor computes are still needed before the pass
+		// opens, so this also resolves the vertex spans.
+		const u32 index_generation = frame.constants.index_ring().generation();
+		frame.prepared_inputs.clear();
+
 		const auto resolve_subdraw = [&]()
 		{
 			if (!frame.vertex_layout.validate())
 			{
+				// Keep the cache index aligned with the subdraw's position; the
+				// encode takes the same early return.
+				frame.prepared_inputs.push_back({});
 				return;
 			}
 
@@ -1094,7 +1100,9 @@ u32 diagnostic_sampled_count = 0;
 			}, command);
 
 			bool index_ring_dropped = false;
-			const vertex_input_state input = build_draw_command(true, index_ring_dropped);
+			vertex_input_state input = build_draw_command(index_ring_dropped);
+			input.ring_dropped = index_ring_dropped;
+			frame.prepared_inputs.push_back(input);
 
 			if (input.vertex_draw_count == 0)
 			{
@@ -1237,6 +1245,19 @@ u32 diagnostic_sampled_count = 0;
 		{
 			update_layout(rsx::vertex_arrays_changed);
 			resolve_subdraw();
+		}
+
+		// A-7: a ring growth starts a fresh buffer and leaves every earlier
+		// offset naming the retired one.  The encode cannot replay a mixture of
+		// generations, so the whole cache is discarded and re-staged there.
+		if (frame.constants.index_ring().generation() == index_generation)
+		{
+			frame.prepared_valid = true;
+		}
+		else
+		{
+			frame.prepared_inputs.clear();
+			frame.prepared_valid = false;
 		}
 
 		m_ctx->stats.setup_time += m_profiler.duration();

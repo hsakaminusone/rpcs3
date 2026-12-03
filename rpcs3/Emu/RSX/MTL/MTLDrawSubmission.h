@@ -4,8 +4,8 @@
 // A-2 folds prepare and emit back into one loop: the pre-pass resolves every
 // guest range the encode will read (MTLDrawPrepare.cpp, prepare_draw_phase),
 // and emit_geometry stages, binds and draws each subdraw inside the open pass.
-// This type is the visitor's result; it is not carried across the pass
-// boundary.
+// A-7 makes the pre-pass stage the index array too, so this type is cached per
+// subdraw in the frame resources and replayed by the encode.
 #pragma once
 
 #ifdef RSX_ENABLE_METAL4
@@ -39,6 +39,11 @@ namespace mtl
 		// vertex was converted to an independent list, so the draw is a list and
 		// its clause subranges do not apply.
 		bool converted_to_list = false;
+
+		// True when the index ring could not hold the staging, so the draw is
+		// dropped.  It travels with the cached result so the caller can name the
+		// ring after the pre-pass has already returned.
+		bool ring_dropped = false;
 	};
 
 	// RSX flat shading takes the diffuse/specular colour from the last vertex of

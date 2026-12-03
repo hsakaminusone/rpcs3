@@ -248,25 +248,13 @@ namespace mtl
 			// N29: a ring failure inside a visitor cannot log through the renderer,
 			// so it raises this flag and the caller names the ring once.
 			bool& ring_dropped;
-			// A-2: the pre-pass resolves the guest ranges the encode will read, but
-			// the index conversion is the encode's job.  In resolve-only mode the
-			// writer still reads the guest indices and computes the exact bounds,
-			// but it writes into a scratch block and reserves no ring space.  The
-			// offsets and lengths it reports are meaningless and only the bounds
-			// and the vertex count are used.
-			const bool resolve_only;
 
+			// A-7: the pre-pass is the only caller.  It stages the index array
+			// into the ring once and the cached result is replayed by the encode,
+			// so the guest indices are read and converted a single time per draw.
 			void* alloc_index_data(u32& offset, u64 size) const
 			{
-				if (!resolve_only)
-				{
-					return index_ring.alloc(size, offset);
-				}
-
-				thread_local std::vector<std::byte> scratch;
-				scratch.resize(size);
-				offset = 0;
-				return scratch.data();
+				return index_ring.alloc(size, offset);
 			}
 
 			// The expansion predicate of this draw.  A native primitive reads the
@@ -333,15 +321,9 @@ namespace mtl
 					}
 
 #if MTL_DEBUG_LOGS
-					if (!resolve_only)
-					{
-						diagnostic_dump_indices("expansion", dst, written, true);
-					}
-#endif
+					diagnostic_dump_indices("expansion", dst, written, true);
 
-#if MTL_DEBUG_LOGS
 					// TODO(excise): level 3; the expanded index array of the first draws.
-					if (!resolve_only)
 					{
 						static u32 diagnostic_expansions = 0;
 
@@ -594,13 +576,9 @@ namespace mtl
 				}
 
 #if MTL_DEBUG_LOGS
-				if (!resolve_only)
-				{
-					diagnostic_dump_indices("indexed", dst, written, widen || (type == rsx::index_array_type::u32));
-				}
+				diagnostic_dump_indices("indexed", dst, written, widen || (type == rsx::index_array_type::u32));
 
 				// TODO(excise): level 3; the written index array of the first draws.
-				if (!resolve_only)
 				{
 					static u32 diagnostic_indices = 0;
 
@@ -681,10 +659,7 @@ namespace mtl
 						static_cast<char*>(dst), clause.primitive, vertex_count, flat);
 
 #if MTL_DEBUG_LOGS
-					if (!resolve_only)
-					{
-						diagnostic_dump_indices("inline", dst, written, true);
-					}
+					diagnostic_dump_indices("inline", dst, written, true);
 #endif
 
 					result.vertex_draw_count = written;
@@ -1102,15 +1077,15 @@ namespace mtl
 	// EXCISE-END freeze-fs-offset
 	#endif
 
-	vertex_input_state MTLGSRender::build_draw_command(bool resolve_only, bool& ring_dropped)
+	vertex_input_state MTLGSRender::build_draw_command(bool& ring_dropped)
 	{
 		frame_resources& frame = *m_frame_resources;
-		// The encode and the pre-pass must agree on the expansion predicate: flat
+		// The pre-pass and the encode must agree on the expansion predicate: flat
 		// shading unrolls every rotating topology to a list.
 		const bool flat = (m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_FLAT_SHADING) != 0;
 
 		return std::visit(
-			draw_command_visitor{ *m_ctx, frame.constants.index_ring(), frame.vertex_layout, flat, ring_dropped, resolve_only },
+			draw_command_visitor{ *m_ctx, frame.constants.index_ring(), frame.vertex_layout, flat, ring_dropped },
 			RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state));
 	}
 
@@ -1215,16 +1190,28 @@ namespace mtl
 		}
 
 		// The index array and the vertex range of this subdraw
-		// (GLVertexBuffers.cpp:66-150).  The pre-pass resolved the guest spans, so
-		// the visitor's reads cannot fault.
-		bool index_ring_dropped = false;
-		const vertex_input_state input = build_draw_command(false, index_ring_dropped);
+		// (GLVertexBuffers.cpp:66-150).  A-7: the pre-pass staged it and cached
+		// the result, so the page-tracked guest indices are not read again here.
+		// The cache is used only when it is valid and names this subdraw; a ring
+		// growth during the pre-pass discarded it.
+		vertex_input_state input;
 
-		// The visitor may have grown the index ring, so the address is taken
+		if (frame.prepared_valid && sub_index < frame.prepared_inputs.size())
+		{
+			input = frame.prepared_inputs[sub_index];
+		}
+		else
+		{
+			bool index_ring_dropped = false;
+			input = build_draw_command(index_ring_dropped);
+			input.ring_dropped = index_ring_dropped;
+		}
+
+		// The staging may have grown the index ring, so the address is taken
 		// after it, while this subdraw's reservation is the current one (R3-3).
 		const MTL::GPUAddress index_address = frame.constants.index_ring().address();
 
-		if (index_ring_dropped)
+		if (input.ring_dropped)
 		{
 			note_draw_dropped("index");
 		}
