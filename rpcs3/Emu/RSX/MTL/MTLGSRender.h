@@ -107,6 +107,7 @@ namespace mtl
 		void notify_tile_unbound(u32 tile) override;
 		bool scaled_image_from_memory(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool interpolate) override;
 		void on_semaphore_acquire_wait() override;
+		void on_sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hint_payload_t payload) override;
 		bool on_local_task(rsx::FIFO::state state) override;
 
 		rsx::reports::occlusion_query_provider* occlusion_queries() override;
@@ -253,6 +254,13 @@ namespace mtl
 		// pass boundary, and this deadline covers a parked FIFO that never reaches
 		// one (A2).
 		std::chrono::steady_clock::time_point m_label_commit_deadline{};
+
+		// P-11: the last guest sync hint that asked for a commit.  A hint can
+		// arrive every draw, so the commit it asks for is rate limited.
+		// get_system_time() is in microseconds (timers.hpp), and the interval is
+		// 50 ms, the same window Vulkan uses for a hint (VKGSRender.cpp:1868).
+		static constexpr u64 sync_hint_commit_interval_us = 50'000;
+		u64 m_last_sync_hint_commit = 0;
 
 		// A ring allocation that fails drops the draw.  The count is cumulative and
 		// the log is once per frame, because a full ring drops every draw that

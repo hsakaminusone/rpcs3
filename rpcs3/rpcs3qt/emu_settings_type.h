@@ -114,7 +114,6 @@ enum class emu_settings_type
 	DisableMSLFastMath,
 	MetalInvariance,
 	MetalMathMode,
-	MetalInterpreterMode,
 	MetalPipelineArchive,
 	MetalConservativeBarriers,
 	MetalDiagnostics,

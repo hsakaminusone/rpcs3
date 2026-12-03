@@ -166,6 +166,12 @@ namespace mtl
 		// submit (REVIEW-FINDINGS.md, B4).
 		void flush_for_readback();
 
+		// P-11: submit the work encoded so far without waiting for it.  A guest
+		// sync hint says a blocking read is coming, so this starts the copy while
+		// the RSX thread keeps encoding; the read later waits on a commit that is
+		// already in flight instead of one it has just made (VKGSRender.cpp:1839).
+		void commit_for_sync_hint();
+
 		// Write `value` (the guest word, in memory order) to `address` on the GPU, at
 		// the current point in the command stream.  The write is recorded, not
 		// submitted, so the caller never waits for the GPU to reach it.  False when
@@ -213,7 +219,12 @@ namespace mtl
 		// recorder keeps the write set of the open encoder; a disjoint target
 		// skips the Blit|Dispatch -> Blit|Dispatch barrier, an overlap (or an
 		// unknown target, via the no-argument overload) keeps it.
-		MTL4::ComputeCommandEncoder* open_compute(const void* target, u64 offset = 0, u64 size = ~0ull);
+		//
+		// `read` is a resource the same command reads.  It keeps the edge when an
+		// earlier command in this encoder wrote it: a read is never reordered
+		// against a write it depends on, even when the write offsets are disjoint.
+		MTL4::ComputeCommandEncoder* open_compute(const void* target, u64 offset = 0, u64 size = ~0ull,
+			const void* read = nullptr);
 
 		// MR2: carve `size` bytes of CPU-written staging from the slot's upload
 		// ring.  The block stays valid until the slot is recycled, so it may be
@@ -235,8 +246,11 @@ namespace mtl
 		// Byte-swap `size` bytes of `buffer` at `offset` in place, one guest element
 		// of `element_size` (2 or 4) at a time.  The copies around it are blits in
 		// the same compute encoder, and Metal 4 tracks no hazards, so the dispatch
-		// is fenced on both sides with an encoder-scope edge (T2).
-		void swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size);
+		// is fenced on both sides with an encoder-scope edge (T2).  Returns false
+		// when nothing was dispatched (no encoder, no shuffle kernel), so a caller
+		// that relies on the exchange can fall back instead of publishing guest-
+		// order bytes as host-order.
+		bool swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size);
 
 		// N10: run the two-pass colour shuffle the planner chose (MTLFormats.h,
 		// plan_typeless_shuffle) over `size` bytes of `buffer`, with `producer` and
@@ -402,8 +416,8 @@ namespace mtl
 		};
 		resolve_params_block alloc_resolve_params();
 		bool allocate_slot(frame_slot& slot);
-		u64 commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer);
-		void on_feedback(u32 index, MTL4::CommitFeedback* feedback);
+		u64 commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer, const char* what);
+		void on_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what);
 
 		// True when the slot's last commit has reached the GPU.  One atomic load,
 		// so a wait that is already satisfied costs the same as a test (SY14).
@@ -414,7 +428,7 @@ namespace mtl
 		// The feedback handler is not on this path: the event is the GPU's own
 		// signal, and a condition variable would add a lock and a wake-up to a
 		// check that is almost always already true.
-		bool await_value(u64 value, const char* what);
+		bool await_value(u64 value, const char* what, u32 timeout_seconds = 10);
 		bool await_slot(const frame_slot& slot, const char* what);
 
 		// Begin the slot's next command buffer.  This normally never waits: the
@@ -434,11 +448,23 @@ namespace mtl
 		// Latch device loss.  Recording stops; nothing in flight is freed.
 		void mark_device_lost(const char* why);
 
+		// EXCISE-BEGIN submit-watchdog-decl
+		// Report a submit that has not completed within the probe watchdog.  This
+		// is a check, not a wait: diagnostics must not serialize the submit path
+		// (M-17).  Called at each commit and frame begin, so a hang is attributed
+		// to the oldest in-flight submit the next time the RSX thread reaches one of
+		// those points.
+		void check_submit_watchdog();
+		// EXCISE-END submit-watchdog-decl
+
 		// Open the compute encoder that carries copies, closing an open pass.  A
 		// consecutive copy reuses it, so a batch costs one encoder (HLD-04 §3.1).
 		// `target` is the resource the next command writes, or null when the
-		// caller cannot name one (the barrier is then unconditional).
-		MTL4::ComputeCommandEncoder* open_copy_encoder(const void* target, u64 offset, u64 size);
+		// caller cannot name one (the barrier is then unconditional).  `read` is a
+		// resource the same command reads; it forces the edge when an earlier
+		// command in this encoder wrote it.
+		MTL4::ComputeCommandEncoder* open_copy_encoder(const void* target, u64 offset, u64 size,
+			const void* read = nullptr);
 
 		// MR1: the writes the open compute encoder has issued, in command order.
 		// A resource is identified by its object pointer; a texture is one
@@ -538,6 +564,32 @@ namespace mtl
 		// KK signals the same way in kk_queue.c:230).
 		MTL::SharedEvent* m_completion_event = nullptr;
 		u64 m_completion_sequence = 0;
+
+		// The last submits, kept so a lost device can name them.  A trace line per
+		// submit is capped per call site, so a long run silences exactly the
+		// submits a hang happens in; a hang in the last run lost its census that
+		// way.  The ring costs one store per commit and is dumped only on the
+		// failure path, which is the one moment the identity is needed.
+		//
+		// The writer is the RSX thread and the reader can be the feedback thread, so
+		// every field is atomic.  `value` is published last with release ordering:
+		// a reader that sees a value sees the fields written before it, and no field
+		// access is a data race even while the ring wraps.
+		struct recent_submit
+		{
+			std::atomic<u64> value{0};
+			std::atomic<u64> upload{0};
+			std::atomic<u64> capacity{0};
+			std::atomic<u64> submitted_ns{0};
+			std::atomic<u32> index{0};
+			std::atomic<u32> buffer{0};
+			std::atomic<u32> stamps{0};
+			std::atomic<u32> labels{0};
+			std::atomic<const char*> what{nullptr};
+		};
+		static constexpr u32 recent_submit_count = 32;
+		recent_submit m_recent_submits[recent_submit_count]{};
+		std::atomic<u32> m_recent_submit_cursor{0};
 		MTL::Buffer* m_label_staging = nullptr;
 		// The per-slot resolve-parameter regions (L32).  One buffer, one region per
 		// slot, so a block written for one frame slot is never rewritten while that

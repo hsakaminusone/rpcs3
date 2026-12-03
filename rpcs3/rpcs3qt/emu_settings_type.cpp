@@ -115,7 +115,6 @@ const std::map<emu_settings_type, cfg_location> settings_location =
 	{ emu_settings_type::DisableMSLFastMath,         get_cfg_location(local_cfg.video.disable_msl_fast_math) },
 	{ emu_settings_type::MetalInvariance,            get_cfg_location(local_cfg.video.metal_invariance) },
 	{ emu_settings_type::MetalMathMode,              get_cfg_location(local_cfg.video.metal_math_mode) },
-	{ emu_settings_type::MetalInterpreterMode,       get_cfg_location(local_cfg.video.metal_interpreter_mode) },
 	{ emu_settings_type::MetalPipelineArchive,       get_cfg_location(local_cfg.video.metal_pipeline_archive) },
 	{ emu_settings_type::MetalConservativeBarriers,  get_cfg_location(local_cfg.video.metal_conservative_barriers) },
 	{ emu_settings_type::MetalDiagnostics,           get_cfg_location(local_cfg.video.metal_diagnostics) },

@@ -1064,13 +1064,6 @@ QString emu_settings::GetLocalizedSetting(const QString& original, emu_settings_
 		case metal_math_mode::safe: return tr("Safe", "Metal shader math mode");
 		}
 		break;
-	case emu_settings_type::MetalInterpreterMode:
-		switch (static_cast<metal_interpreter_mode>(index))
-		{
-		case metal_interpreter_mode::hybrid: return tr("Hybrid (non-blocking)", "Metal interpreter mode");
-		case metal_interpreter_mode::off: return tr("Off", "Metal interpreter mode");
-		}
-		break;
 	case emu_settings_type::ShaderMode:
 		switch (static_cast<shader_mode>(index))
 		{

@@ -942,7 +942,10 @@ u32 diagnostic_sampled_count = 0;
 	#endif
 
 	// A-2: the pre-pass.  Every guest range the clause's encode will read is
-	// resolved here, while no encoder this draw owns is open.
+	// resolved here, before this draw opens its own pass.  A previous draw's
+	// encoder may still be open; a flush here ends it, and the encoder-mismatch
+	// check in end_draw then opens a fresh pass.  That is the intended cost of a
+	// real flush, not a miss.
 	//
 	// The encode stages each subdraw inside the open pass (A-2 step 2), so the
 	// index array, the vertex stream, the transform-constant source and the
@@ -950,8 +953,7 @@ u32 diagnostic_sampled_count = 0;
 	// texture cache protects flushes the section behind it, and the flush ends
 	// the encoder (texture_cache.h:795 -> copy_texture -> open_compute).  The
 	// draw would then encode into an ended encoder.  Resolving the same ranges
-	// first, with the boundary clean, makes the encode's reads fault-free
-	// (`pass_restarts == 0`).
+	// first makes the encode's reads fault-free (`pass_restarts == 0`).
 	//
 	// The ranges are computed with the same walk the encode uses and no copies:
 	// the dependency walk leaves each subdraw's registers live, the layout is
@@ -1013,6 +1015,34 @@ u32 diagnostic_sampled_count = 0;
 		// program's `data` is a host-side copy the core already made, so only the
 		// fragment image is still a guest read here.
 		pre_invalidate(m_ctx->program.fragment_program.get_data(), m_ctx->program.fragment_program.ucode_length);
+
+		// A deferred transform-constant update is replayed from the FIFO source by
+		// `execute_pipeline_dependencies`.  That replay runs in this pre-pass for a
+		// multi-subdraw clause and in the hardware-instanced fill for a single one,
+		// both with an encoder open, so the source span is resolved here first.
+		if (draw_call.has_transform_constant_update())
+		{
+			draw_call.for_each_transform_constant_source([&](u32 source, u64 size)
+			{
+				const u32 address = RSX(m_ctx)->fifo_ctrl->translate_address(source);
+
+				if (address == umax)
+				{
+					return;
+				}
+
+				const u64 length = std::min<u64>(size, 0x1'0000'0000ull - address);
+
+				if (!length)
+				{
+					return;
+				}
+
+				m_frame_resources->textures.invalidate_range(m_frame_resources->recorder,
+					utils::address_range32::start_length(address, static_cast<u32>(length)),
+					rsx::invalidation_cause::read);
+			});
+		}
 
 		// The vertex state of this subdraw (GLDraw.cpp:730-760).  The encode runs
 		// the same update from the same registers.
@@ -1088,7 +1118,9 @@ u32 diagnostic_sampled_count = 0;
 			// pointer is non-const even though the walk only reads the result.
 			for (rsx::interleaved_range_info* block : frame.vertex_layout.interleaved_blocks)
 			{
-				if (!block->attribute_stride || !block->real_offset_address)
+				// Address 0 is a valid guest address, so it is not a "disabled"
+				// sentinel: the encode's writer reads it too.
+				if (!block->attribute_stride)
 				{
 					continue;
 				}
@@ -1698,17 +1730,20 @@ u32 diagnostic_sampled_count = 0;
 		// `interpreter_only` never builds a real program at all
 		// (LLD-shader-interpreter.md §10).
 		const shader_mode shadermode = g_cfg.video.shadermode.get();
-		// §10.2: the Metal Interpreter Mode setting can switch the hybrid cover off
-		// without changing the shared Shader Mode; off means the Vulkan "Async (no
-		// interpreter)" contract.
-		// `interpreter_only` has no real program to fall back to, so the Metal mode
-		// only gates the hybrid cover of `async_with_interpreter`.  Gating it here
-		// for both would leave an Interpreter Only session with no pipeline at all.
+		// A-1: the shared Shader Mode is the only switch.  `async_with_interpreter`
+		// always covers its first-use miss with the interpreter; the Metal-only
+		// "Interpreter Mode" setting that used to gate this duplicated it and is
+		// gone (METAL4-BACKEND-REVIEW-FINAL.md §7.3).
 		const bool interpreter_enabled =
 			shadermode == shader_mode::interpreter_only ||
-			(shadermode == shader_mode::async_with_interpreter &&
-				g_cfg.video.metal_interpreter_mode == metal_interpreter_mode::hybrid);
+			shadermode == shader_mode::async_with_interpreter;
 		const bool interpreter_only = shadermode == shader_mode::interpreter_only;
+
+		// A-1: how long a covered miss waits for its interpreter link.  The link is
+		// a device-side compile of a library that is already built, so a healthy
+		// one returns in well under this; the bound exists only so a stuck device
+		// cannot freeze the RSX thread.
+		constexpr std::chrono::milliseconds interpreter_link_wait_ms{ 250 };
 
 		interpreter_request interpreted_request;
 		std::shared_ptr<const interpreter_pipeline> interpreted;
@@ -1837,6 +1872,21 @@ u32 diagnostic_sampled_count = 0;
 			}
 		}
 
+		// A-1: the interpreter is the fallback for every miss, so a link that is
+		// still in flight is waited for instead of the draw being dropped.  The
+		// link compiles a library that is already built on the device, so the wait
+		// is milliseconds, and only the first draw that needs a variant pays it.
+		// The yielded frame this replaces dropped the whole clause's geometry.
+		if (!interpreter_only && interpreter_enabled && interpreter_requested &&
+			interpreter_state == interpreter_status::pending && !(program && program->state))
+		{
+			// TODO(excise): level 2; a covered miss that had to wait for its link.
+			MTL_PROBE_LATCH(2, "interpreter/waited for link");
+
+			interpreter_state = frame.interpreter.wait(interpreted_request, interpreter_properties,
+				interpreted, std::chrono::milliseconds(interpreter_link_wait_ms));
+		}
+
 		if (interpreter_only && !(program && program->state) && interpreter_state != interpreter_status::ready)
 		{
 			// LLD §10.4: interpreter-only keeps the no-skip guarantee.  A pending
@@ -1853,6 +1903,17 @@ u32 diagnostic_sampled_count = 0;
 			{
 				build_real(false);
 			}
+		}
+
+		// A-1: every miss is covered when the interpreter is enabled.  A request it
+		// stood aside on is one it cannot render faithfully yet (its refusal set),
+		// so the real pipeline is built here rather than the draw being yielded
+		// away; only a device-level failure now leaves a draw with no pipeline.
+		// The plain async modes keep the shared contract and yield: they have no
+		// interpreter, so building here would turn them synchronous.
+		if (!interpreter_only && interpreter_enabled && !interpreted && !(program && program->state))
+		{
+			build_real(false);
 		}
 
 		if (interpreted && !(program && program->state))
@@ -2454,6 +2515,28 @@ u32 diagnostic_sampled_count = 0;
 
 		if (m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS)
 		{
+			// The filler replays every subdraw to build the indexed tables, and
+			// that replay leaves the base/array offsets and the transform-constant
+			// file at the last subdraw.  The instanced draw encodes subdraw 0 from
+			// the clause-start state, so save that state and restore it after.
+			rsx::rsx_state& state = *m_ctx->register_state;
+			const bool restore_constant_file = draw_call.has_transform_constant_update();
+			const u32 saved_base_index = state.registers[NV4097_SET_VERTEX_DATA_BASE_INDEX];
+			const u32 saved_base_offset = state.registers[NV4097_SET_VERTEX_DATA_BASE_OFFSET];
+			const u32 saved_constant_load = state.registers[NV4097_SET_TRANSFORM_CONSTANT_LOAD];
+			std::array<u32, 16> saved_array_offsets{};
+			std::array<u32, 512 * 4> saved_constants{};
+
+			for (u32 index = 0; index < 16; ++index)
+			{
+				saved_array_offsets[index] = state.registers[NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + index];
+			}
+
+			if (restore_constant_file)
+			{
+				std::copy_n(&state.transform_constants[0][0], saved_constants.size(), saved_constants.begin());
+			}
+
 			// N29: the shared filler writes through whatever the callback returns,
 			// so a failed allocation must still hand it `size` writable bytes.
 			// The write goes to a scratch block and the draw is dropped below.
@@ -2498,11 +2581,28 @@ u32 diagnostic_sampled_count = 0;
 			// (RSXDrawCommands.cpp:755-756; VKGSRender.cpp:2167-2168).
 			RSX(m_ctx)->GRAPH_frontend().fill_constants_instancing_buffer(lookup, constants, frame.compiled_vertex);
 
+			state.decode(NV4097_SET_VERTEX_DATA_BASE_INDEX, saved_base_index);
+			state.decode(NV4097_SET_VERTEX_DATA_BASE_OFFSET, saved_base_offset);
+			state.decode(NV4097_SET_TRANSFORM_CONSTANT_LOAD, saved_constant_load);
+
+			for (u32 index = 0; index < 16; ++index)
+			{
+				state.decode(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + index, saved_array_offsets[index]);
+			}
+
+			if (restore_constant_file)
+			{
+				std::copy_n(saved_constants.begin(), saved_constants.size(), &state.transform_constants[0][0]);
+			}
+
 			if (frame.draw_dropped)
 			{
 				// Nothing encodes the missing tables; the scratch write is discarded.
 				return false;
 			}
+
+			// The filler consumed the clause; the encode loop starts at subdraw 0.
+			draw_call.begin();
 		}
 		else
 		{
@@ -2580,6 +2680,12 @@ u32 diagnostic_sampled_count = 0;
 		// stages its index array and vertex stream, binds and draws, all inside
 		// the pass.  A clause with no vertex inputs consumes its remaining
 		// dependencies itself and drops the subdraws.
+		//
+		// A-2 step 3: the counter is process-wide, so the audit compares against
+		// the value this draw started with.  A reset would hide the history the
+		// overlay reports.
+		const u64 restarts_before = mtl::stats::get().pass_restarts.load(std::memory_order_relaxed);
+
 		u32 sub_index = 0;
 		do
 		{
@@ -2592,11 +2698,10 @@ u32 diagnostic_sampled_count = 0;
 		}
 		while (draw_call.next());
 
-		// A-2 step 3: the pre-pass resolved every guest range, so nothing inside
-		// the pass can have ended the encoder and forced a restart.  The counter
-		// is bumped by the defensive drop in emit_geometry; a non-zero value here
-		// means a range was missed.
-		AUDIT(mtl::stats::get().pass_restarts.load(std::memory_order_relaxed) == 0,
+		// The pre-pass resolved every guest range, so nothing inside the pass can
+		// have ended the encoder and forced a restart.  A non-zero delta means a
+		// range was missed.
+		AUDIT(mtl::stats::get().pass_restarts.load(std::memory_order_relaxed) == restarts_before,
 			"a guest read ended the open pass; the pre-pass missed a range");
 
 		// The post-draw instruments (tape, pixel probes, the first-draw dumps) read

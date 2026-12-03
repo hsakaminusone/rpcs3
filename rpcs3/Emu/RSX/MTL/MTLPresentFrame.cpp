@@ -1186,6 +1186,13 @@ namespace mtl
 		// so it may not sample a surface or a flip temporary that the next frame
 		// can rewrite.  The snapshot is encoded here, in this frame's commit, and
 		// the request's wait value orders the composition behind it.
+		//
+		// F-6: the snapshot is a deferred release on the RSX timeline, so its one
+		// risky moment is the collect that follows this frame's submit below.  That
+		// collect tests the completion event, which this very commit has not yet
+		// signalled (the signal is queued behind the work), so the snapshot cannot
+		// be retired there.  Every later collect runs after the request's hold is
+		// taken in submit_present_request, and is gated by it.
 		const mtl::present_source handover_source =
 			snapshot_present_source(resources.resources, resources.recorder, source);
 
@@ -1669,6 +1676,17 @@ namespace mtl
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "present/flip/compose");
+
+		// TODO(excise): level 2; the present audit.  A fault on this thread names
+		// no resource, so the snapshot the composition is about to read is written
+		// down first: the last line before a fault then names the image set (and
+		// the timeline value it waited for) that the fault happened on.
+		MTL_NOTE(2, "Metal 4: present compose %llu (frame %llu), drawable %p %ux%u, source %p %ux%u, wait %llu",
+			static_cast<unsigned long long>(diagnostic_present_index),
+			static_cast<unsigned long long>(diagnostic_frame_index),
+			static_cast<void*>(drawable), static_cast<u32>(drawable->width()), static_cast<u32>(drawable->height()),
+			static_cast<void*>(source.image), source.width, source.height,
+			static_cast<unsigned long long>(request.wait_value));
 
 		// The pass writes the drawable it was handed, so the size it covers is the
 		// drawable's and not the client area the acquire asked for: a resize leaves

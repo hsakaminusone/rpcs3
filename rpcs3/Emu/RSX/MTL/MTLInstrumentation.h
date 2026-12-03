@@ -485,6 +485,22 @@ namespace mtl::probe
 		return value.c_str();
 	}
 
+	// A submit that never completes is reported by macOS only after its own
+	// multi-second timeout, and by then the RSX thread has moved on to a later
+	// buffer.  The watchdog makes the submit that hung the one the log ends on:
+	// the census above it names the buffer, and a following bisection starts from
+	// there.  Zero (the default) leaves the wait to the driver.
+	inline u32 watchdog_ms()
+	{
+		static const u32 cached = [] {
+			const char* text = std::getenv("MTL_PROBE_WATCHDOG");
+			const u64 parsed = text ? std::strtoull(text, nullptr, 10) : 0;
+			return static_cast<u32>(std::min<u64>(parsed, 60000u));
+		}();
+
+		return cached;
+	}
+
 	inline u64 capture_frame_count()
 	{
 		static const u64 cached = [] {

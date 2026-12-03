@@ -220,6 +220,23 @@ namespace rsx
 			return false;
 		}
 
+		// Visit each guest span a replay of the clause reads for a deferred
+		// transform-constant update.  `arg0` is the FIFO-relative source and `arg1`
+		// the word count; the replay translates the address and reads that many
+		// words.  A caller that resolves ranges before the replay (so a protected
+		// page cannot end an encoder mid-draw) invalidates these first.
+		template <typename F>
+		void for_each_transform_constant_source(F&& visit) const
+		{
+			for (const auto& barrier : draw_command_barriers)
+			{
+				if (barrier.type == transform_constant_update_barrier)
+				{
+					visit(barrier.arg0, static_cast<u64>(barrier.arg1) * sizeof(u32));
+				}
+			}
+		}
+
 		u32 pass_count() const
 		{
 			if (draw_command_ranges.empty())
