@@ -379,14 +379,6 @@ enum class metal_math_mode
 	safe
 };
 
-// The shader interpreter is a non-blocking fallback for a first-use pipeline
-// (C17).  Off is for A/B runs that want the Async (no interpreter) contract.
-enum class metal_interpreter_mode
-{
-	hybrid,
-	off
-};
-
 enum class stereo_render_mode_options
 {
 	disabled,

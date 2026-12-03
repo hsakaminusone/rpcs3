@@ -2960,7 +2960,9 @@ namespace mtl
 		// ended the pass.  Encoding into an ended encoder faults inside
 		// setArgumentTable:atStages: (EXPERIMENT-argtable-lifetime.mm: the
 		// ended-encoder-vertex fault at 0x28a0 in AGXMetalG17P), so the subdraw is
-		// dropped.  The counter makes the clause-level AUDIT fire in audit builds.
+		// dropped.  The rest of the clause cannot use the ended pass either, so
+		// the walk stops here; `frame.encoder` is cleared so the next draw opens a
+		// fresh pass instead of repeating this check on a stale pointer.
 		if (static_cast<MTL4::CommandEncoder*>(encoder) != frame.recorder.current_encoder())
 		{
 #if MTL_DEBUG_LOGS
@@ -2976,6 +2978,8 @@ namespace mtl
 #endif // MTL_DEBUG_LOGS
 
 			mtl::stats::get().pass_restarts.fetch_add(1, std::memory_order_relaxed);
+			frame.encoder = nullptr;
+			draw_call.end();
 			return;
 		}
 

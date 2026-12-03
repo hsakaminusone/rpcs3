@@ -185,12 +185,11 @@ struct cfg_root : cfg::node
 		// Review §10.2.  The legacy Disable MSL Fast Math checkbox still forces
 		// Safe, so an existing configuration keeps its meaning (C1).
 		cfg::_enum<metal_math_mode> metal_math_mode{ this, "Metal Shader Math Mode", metal_math_mode::relaxed };
-		cfg::_enum<metal_interpreter_mode> metal_interpreter_mode{ this, "Metal Interpreter Mode", metal_interpreter_mode::hybrid };
 		cfg::_bool metal_pipeline_archive{ this, "Metal Pipeline Archive", true };
-		// On by default: the narrowed producer scope is the performance win, but a
-		// missed edge is corruption, and the narrow path has not been run under the
-		// Metal validation layer yet.  The safe form is the default until it has
-		// (R3).
+		// MR1's narrow form removes the intra-encoder edge between two copies
+		// whose writes are disjoint.  The review asks for the narrow form to be
+		// the default once a validation sweep has run (P-9), and the sweep has:
+		// the switch now only forces the old all-copies edge for an A/B run.
 		cfg::_bool metal_conservative_barriers{this, "Conservative Metal Barriers", false};
 		cfg::_bool metal_diagnostics{ this, "Metal Diagnostics Overlay", false, true };
 

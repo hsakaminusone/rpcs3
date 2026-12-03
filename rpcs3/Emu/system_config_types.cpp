@@ -838,17 +838,4 @@ void fmt_class_string<metal_math_mode>::format(std::string& out, u64 arg)
 	});
 }
 
-template <>
-void fmt_class_string<metal_interpreter_mode>::format(std::string& out, u64 arg)
-{
-	format_enum(out, arg, [](metal_interpreter_mode value)
-	{
-		switch (value)
-		{
-		case metal_interpreter_mode::hybrid: return "Hybrid";
-		case metal_interpreter_mode::off: return "Off";
-		}
 
-		return unknown;
-	});
-}

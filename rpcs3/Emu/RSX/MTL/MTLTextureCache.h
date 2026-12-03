@@ -112,6 +112,14 @@ namespace mtl
 		// the CPU never reads a copy the GPU has not written (REVIEW-FINDINGS.md, B4).
 		command_recorder* m_readback_cmd = nullptr;
 
+		// P-13 fallback: the GPU exchange can be unavailable (a missing shuffle
+		// kernel).  The copy's bytes are only valid after the read-back wait, so
+		// the deferred CPU exchange is recorded here and applied in
+		// map_synchronized.
+		u32 m_deferred_swap_offset = 0;
+		u64 m_deferred_swap_length = 0;
+		u32 m_deferred_swap_element = 0;
+
 		MTL::PixelFormat format = MTL::PixelFormat::PixelFormatBGRA8Unorm;
 
 	public:
@@ -174,6 +182,7 @@ namespace mtl
 			flushed = false;
 			synchronized = false;
 			sync_timestamp = 0ull;
+			m_deferred_swap_element = 0;
 
 			ensure(rsx_pitch);
 

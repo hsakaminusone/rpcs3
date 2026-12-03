@@ -2946,18 +2946,6 @@
                    </widget>
                   </item>
                   <item>
-                   <widget class="QGroupBox" name="metalInterpreterGroup">
-                    <property name="title">
-                     <string>Metal Interpreter</string>
-                    </property>
-                    <layout class="QVBoxLayout" name="metalInterpreterGroup_layout">
-                     <item>
-                      <widget class="QComboBox" name="metalInterpreterMode"/>
-                     </item>
-                    </layout>
-                   </widget>
-                  </item>
-                  <item>
                    <widget class="QGroupBox" name="metalPipelineGroup">
                     <property name="title">
                      <string>Metal Pipeline Archive</string>

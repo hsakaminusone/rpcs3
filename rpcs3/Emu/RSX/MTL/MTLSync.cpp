@@ -87,6 +87,51 @@ namespace mtl
 		}
 	}
 
+	// P-11: the FIFO announces a result the guest is about to read.  Vulkan turns
+	// the same hint into a flush request so the later blocking read does not pay
+	// for the whole submission (VKGSRender.cpp:1839-1870).  Metal has one serial
+	// queue, so the equivalent is to commit the buffer now, without waiting: the
+	// copy runs while the RSX thread keeps encoding, and the read then waits on a
+	// commit that is already in flight.
+	void MTLGSRender::on_sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hint_payload_t payload)
+	{
+		// Without an open frame there is no encoding to overlap, and the read path
+		// commits on its own.
+		if (!m_frame_open || !m_frame_resources)
+		{
+			return;
+		}
+
+		// A commit is not free: it ends the open buffer and splits the open pass, so
+		// a hint earns one only when the guest is really about to read the result
+		// and not more often than every 50 ms.  Vulkan applies the same two guards
+		// (VKGSRender.cpp:1857-1874): without them a title that evaluates a
+		// conditional render every draw would commit on every draw and the buffer
+		// ring would become the frame rate.
+		switch (hint)
+		{
+		case rsx::FIFO::interrupt_hint::conditional_render_eval:
+			// The Metal backend owns its occlusion queries (occlusion_queries()
+			// returns its own provider), so the shared ZCULL control the urgency
+			// test reads is null here and cannot be consulted.
+		case rsx::FIFO::interrupt_hint::zcull_sync:
+			break;
+		default:
+			return;
+		}
+
+		(void)payload;
+
+		const auto now = get_system_time();
+		if (now - m_last_sync_hint_commit < sync_hint_commit_interval_us)
+		{
+			return;
+		}
+
+		m_last_sync_hint_commit = now;
+		m_frame_resources->recorder.commit_for_sync_hint();
+	}
+
 	// Wait for the GPU to write a guest label.  The recorder owns the label
 	// addresses and the commits that carry them, so this is a wait on a value and
 	// never a queue round trip.

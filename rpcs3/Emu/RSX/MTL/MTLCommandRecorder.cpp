@@ -307,15 +307,15 @@ kernel void rsx_permute_abgr4_to_guest(device ushort* data [[buffer(0)]], uint i
 		return emit_barrier(encoder, barrier_spec{MTL::StageDispatch, consumer, MTL4::VisibilityOptionDevice, false});
 	}
 
-	void command_recorder::swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size)
+	bool command_recorder::swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size)
 	{
 		if (!encoder || !buffer || !size || (element_size != 2 && element_size != 4))
 		{
-			return;
+			return false;
 		}
 
 		const typeless_shuffle op = (element_size == 2) ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32;
-		apply_typeless_shuffle(encoder, buffer, offset, size, op, typeless_shuffle::none,
+		return apply_typeless_shuffle(encoder, buffer, offset, size, op, typeless_shuffle::none,
 			MTL::StageBlit, MTL::StageBlit);
 	}
 
@@ -1428,8 +1428,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const s32 dst_w = dst.rect.x2 - dst.rect.x1;
 		const s32 dst_h = dst.rect.y2 - dst.rect.y1;
 
-		// MR1: the conversion writes `dst` only.
-		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(dst.image);
+		// MR1: the conversion writes `dst` and reads `src`.  The read keeps the
+		// edge when an earlier command in this encoder wrote `src` (a resolve
+		// chain), so a same-encoder copy never runs ahead of the write it needs.
+		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(dst.image, 0, ~0ull, src.image);
 		if (!encoder)
 		{
 			return false;
@@ -1853,7 +1855,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.completion_value <= m_completion_event->signaledValue();
 	}
 
-	bool command_recorder::await_value(u64 value, const char* what)
+	bool command_recorder::await_value(u64 value, const char* what, u32 timeout_seconds)
 	{
 		if (!value || !m_completion_event || m_completion_event->signaledValue() >= value)
 		{
@@ -1879,7 +1881,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		stats& counters = stats::get();
 		counters.gpu_waits.fetch_add(1, std::memory_order_relaxed);
 		const auto wait_start = std::chrono::steady_clock::now();
-		const auto deadline = wait_start + std::chrono::seconds(recorder_feedback_timeout);
+		const auto deadline = wait_start + std::chrono::seconds(std::max<u32>(timeout_seconds, 1u));
 		u32 spins = 0;
 
 		while (m_completion_event->signaledValue() < value)
@@ -1893,7 +1895,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			if (std::chrono::steady_clock::now() >= deadline)
 			{
 				rsx_log.error("Metal 4: %s waited %u s for completion value %llu, the event is at %llu",
-					what, recorder_feedback_timeout, value, m_completion_event->signaledValue());
+					what, std::max<u32>(timeout_seconds, 1u), value, m_completion_event->signaledValue());
 				return false;
 			}
 
@@ -2151,6 +2153,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// with the value this frame's next commit will signal.
 		m_resources->collect_releases(signaled);
 
+		// EXCISE-BEGIN submit-watchdog-begin-frame
+		// Attribute a hang even when the RSX thread does not reach another commit.
+		check_submit_watchdog();
+		// EXCISE-END submit-watchdog-begin-frame
+
 		m_resources->set_open_commit_value(m_completion_sequence + 1);
 
 		// M-7: every heap in the empty list got there through a release that the
@@ -2219,6 +2226,39 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (!m_device_lost.exchange(true, std::memory_order_acq_rel))
 		{
 			rsx_log.fatal("Metal 4: %s; the device is treated as lost", why);
+
+			// The submits that were in flight, oldest first.  A GPU hang has no
+			// identity of its own, so this is what tells the last few submissions
+			// apart: the hung one is the newest that never reported back, and the
+			// pass and ring counts beside it say whether it was busy or idle.
+			// Every field is atomic, so a reader on the feedback thread races no
+			// writer; `value` is published last with release ordering, so an entry
+			// that reads as live has its fields settled.
+			// The cursor names the next slot to write, so it is also the oldest
+			// entry: walking from it yields the ring in submission order.
+			const u32 cursor = m_recent_submit_cursor.load(std::memory_order_acquire);
+
+			for (u32 i = 0; i < recent_submit_count; ++i)
+			{
+				const recent_submit& recent = m_recent_submits[(cursor + i) % recent_submit_count];
+				const u64 value = recent.value.load(std::memory_order_acquire);
+
+				if (!value)
+				{
+					continue;
+				}
+
+				const char* const what = recent.what.load(std::memory_order_relaxed);
+
+				rsx_log.error("Metal 4: in flight: submit %llu (%s) slot %u, buffer %u, stamps %u, labels %u, upload %llu of %llu",
+					static_cast<unsigned long long>(value), what ? what : "?",
+					recent.index.load(std::memory_order_relaxed),
+					recent.buffer.load(std::memory_order_relaxed),
+					recent.stamps.load(std::memory_order_relaxed),
+					recent.labels.load(std::memory_order_relaxed),
+					static_cast<unsigned long long>(recent.upload.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(recent.capacity.load(std::memory_order_relaxed)));
+			}
 		}
 
 		if (m_lost)
@@ -2226,6 +2266,49 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			m_lost->store(true, std::memory_order_release);
 		}
 	}
+
+	// EXCISE-BEGIN submit-watchdog-impl
+	void command_recorder::check_submit_watchdog()
+	{
+		// M-17: a diagnostic may not change the path it measures, so this is a
+		// check of the completion event, never a wait on it.  A zero setting
+		// disables it (the driver's own timeout still applies).
+		const u32 watchdog = probe::watchdog_ms();
+		if (!watchdog || device_lost() || !m_completion_event)
+		{
+			return;
+		}
+
+		const u64 signaled = m_completion_event->signaledValue();
+		const u64 now_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count());
+		const u64 limit_ns = static_cast<u64>(watchdog) * 1'000'000ull;
+
+		// The ring is in submission order from the cursor, so the first entry that
+		// has not completed is the oldest in flight.  If it is not yet late, no
+		// later entry can be either.
+		const u32 cursor = m_recent_submit_cursor.load(std::memory_order_acquire);
+
+		for (u32 i = 0; i < recent_submit_count; ++i)
+		{
+			const recent_submit& recent = m_recent_submits[(cursor + i) % recent_submit_count];
+			const u64 value = recent.value.load(std::memory_order_acquire);
+
+			if (!value || value <= signaled)
+			{
+				continue;
+			}
+
+			const u64 submitted_ns = recent.submitted_ns.load(std::memory_order_relaxed);
+			if (submitted_ns && now_ns >= submitted_ns && (now_ns - submitted_ns) >= limit_ns)
+			{
+				mark_device_lost("a submit did not complete within the probe watchdog");
+			}
+
+			return;
+		}
+	}
+	// EXCISE-END submit-watchdog-impl
 
 	bool command_recorder::next_buffer()
 	{
@@ -2347,7 +2430,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.buffer_open = false;
 		}
 
-		const u64 value = commit_slot(slot, m_slot, slot.buffers[slot.buffer_index - 1]);
+		const u64 value = commit_slot(slot, m_slot, slot.buffers[slot.buffer_index - 1], what);
 
 		// Every label staged so far is carried by this commit, so a later acquire
 		// on one of them needs this value rather than the open buffer.
@@ -2453,6 +2536,17 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_compute_encoder = nullptr;
 	}
 
+	void command_recorder::commit_for_sync_hint()
+	{
+		// The commit must not split the pass that is open: the draw's attachment
+		// state would name a closed encoder, and every hint would pay a tile store
+		// and a reload.  Deferring to the next pass boundary reuses the path a
+		// label commit already takes there, and a read that no pass intervenes in
+		// commits on its own, so the result is unchanged.
+		MTL_PROBE_LATCH(2, "sync/hint commit deferred");
+		request_label_commit();
+	}
+
 	void command_recorder::set_present_drawable(MTL::Drawable* drawable)
 	{
 		// The wait must precede the encoding, because the drawable's texture is the
@@ -2519,13 +2613,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return open_copy_encoder(nullptr, 0, 0);
 	}
 
-	MTL4::ComputeCommandEncoder* command_recorder::open_compute(const void* target, u64 offset, u64 size)
+	MTL4::ComputeCommandEncoder* command_recorder::open_compute(const void* target, u64 offset, u64 size,
+		const void* read)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/open compute");
 
 		flush_label_writes();
-		return open_copy_encoder(target, offset, size);
+		return open_copy_encoder(target, offset, size, read);
 	}
 
 	bool command_recorder::copy_writes_overlap(const void* resource, u64 offset, u64 size) const
@@ -2583,7 +2678,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_copy_writes[m_copy_write_count++] = { resource, offset, size };
 	}
 
-	MTL4::ComputeCommandEncoder* command_recorder::open_copy_encoder(const void* target, u64 offset, u64 size)
+	MTL4::ComputeCommandEncoder* command_recorder::open_copy_encoder(const void* target, u64 offset, u64 size,
+		const void* read)
 	{
 		// A compute encoder is reused for consecutive copies, so a texture upload
 		// of N units costs one encoder rather than N (HLD-04 §3.1).
@@ -2599,8 +2695,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// MR1: when the caller names the resource this command writes, the edge
 			// is only needed if that write overlaps one already issued in this
 			// encoder.  Uploads of different textures are disjoint, which is the
-			// common batch.
-			if (m_conservative_barriers || !target || copy_writes_overlap(target, offset, size))
+			// common batch.  A command that also reads a resource keeps the edge
+			// when an earlier command wrote that resource, because a read must never
+			// be reordered ahead of the write it depends on (a resolve chain that
+			// copies A->B then B->C).
+			const bool write_hit = !target || copy_writes_overlap(target, offset, size);
+			const bool read_hit = read && copy_writes_overlap(read, 0, ~0ull);
+
+			if (m_conservative_barriers || write_hit || read_hit)
 			{
 				m_compute_encoder->barrierAfterEncoderStages(
 					MTL::StageBlit | MTL::StageDispatch,
@@ -3006,7 +3108,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_copy_writes_overflow = false;
 	}
 
-	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer)
+	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer, const char* what)
 	{
 		stats::get().commits.fetch_add(1, std::memory_order_relaxed);
 		// TODO(excise): level 1; block timer.
@@ -3030,14 +3132,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			if (owner)
 			{
 				owner->in_flight.fetch_add(1, std::memory_order_acq_rel);
-				options->addFeedbackHandler([owner, index](MTL4::CommitFeedback* feedback)
+				options->addFeedbackHandler([owner, index, what](MTL4::CommitFeedback* feedback)
 					{
 						{
 							std::lock_guard lock(owner->lock);
 
 							if (owner->recorder)
 							{
-								owner->recorder->on_feedback(index, feedback);
+								owner->recorder->on_feedback(index, feedback, what);
 							}
 						}
 
@@ -3064,6 +3166,45 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		slot.completion_value = completion;
 		m_queue->signalEvent(m_completion_event, completion);
 
+		// The last submits are kept for the lost-device report (recent_submit).
+		// Fields are stored before `value`, and `value` is the release store a
+		// reader acquires, so a live entry never exposes half-written fields.
+		{
+			const u32 cursor = m_recent_submit_cursor.load(std::memory_order_relaxed);
+			recent_submit& recent = m_recent_submits[cursor];
+
+			recent.upload.store(slot.upload_offset, std::memory_order_relaxed);
+			recent.capacity.store(slot.upload_capacity, std::memory_order_relaxed);
+			recent.submitted_ns.store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
+			recent.index.store(index, std::memory_order_relaxed);
+			recent.buffer.store(slot.buffer_index, std::memory_order_relaxed);
+			// EXCISE-BEGIN encoder-provenance-stamp
+			recent.stamps.store(m_encoder_stamp, std::memory_order_relaxed);
+			// EXCISE-END encoder-provenance-stamp
+			recent.labels.store(static_cast<u32>(slot.labels.size()), std::memory_order_relaxed);
+			recent.what.store(what, std::memory_order_relaxed);
+			recent.value.store(completion, std::memory_order_release);
+
+			m_recent_submit_cursor.store((cursor + 1u) % recent_submit_count, std::memory_order_release);
+		}
+
+		// TODO(excise): level 3; the submit trace.  It is a trace, not the failure
+		// record: the ring above is what survives a long run.
+		MTL_NOTE(3, "Metal 4: submit %llu at slot %u, buffer %u, stamps %u, labels %u, upload %llu of %llu",
+			static_cast<unsigned long long>(completion), index, slot.buffer_index, m_encoder_stamp,
+			static_cast<u32>(slot.labels.size()),
+			static_cast<unsigned long long>(slot.upload_offset),
+			static_cast<unsigned long long>(slot.upload_capacity));
+
+		// EXCISE-BEGIN submit-watchdog-commit
+		// A probe-only watchdog: a check of the oldest in-flight submit, never a
+		// wait on this one, so turning it on does not serialize the submit path
+		// (M-17).  The next commit or frame begin reports a hang that outlives the
+		// budget, and the ring above names what was in flight.
+		check_submit_watchdog();
+		// EXCISE-END submit-watchdog-commit
+
 		// R2: a new commit becomes the open one, and anything the timeline has
 		// already passed is retired here rather than at the next frame begin.
 		m_resources->set_open_commit_value(m_completion_sequence + 1);
@@ -3074,7 +3215,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return completion;
 	}
 
-	void command_recorder::on_feedback(u32 index, MTL4::CommitFeedback* feedback)
+	void command_recorder::on_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/feedback");
@@ -3089,12 +3230,19 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			MTL_PROBE_LATCH(2, "fault/commit failed");
 
 			const char* message = (error->localizedDescription()) ? error->localizedDescription()->utf8String() : "no description";
-			rsx_log.error("Metal 4: commit failed: %s", message);
 
 			// L3: a GPU error is a lost device, not a completed commit.  The
 			// completion counter must not advance, or the query gate would read a
-			// result the GPU never produced.
-			mark_device_lost("a commit reported a GPU error");
+			// result the GPU never produced.  Metal's own text goes into the reason:
+			// the fatal line is the one that reaches the log even when the process is
+			// killed before the error line flushes, and a generic reason there hid
+			// the cause of a stall entirely.  The submitter is named for the same
+			// reason: without it a hang is an anonymous commit.
+			std::string reason = "the ";
+			reason += (what && *what) ? what : "unnamed";
+			reason += " commit on slot " + std::to_string(index) + " reported a GPU error: ";
+			reason += message;
+			mark_device_lost(reason.c_str());
 			return;
 		}
 

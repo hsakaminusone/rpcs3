@@ -40,6 +40,36 @@ namespace mtl
 		}
 	}
 
+	// The CPU fallback for P-13's GPU exchange.  The staging holds guest big-endian
+	// words; reversing each element restores host order.  It runs only when the
+	// shuffle kernel is unavailable, so the bytes the blit reads are never wrong.
+	static void swap_staging_words(void* data, u64 size, u32 element_size)
+	{
+		u8* const bytes = static_cast<u8*>(data);
+
+		if (element_size == 2)
+		{
+			for (u64 offset = 0; offset + 2 <= size; offset += 2)
+			{
+				const u8 first = bytes[offset];
+				bytes[offset] = bytes[offset + 1];
+				bytes[offset + 1] = first;
+			}
+		}
+		else if (element_size == 4)
+		{
+			for (u64 offset = 0; offset + 4 <= size; offset += 4)
+			{
+				const u8 first = bytes[offset];
+				const u8 second = bytes[offset + 1];
+				bytes[offset] = bytes[offset + 3];
+				bytes[offset + 1] = bytes[offset + 2];
+				bytes[offset + 2] = second;
+				bytes[offset + 3] = first;
+			}
+		}
+	}
+
 	texture_extent normalize_texture_extent(MTL::TextureType type, u16 width, u16 height, u16 depth, u8 mipmaps)
 	{
 		texture_extent extent;
@@ -138,7 +168,12 @@ namespace mtl
 		MTL_PERF_SCOPE(1, "texture/upload");
 		rsx::texture_uploader_capabilities caps
 		{
-			.supports_byteswap = false,
+			// P-13: the guest words are copied into staging untouched and exchanged
+			// on the GPU (swap_bytes) before the blit reads them, so the CPU no
+			// longer walks every uploaded byte.  A format the uploader has to decode
+			// or expand itself is unaffected: those paths break out before the plain
+			// copy and never report `require_swap` (TextureUtils.cpp:934-1063).
+			.supports_byteswap = true,
 			.supports_vtc_decoding = false,
 			.supports_hw_deswizzle = false,
 			.supports_zero_copy = false,
@@ -182,7 +217,16 @@ namespace mtl
 			u32 row_pitch = 0;
 			u32 rows = 0;
 			u32 image_rows = 0;
+			// P-13: the element width the GPU exchanges after the uploader wrote
+			// the guest words, or zero when the bytes are already host order.
+			u32 swap_element_size = 0;
 		};
+
+		// The depth packs are decoded on the CPU from the guest words, which the
+		// uploader now leaves in place, so they are excluded from the GPU exchange.
+		rsx::surface_depth_format2 depth_decode_format{};
+		const bool depth_decoded = get_depth_texture_decode_format(gcm_format, depth_decode_format) &&
+			depth_format_needs_decode(depth_decode_format);
 
 		std::vector<upload_span> spans(layouts.size());
 		u64 total_size = 0;
@@ -267,7 +311,15 @@ namespace mtl
 			// own carved offset and the copies below can run asynchronously.
 			u8* const staging_data = staging_base + span.offset;
 			rsx::io_buffer io_buf(staging_data, span.size);
-			rsx::upload_texture_subresource(io_buf, layout, gcm_format, is_swizzled, caps);
+			const rsx::texture_memory_info info = rsx::upload_texture_subresource(io_buf, layout, gcm_format, is_swizzled, caps);
+
+			// P-13: a plain copy of guest words needs the exchange the CPU used to
+			// do.  The uploader reports it exactly for that path, and a decoded or
+			// expanded format reports none (TextureUtils.cpp:1195-1215).
+			if (info.require_swap && !depth_decoded)
+			{
+				spans[index].swap_element_size = static_cast<u32>(info.element_size);
+			}
 
 #if MTL_DEBUG_LOGS
 			// TODO(excise): level 5; the guest bytes and the converted bytes of the
@@ -465,8 +517,7 @@ namespace mtl
 			const NS::UInteger slice = (type == MTL::TextureTypeCube || type == MTL::TextureType2DArray) ? layout.layer : 0;
 			const NS::UInteger z = (type == MTL::TextureType3D) ? layout.layer : 0;
 
-			rsx::surface_depth_format2 depth_format{};
-			if (get_depth_texture_decode_format(gcm_format, depth_format) && depth_format_needs_decode(depth_format))
+			if (depth_decoded)
 			{
 				const u32 plane_pitch = layout.width_in_texel * 4;
 				const u32 plane_rows = layout.height_in_texel * layout.depth;
@@ -481,16 +532,18 @@ namespace mtl
 					return;
 				}
 
+				// The staging holds the guest words unchanged (P-13), so the decode
+				// reads big-endian rather than the host-order buffer it used to see.
 				decode_depth_plane(plane.data, staging_data,
 					layout.width_in_texel, plane_rows, span.row_pitch,
-					rsx::get_format_block_size_in_bytes(gcm_format), depth_format, source_order::host_native);
+					rsx::get_format_block_size_in_bytes(gcm_format), depth_decode_format, source_order::guest_big_endian);
 
 				encoder->copyFromBuffer(plane.buffer, plane.offset, plane_pitch, plane_pitch * layout.height_in_texel,
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
 					dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z),
 					get_depth_plane_option(dst->value()->pixelFormat(), false));
 
-				if (rsx::is_depth_stencil_format(depth_format))
+				if (rsx::is_depth_stencil_format(depth_decode_format))
 				{
 					// The stencil plane is a separate resource that the depth copy
 					// does not touch.  VK scatters the pack's stencil bytes into it
@@ -505,7 +558,7 @@ namespace mtl
 					{
 						decode_stencil_plane(stencil.data, staging_data,
 							layout.width_in_texel, plane_rows, span.row_pitch,
-							rsx::get_format_block_size_in_bytes(gcm_format), stencil_pitch, source_order::host_native);
+							rsx::get_format_block_size_in_bytes(gcm_format), stencil_pitch, source_order::guest_big_endian);
 
 						encoder->copyFromBuffer(stencil.buffer, stencil.offset, stencil_pitch, stencil_pitch * layout.height_in_texel,
 							MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
@@ -521,6 +574,17 @@ namespace mtl
 			}
 			else
 			{
+				// P-13: exchange the guest words on the GPU.  The helper emits both
+				// edges of its pass, so the blit below reads host-order bytes.  If the
+				// exchange kernel is unavailable the CPU does it instead; publishing
+				// guest-order bytes as host-order would swap every channel.
+				if (span.swap_element_size &&
+					!cmd.swap_bytes(encoder, staging.buffer, staging.offset + span.offset,
+						span.size, span.swap_element_size))
+				{
+					swap_staging_words(staging_data, span.size, span.swap_element_size);
+				}
+
 				encoder->copyFromBuffer(staging.buffer, staging.offset + span.offset,
 					span.row_pitch, span.row_pitch * span.image_rows,
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
@@ -1040,9 +1104,18 @@ namespace mtl
 						{
 							rsx_log.error("Metal 4: a byte-swapped read-back is not element-aligned");
 						}
+						else if (cmd.swap_bytes(encoder, m_staging->value(), dst_offset, length, element_size))
+						{
+							m_deferred_swap_element = 0;
+						}
 						else
 						{
-							cmd.swap_bytes(encoder, m_staging->value(), dst_offset, length, element_size);
+							// The GPU exchange is unavailable; the wait in
+							// map_synchronized makes the bytes valid, and the CPU
+							// restores the guest order there.
+							m_deferred_swap_offset = dst_offset;
+							m_deferred_swap_length = length;
+							m_deferred_swap_element = element_size;
 						}
 					}
 				}
@@ -1071,6 +1144,15 @@ namespace mtl
 			MTL_PERF_SCOPE(1, "texture/readback wait/flush");
 			m_readback_cmd->flush_for_readback();
 			m_readback_cmd = nullptr;
+		}
+
+		if (m_deferred_swap_element)
+		{
+			// P-13 fallback: the GPU could not exchange the words, and the wait
+			// above makes the bytes valid, so the CPU restores guest order now.
+			swap_staging_words(static_cast<u8*>(m_staging->value()->contents()) + m_deferred_swap_offset,
+				m_deferred_swap_length, m_deferred_swap_element);
+			m_deferred_swap_element = 0;
 		}
 
 		return static_cast<u8*>(m_staging->value()->contents()) + offset;
