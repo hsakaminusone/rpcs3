@@ -2845,15 +2845,14 @@ void thread_base::start()
 #elif defined(__APPLE__)
 	pthread_attr_t attrs;
 	pthread_t thread_id{};
-	struct sched_param sp;
-	memset(&sp, 0, sizeof(struct sched_param));
-	sp.sched_priority=99;
 	pthread_attr_init(&attrs);
 	pthread_attr_setstacksize(&attrs, 0x800000);
-	
+
+	// A QoS class and the scheduling parameters are mutually destructive on
+	// this host: libpthread takes the sched-param path once it is set and leaves
+	// the class at UNSPECIFIED(0).  Request exactly one, the QoS class, which is
+	// also what Apple's tuning guide recommends for work classification.
 	pthread_attr_set_qos_class_np(&attrs, QOS_CLASS_USER_INTERACTIVE, 0);
-	pthread_attr_setschedpolicy(&attrs, SCHED_RR);
-	pthread_attr_setschedparam(&attrs, &sp);
 	ensure(pthread_create(&thread_id, &attrs, entry_point, this) == 0);
 #else
 	pthread_t thread_id{};
@@ -3928,6 +3927,23 @@ void thread_ctrl::set_native_priority(int priority)
 		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
 	}
 #else
+#ifdef __APPLE__
+	// pthread_setschedparam after a QoS class has been set clears the class, so
+	// a QoS-mode thread moves between classes instead of scheduling parameters.
+	qos_class_t qos = QOS_CLASS_USER_INITIATED;
+
+	if (priority > 0)
+		qos = QOS_CLASS_USER_INTERACTIVE;
+	else if (priority < 0)
+		qos = QOS_CLASS_UTILITY;
+
+	if (int err = pthread_set_qos_class_self_np(qos, 0))
+	{
+		sig_log.error("pthread_set_qos_class_self_np() failed: %d", err);
+	}
+
+	return;
+#else
 	int policy;
 	struct sched_param param;
 
@@ -3942,6 +3958,7 @@ void thread_ctrl::set_native_priority(int priority)
 	{
 		sig_log.error("pthread_setschedparam() failed: %d", err);
 	}
+#endif
 #endif
 }
 

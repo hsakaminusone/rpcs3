@@ -75,10 +75,20 @@ namespace mtl
 	// remap vector (GLTexture.cpp:894).
 	std::array<MTL::TextureSwizzle, 4> apply_swizzle_remap(const std::array<MTL::TextureSwizzle, 4>& layout, const rsx::texture_channel_remap_t& decoded_remap);
 
-	// Bumped whenever a cached texture view is retired.  A texture unit's cached
-	// binding is resolved only when its registers change, so the renderer compares
-	// this generation each draw and invalidates every unit when it moved.
-	inline std::atomic<u64> texture_view_generation{0};
+	// Every texture (root or view) gets a process-unique id.  An id is never
+	// reused, so a unit's resolved binding can be matched against a retirement
+	// without keeping a pointer that the retirement destroys.
+	inline std::atomic<u64> texture_view_serial{0};
+
+	// Retirements since the renderer last drained them.  The view generation used
+	// to be one global counter, which forced every unit to re-resolve when any
+	// unit's view was retired.  Recording the ids lets the renderer dirty only the
+	// units that actually sampled the retired view.  Both ends run on the RSX
+	// thread; the atomics are for the shutdown path, not for cross-thread traffic.
+	inline constexpr u32 retired_view_capacity = 64;
+	inline std::array<std::atomic<u64>, retired_view_capacity> retired_view_ids{};
+	inline std::atomic<u32> retired_view_count{0};
+	inline std::atomic<bool> retired_view_overflow{false};
 
 	// One Metal texture.  It is the surface store's image_storage_type, so it is
 	// always owned by a std::unique_ptr (HLD-01 §3.3; HLD-02 §3.2).  It is
@@ -87,7 +97,15 @@ namespace mtl
 	class texture : public handle
 	{
 	public:
-		explicit texture(resource_manager* resources) : handle(resources) { m_image = this; }
+		explicit texture(resource_manager* resources) : handle(resources)
+		{
+			m_image = this;
+			m_view_id = texture_view_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+		}
+
+		// Stable for the object's life and never reused, so a consumer can keep it
+		// after the object is gone.
+		u64 view_id() const { return m_view_id; }
 
 		// F-2: a view can still be named by an argument table or an in-flight
 		// command buffer when its root dies (a section purge destroys the root),
@@ -170,6 +188,7 @@ namespace mtl
 		void retire_view(std::unique_ptr<texture>& view);
 
 		texture* m_image = nullptr;
+		u64 m_view_id = 0;
 		std::unordered_map<u32, std::unique_ptr<texture>> m_views;
 		std::unique_ptr<texture> m_format_view;
 		MTL::PixelFormat m_format_view_format = MTL::PixelFormat::PixelFormatInvalid;

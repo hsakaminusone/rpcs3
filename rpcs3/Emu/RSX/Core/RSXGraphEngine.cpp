@@ -1054,7 +1054,9 @@ namespace rsx
 		// draw fills the constant ring from.  The guest writes the program to a
 		// scratch buffer and reuses it; if this copy is the only sane one, the
 		// emulator must snapshot the ucode here instead of reading it live.
-		if (const char* path = std::getenv("MTL_PROBE_PREFETCH_LOG"))
+		static const char* const path = std::getenv("MTL_PROBE_PREFETCH_LOG");
+
+		if (path)
 		{
 			static unsigned s_reports = 0;
 			static u32 s_seen_offsets[256] = {};
@@ -1573,7 +1575,9 @@ namespace rsx
 		// otherwise spend the budget.  The bytes are the program image as it stands
 		// when the hook runs: after the copy for NV308A, before it for NV0039 and
 		// NV3089.
-		if (const char* path = std::getenv("MTL_PROBE_WRITE_LOG"))
+		static const char* const path = std::getenv("MTL_PROBE_WRITE_LOG");
+
+		if (path)
 		{
 			struct write_key
 			{

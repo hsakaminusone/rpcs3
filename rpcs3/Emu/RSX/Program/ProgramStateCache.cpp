@@ -342,6 +342,9 @@ vertex_program_utils::vertex_program_metadata vertex_program_utils::analyse_vert
 	}
 
 	result.referenced_inputs_mask |= 1u; // VPOS is always enabled, else no rendering can happen
+	// The metadata carries the hash once, at analysis time, so a consumer that
+	// needs it per draw never has to re-hash the ucode.
+	result.ucode_hash = get_vertex_program_ucode_hash(dst_prog);
 	return result;
 }
 
@@ -476,6 +479,9 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 			result.program_start_offset = index * 16;
 			result.program_ucode_length = 16;
 			result.is_nop_shader = true;
+			result.ucode_hash = get_fragment_program_ucode_hash(
+				static_cast<const u8*>(instBuffer) + result.program_start_offset,
+				result.program_ucode_length);
 			return result;
 		}
 
@@ -544,23 +550,25 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 	}
 
 	result.program_ucode_length = (index - (result.program_start_offset / 16)) * 16;
+	result.ucode_hash = get_fragment_program_ucode_hash(
+		static_cast<const u8*>(instBuffer) + result.program_start_offset,
+		result.program_ucode_length);
 	return result;
 }
 
-usz fragment_program_utils::get_fragment_program_ucode_hash(const RSXFragmentProgram& program)
+usz fragment_program_utils::get_fragment_program_ucode_hash(const void* instbuffer, u32 ucode_length)
 {
 #ifdef ARCH_X64
-	if (program.ucode_length >= 128 && utils::has_avx512_icl())
+	if (ucode_length >= 128 && utils::has_avx512_icl())
 	{
-		return get_fragment_program_ucode_hash_512(program);
+		return get_fragment_program_ucode_hash_512(instbuffer, ucode_length);
 	}
 #endif
 
 	// Checksum as hash with rotated data
-	const void* instbuffer = program.get_data();
 	usz acc0 = 0;
 	usz acc1 = 0;
-	for (int instIndex = 0; instIndex < static_cast<int>(program.ucode_length / 16); instIndex++)
+	for (int instIndex = 0; instIndex < static_cast<int>(ucode_length / 16); instIndex++)
 	{
 		const auto inst = v128::loadu(instbuffer, instIndex);
 		const usz tmp0 = std::rotr(inst._u64[0], instIndex * 2);
@@ -576,6 +584,11 @@ usz fragment_program_utils::get_fragment_program_ucode_hash(const RSXFragmentPro
 		}
 	}
 	return acc0 + acc1;
+}
+
+usz fragment_program_utils::get_fragment_program_ucode_hash(const RSXFragmentProgram& program)
+{
+	return get_fragment_program_ucode_hash(program.get_data(), program.ucode_length);
 }
 
 usz fragment_program_storage_hash::operator()(const RSXFragmentProgram& program) const
@@ -725,7 +738,9 @@ namespace rsx
 		// of every quad.  One line per (program, image address) makes a delivered
 		// word joinable to the store that produced it by address instead of by
 		// matching a value that changes every frame.  Bounded to 512 images.
-		if (const char* src_path = std::getenv("RSX_FP_LITERAL_FIX_LOG"))
+		static const char* const src_path = std::getenv("RSX_FP_LITERAL_FIX_LOG");
+
+		if (src_path)
 		{
 			struct src_entry
 			{
@@ -769,7 +784,9 @@ namespace rsx
 		// from damaging them.  No shipping path reads the environment variable.
 		unsigned s_reversed = 0;
 
-		if (const char* mode = std::getenv("RSX_FP_LITERAL_FIX"))
+		static const char* const mode = std::getenv("RSX_FP_LITERAL_FIX");
+
+		if (mode)
 		{
 			const bool reverse = std::strcmp(mode, "bswap32") == 0;
 			const bool halves = std::strcmp(mode, "halves") == 0;
@@ -898,7 +915,9 @@ namespace rsx
 						}
 						// EXCISE-END fp-producer-ledger
 
-						if (const char* path = std::getenv("RSX_FP_LITERAL_FIX_LOG"))
+						static const char* const path = std::getenv("RSX_FP_LITERAL_FIX_LOG");
+
+						if (path)
 						{
 							if (std::FILE* out = std::fopen(path, "a"))
 							{
@@ -931,7 +950,9 @@ namespace rsx
 		// implausible.  Deduplicated by fp+quad+lane+alt and capped, so a run
 		// logs each distinct stray once.  Independent of RSX_FP_LITERAL_FIX: it
 		// reads the buffer before the oracle (below) would change it.
-		if (const char* path = std::getenv("RSX_FP_STRAY_LOG"))
+		static const char* const stray_path = std::getenv("RSX_FP_STRAY_LOG");
+
+		if (stray_path)
 		{
 			const auto plausible_lane = [](f32 v) -> bool
 			{
@@ -1010,10 +1031,9 @@ namespace rsx
 							s_seen[s_seen_count++] = { rsx_prog.offset, static_cast<u32>(i), lane, alt };
 						}
 
-						if (std::FILE* out = std::fopen(path, "a"))
+												if (std::FILE* out = std::fopen(stray_path, "a"))
 						{
-							std::fprintf(out,
-								"stray fp %u quad %u lane %u raw %08x alt %08x t %g b %g qp %u of %u\n",
+							std::fprintf(out, "stray fp %u quad %u lane %u raw %08x alt %08x t %g b %g qp %u of %u\n",
 								rsx_prog.offset, static_cast<u32>(i), lane, raw, alt,
 								static_cast<f64>(value), static_cast<f64>(candidate),
 								quad_plausible, static_cast<u32>(offsets_cache.size()));
@@ -1034,7 +1054,9 @@ namespace rsx
 		// If another backend hands the shader a different number for the same
 		// draw, the difference is in that backend; if it hands it the same number,
 		// the number is the guest's and the question moves upstream.  Bounded.
-		if (const char* path = std::getenv("RSX_FP_LITERAL_LOG"))
+		static const char* const path = std::getenv("RSX_FP_LITERAL_LOG");
+
+		if (path)
 		{
 			static unsigned s_reports = 0;
 			static u64 s_last_hash = 0;

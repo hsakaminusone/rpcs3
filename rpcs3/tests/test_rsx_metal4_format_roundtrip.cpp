@@ -186,11 +186,10 @@ TEST(MTLFormatRoundTrip, R5G6B5KeepsTheGuestWord)
 	EXPECT_EQ(host_blue, 0x001Fu);
 }
 
-TEST(MTLFormatRoundTrip, ThePackedWordPermutationIsTheIdentityExceptForABGR4)
+TEST(MTLFormatRoundTrip, ThePackedWordPermutationIsAlwaysTheIdentity)
 {
 	// F-3: the guest word and the host word are the same bits for every packed
-	// layout but ABGR4, whose fields sit one place off.  Every word must survive
-	// host -> guest -> host unchanged.
+	// layout.  Every word must survive host -> guest -> host unchanged.
 	for (const u32 value : { 0x0000u, 0x1234u, 0x8001u, 0xFFFFu, 0xF00Fu })
 	{
 		for (const auto layout : { mtl::packed_word_layout::none,
@@ -206,9 +205,41 @@ TEST(MTLFormatRoundTrip, ThePackedWordPermutationIsTheIdentityExceptForABGR4)
 		}
 	}
 
-	// ABGR4 rotates the fields: guest A4R4G4B4 (A high) -> ABGR4Unorm (A low).
-	EXPECT_EQ(mtl::packed_word_to_host(0xA123u, mtl::packed_word_layout::abgr4), 0x123Au);
-	EXPECT_EQ(mtl::packed_word_to_guest(0x123Au, mtl::packed_word_layout::abgr4), 0xA123u);
+	// ABGR4 names the fields from the bottom but keeps the guest bits, which the
+	// sampler's channel swizzle reads back.
+	EXPECT_EQ(mtl::packed_word_to_host(0xA123u, mtl::packed_word_layout::abgr4), 0xA123u);
+	EXPECT_EQ(mtl::packed_word_to_guest(0xA123u, mtl::packed_word_layout::abgr4), 0xA123u);
+}
+
+TEST(MTLFormatRoundTrip, APackedCopyIntoAnABGR4ViewNeedsNoFieldPermutation)
+{
+	// B-3: the copy planner must not rotate an ABGR4 word.  The host word already
+	// holds the guest bits, so an R5G6B5 render target copied through an ABGR4
+	// view is a raw word copy in both directions.
+	mtl::typeless_shuffle first = mtl::typeless_shuffle::bswap32;
+	mtl::typeless_shuffle second = mtl::typeless_shuffle::bswap32;
+
+	ASSERT_TRUE(mtl::plan_typeless_shuffle(MTL::PixelFormat::PixelFormatB5G6R5Unorm,
+		MTL::PixelFormat::PixelFormatABGR4Unorm, first, second));
+	EXPECT_EQ(first, mtl::typeless_shuffle::none);
+	EXPECT_EQ(second, mtl::typeless_shuffle::none);
+
+	ASSERT_TRUE(mtl::plan_typeless_shuffle(MTL::PixelFormat::PixelFormatABGR4Unorm,
+		MTL::PixelFormat::PixelFormatB5G6R5Unorm, first, second));
+	EXPECT_EQ(first, mtl::typeless_shuffle::none);
+	EXPECT_EQ(second, mtl::typeless_shuffle::none);
+
+	// With a plain 32-bit side the only pass is that side's half-word swap;
+	// ABGR4 contributes no field permutation in either direction.
+	ASSERT_TRUE(mtl::plan_typeless_shuffle(MTL::PixelFormat::PixelFormatABGR4Unorm,
+		MTL::PixelFormat::PixelFormatBGRA8Unorm, first, second));
+	EXPECT_EQ(first, mtl::typeless_shuffle::none);
+	EXPECT_EQ(second, mtl::typeless_shuffle::swap_16);
+
+	ASSERT_TRUE(mtl::plan_typeless_shuffle(MTL::PixelFormat::PixelFormatBGRA8Unorm,
+		MTL::PixelFormat::PixelFormatABGR4Unorm, first, second));
+	EXPECT_EQ(first, mtl::typeless_shuffle::swap_16);
+	EXPECT_EQ(second, mtl::typeless_shuffle::none);
 }
 
 TEST(MTLFormatRoundTrip, OnlyThePacked16ColourFormatsNeedAFullConvert)

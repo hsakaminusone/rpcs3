@@ -96,8 +96,8 @@ namespace mtl
 			return MTL::PixelFormat::PixelFormatB5G6R5Unorm;
 		case rsx::surface_color_format::x1r5g5b5_z1r5g5b5:
 		case rsx::surface_color_format::x1r5g5b5_o1r5g5b5:
-			// The A1B5G5R5 border-colour hardware bug forces the RGB swap
-			// (HLD-02 §2.7; 04 §2.3).
+			// BGR5A1Unorm stores A[15] R[14:10] G[9:5] B[4:0], which is the guest
+			// word unchanged.
 			return MTL::PixelFormat::PixelFormatBGR5A1Unorm;
 		case rsx::surface_color_format::x8r8g8b8_z8r8g8b8:
 		case rsx::surface_color_format::x8r8g8b8_o8r8g8b8:
@@ -554,17 +554,12 @@ namespace mtl
 		case packed_word_layout::r5g6b5:
 		case packed_word_layout::bgr5a1:
 		case packed_word_layout::a1bgr5:
-			// F-3: Metal names a packed format from the least significant field,
-			// which is the guest's bit order read from the other end.  These three
-			// host formats therefore carry the guest word unchanged: guest R5G6B5 is
-			// B5G6R5Unorm's R[15:11] G[10:5] B[4:0], guest x1/a1R5G5B5 is
-			// BGR5A1Unorm's A[15] R[14:10] G[9:5] B[4:0], and guest R5G5B5A1 is
-			// A1BGR5Unorm's R[15:11] G[10:6] B[5:1] A[0].
-			return value;
 		case packed_word_layout::abgr4:
-			// Guest A4R4G4B4 puts A in bits 15:12, ABGR4Unorm puts R there and A in
-			// 3:0, so every field moves one place: a rotate left by four.
-			return static_cast<u16>((value << 4) | (value >> 12));
+			// Every packed host layout carries the guest word unchanged.  Metal
+			// names the fields from the least significant one, so the bits are the
+			// guest bits; only the channel naming differs, and the sampler swizzle
+			// applies that (F-3).
+			return value;
 		case packed_word_layout::none:
 		default:
 			return value;
@@ -578,10 +573,8 @@ namespace mtl
 		case packed_word_layout::r5g6b5:
 		case packed_word_layout::bgr5a1:
 		case packed_word_layout::a1bgr5:
-			return value;
 		case packed_word_layout::abgr4:
-			// The inverse of the rotate left above.
-			return static_cast<u16>((value >> 4) | (value << 12));
+			return value;
 		case packed_word_layout::none:
 		default:
 			return value;
@@ -659,27 +652,15 @@ namespace mtl
 
 		typeless_shuffle inverse_packed_shuffle(packed_word_layout layout)
 		{
-			switch (layout)
-			{
-			case packed_word_layout::abgr4:
-				// Host word -> guest word: the rotate left, undone.
-				return typeless_shuffle::abgr4_to_guest;
-			default:
-				// Every other layout is the identity (F-3).
-				return typeless_shuffle::none;
-			}
+			// Every packed host layout carries the guest word unchanged (F-3).
+			(void)layout;
+			return typeless_shuffle::none;
 		}
 
 		typeless_shuffle forward_packed_shuffle(packed_word_layout layout)
 		{
-			switch (layout)
-			{
-			case packed_word_layout::abgr4:
-				// Guest word -> host word.
-				return typeless_shuffle::abgr4_to_host;
-			default:
-				return typeless_shuffle::none;
-			}
+			(void)layout;
+			return typeless_shuffle::none;
 		}
 
 		// Plain host bytes -> the numeric guest 16-bit words the packed

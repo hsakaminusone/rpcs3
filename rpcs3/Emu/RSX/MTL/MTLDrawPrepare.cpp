@@ -1183,8 +1183,11 @@ u32 diagnostic_sampled_count = 0;
 			// the FIFO's next decode overwrites it before anything reads it.
 			u32 saved_base_index = state.registers[NV4097_SET_VERTEX_DATA_BASE_INDEX];
 			u32 saved_base_offset = state.registers[NV4097_SET_VERTEX_DATA_BASE_OFFSET];
-			std::array<u32, 16> saved_array_offsets{};
-			std::array<u32, 512 * 4> saved_constants{};
+			// Both are filled before they are read: every array offset below, and
+			// the constant file only when the clause carried an update.  Leaving
+			// them uninitialized avoids zeroing 8 KB per draw.
+			std::array<u32, 16> saved_array_offsets;
+			std::array<u32, 512 * 4> saved_constants;
 			u32 saved_constant_load = state.registers[NV4097_SET_TRANSFORM_CONSTANT_LOAD];
 
 			for (u32 index = 0; index < 16; ++index)
@@ -1761,9 +1764,9 @@ u32 diagnostic_sampled_count = 0;
 
 		// A-1: how long a covered miss waits for its interpreter link.  The link is
 		// a device-side compile of a library that is already built, so a healthy
-		// one returns in well under this; the bound exists only so a stuck device
-		// cannot freeze the RSX thread.
-		constexpr std::chrono::milliseconds interpreter_link_wait_ms{ 250 };
+		// one returns in well under this; the bound is one frame, so a link that
+		// is not ready skips the draw instead of stalling the FIFO (P-4).
+		constexpr std::chrono::milliseconds interpreter_link_wait_ms{ 16 };
 
 		interpreter_request interpreted_request;
 		std::shared_ptr<const interpreter_pipeline> interpreted;
@@ -1787,8 +1790,10 @@ u32 diagnostic_sampled_count = 0;
 		// it has no cover for an async first-use miss: the draw would yield and
 		// drop a frame's worth of geometry.  Vulkan compiles those programs
 		// synchronously for the same reason (VKGSRender.cpp:2045-2047).
-		const bool compile_async = shadermode != shader_mode::recompiler &&
-		                           !(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
+		// P-4: depth-range emulation is no longer a reason to compile on the RSX
+		// thread.  The interpreter refuses it, so an async miss skips the draw for
+		// the frame or two the link takes, exactly as plain async does.
+		const bool compile_async = shadermode != shader_mode::recompiler;
 
 		// Metal has no depth-bounds or sample-mask pipeline field, so the fragment
 		// stage emulates them.  Both cost hidden-surface removal, so the draw's
@@ -1868,7 +1873,7 @@ u32 diagnostic_sampled_count = 0;
 			// library or link on the compiler and reports `pending` without
 			// waiting, so the RSX thread never stalls here (C17/C26).
 			if (interpreter_enabled &&
-				frame.interpreter.build_request(*m_ctx, m_ctx->program.vertex_program, m_ctx->program.fragment_program,
+				frame.interpreter.build_request(*m_ctx, m_ctx->program.vertex_program, fragment_key,
 					m_ctx->program.vp_metadata, m_ctx->program.fp_metadata, interpreted_request))
 			{
 				interpreter_requested = true;
@@ -1909,14 +1914,16 @@ u32 diagnostic_sampled_count = 0;
 
 		if (interpreter_only && !(program && program->state) && interpreter_state != interpreter_status::ready)
 		{
-			// LLD §10.4: interpreter-only keeps the no-skip guarantee.  A pending
-			// link is waited for (bounded) so the real shader is not compiled on
-			// the RSX thread; only a refused or permanently failed request builds
-			// the real pipeline synchronously (N20).
+			// LLD §10.4: interpreter-only keeps the no-skip guarantee.  B-9: the
+			// prebuild (M-20) has already compiled the variant, so a pending link
+			// here is a miss the 16 ms bound covers; the old 2 s wait stalled the
+			// RSX thread for every first-use miss.  A request that is still pending
+			// after the bound falls through to the synchronous build, as a refusal
+			// does, rather than dropping the draw.
 			if (interpreter_requested && interpreter_state == interpreter_status::pending)
 			{
 				interpreter_state = frame.interpreter.wait(interpreted_request, interpreter_properties,
-					interpreted, std::chrono::milliseconds(2000));
+					interpreted, interpreter_link_wait_ms);
 			}
 
 			if (interpreter_state != interpreter_status::ready)
@@ -1925,15 +1932,17 @@ u32 diagnostic_sampled_count = 0;
 			}
 		}
 
-		// A-1: every miss is covered when the interpreter is enabled.  A request it
-		// stood aside on is one it cannot render faithfully yet (its refusal set),
-		// so the real pipeline is built here rather than the draw being yielded
-		// away; only a device-level failure now leaves a draw with no pipeline.
-		// The plain async modes keep the shared contract and yield: they have no
-		// interpreter, so building here would turn them synchronous.
+		// P-4: a program the interpreter refused must not be compiled on the RSX
+		// thread.  The async job was already queued by the cache miss, so skip
+		// this draw and let end()/begin() publish the link, which is plain
+		// async's contract.  Interpreter-only keeps its no-skip guarantee below.
 		if (!interpreter_only && interpreter_enabled && !interpreted && !(program && program->state))
 		{
-			build_real(false);
+			// TODO(excise): level 2; a refusal the async link will cover.
+			MTL_PROBE_LATCH(2, "draw/skipped interpreter refusal");
+			mtl::stats::get().draws_skipped_compiling.fetch_add(1, std::memory_order_relaxed);
+			std::this_thread::yield();
+			return false;
 		}
 
 		if (interpreted && !(program && program->state))
@@ -2114,6 +2123,22 @@ u32 diagnostic_sampled_count = 0;
 			}
 			else
 			{
+				// The block is copied from live guest memory, while its key and its
+				// length were measured at prefetch.  If the guest rewrote the ucode
+				// between the two, the copy can lack the END bit the key names.  Refuse
+				// the interpreter for this draw instead of running the wrong block;
+				// the real pipeline's async build is already in flight.
+				const auto& fragment = m_ctx->program.fragment_program;
+
+				if (program_hash_util::fragment_program_utils::get_fragment_program_ucode_hash(fragment) !=
+					m_ctx->program.fp_metadata.ucode_hash)
+				{
+					note_draw_dropped("interpreter-fragment-mutated");
+					MTL_PROBE_LATCH(2, "interpreter/reject mutated fragment ucode");
+					frame.interpreter_active = false;
+					return false;
+				}
+
 				const u64 block_size = 16 + m_ctx->program.fp_metadata.program_ucode_length;
 				u32 offset = 0;
 				void* block = ring.alloc(block_size, offset, 256);
@@ -2129,7 +2154,7 @@ u32 diagnostic_sampled_count = 0;
 				header[0] = m_ctx->register_state->shader_control();
 				header[1] = m_ctx->program.fragment_program.texture_state.texture_dimensions;
 				header[2] = resident;
-				header[3] = 0;
+				header[3] = m_ctx->program.fp_metadata.program_ucode_length / 16;
 				std::memcpy(static_cast<std::byte*>(block) + 16, m_ctx->program.fragment_program.get_data(), m_ctx->program.fp_metadata.program_ucode_length);
 
 				frame.interpreter_fragment_instructions = ring.address_of(offset);
@@ -2544,8 +2569,11 @@ u32 diagnostic_sampled_count = 0;
 			const u32 saved_base_index = state.registers[NV4097_SET_VERTEX_DATA_BASE_INDEX];
 			const u32 saved_base_offset = state.registers[NV4097_SET_VERTEX_DATA_BASE_OFFSET];
 			const u32 saved_constant_load = state.registers[NV4097_SET_TRANSFORM_CONSTANT_LOAD];
-			std::array<u32, 16> saved_array_offsets{};
-			std::array<u32, 512 * 4> saved_constants{};
+			// Both are filled before they are read: every array offset below, and
+			// the constant file only when the clause carried an update.  Leaving
+			// them uninitialized avoids zeroing 8 KB per draw.
+			std::array<u32, 16> saved_array_offsets;
+			std::array<u32, 512 * 4> saved_constants;
 
 			for (u32 index = 0; index < 16; ++index)
 			{

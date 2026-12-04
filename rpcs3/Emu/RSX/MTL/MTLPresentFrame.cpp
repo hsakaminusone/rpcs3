@@ -596,13 +596,8 @@ namespace mtl
 		// eye once, on the RSX recorder, and hand the copies to the request.  They
 		// are released through the hand-over's external fence, so they outlive the
 		// composition and the RSX thread never waits for it.
-		const auto copy = [&](MTL::Texture* image) -> MTL::Texture*
+		const auto make_snapshot = [&](MTL::Texture* image) -> MTL::Texture*
 		{
-			if (!image)
-			{
-				return nullptr;
-			}
-
 			MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
 			descriptor->setTextureType(MTL::TextureType2D);
 			descriptor->setPixelFormat(image->pixelFormat());
@@ -611,6 +606,101 @@ namespace mtl
 			descriptor->setUsage(MTL::TextureUsageShaderRead);
 			MTL::Texture* snapshot = resources.new_texture(descriptor, MTL::StorageModePrivate);
 			descriptor->release();
+			return snapshot;
+		};
+
+		// B-5: a matching ring entry is reused only once the previous composition
+		// has completed.  While present is still busy the flip falls back to a
+		// transient texture, exactly as it did before the ring existed, rather than
+		// overwriting an image the present queue is reading.  `leased` keeps the
+		// two eyes of one flip from sharing an entry.
+		std::array<MTL::Texture*, 3> leased{};
+
+		const auto acquire_snapshot = [&](MTL::Texture* image, bool& transient) -> MTL::Texture*
+		{
+			transient = false;
+			const bool reusable = resources.external_fence_ready();
+
+			auto lease = [&](MTL::Texture* snapshot) -> MTL::Texture*
+			{
+				for (MTL::Texture*& used : leased)
+				{
+					if (!used)
+					{
+						used = snapshot;
+						break;
+					}
+				}
+
+				return snapshot;
+			};
+
+			auto is_leased = [&](MTL::Texture* snapshot)
+			{
+				return std::find(leased.begin(), leased.end(), snapshot) != leased.end();
+			};
+
+			if (reusable)
+			{
+				for (const frame_resources::present_snapshot& entry : m_frame_resources->present_snapshots)
+				{
+					if (entry.image && !is_leased(entry.image) && entry.format == image->pixelFormat() &&
+						entry.width == image->width() && entry.height == image->height())
+					{
+						return lease(entry.image);
+					}
+				}
+
+				for (frame_resources::present_snapshot& entry : m_frame_resources->present_snapshots)
+				{
+					if (!entry.image)
+					{
+						entry.image = make_snapshot(image);
+
+						if (!entry.image)
+						{
+							return nullptr;
+						}
+
+						entry.width = static_cast<u32>(image->width());
+						entry.height = static_cast<u32>(image->height());
+						entry.format = image->pixelFormat();
+						return lease(entry.image);
+					}
+				}
+
+				// The ring is full and every entry is free.  Replace the oldest; the
+				// present gate makes the release safe.
+				frame_resources::present_snapshot& entry = m_frame_resources->present_snapshots[m_frame_resources->present_snapshot_cursor];
+				m_frame_resources->present_snapshot_cursor = (m_frame_resources->present_snapshot_cursor + 1) %
+					static_cast<u32>(m_frame_resources->present_snapshots.size());
+				resources.defer_release_present(entry.image);
+				entry.image = make_snapshot(image);
+
+				if (!entry.image)
+				{
+					return nullptr;
+				}
+
+				entry.width = static_cast<u32>(image->width());
+				entry.height = static_cast<u32>(image->height());
+				entry.format = image->pixelFormat();
+				return lease(entry.image);
+			}
+
+			transient = true;
+			return make_snapshot(image);
+		};
+
+		const auto copy = [&](MTL::Texture* image) -> MTL::Texture*
+		{
+			if (!image)
+			{
+				return nullptr;
+			}
+
+			bool transient = false;
+			MTL::Texture* snapshot = acquire_snapshot(image, transient);
 
 			if (!snapshot)
 			{
@@ -621,7 +711,11 @@ namespace mtl
 
 			if (!encoder)
 			{
-				resources.defer_release(snapshot);
+				if (transient)
+				{
+					resources.defer_release_present(snapshot);
+				}
+
 				return nullptr;
 			}
 
@@ -634,7 +728,13 @@ namespace mtl
 				MTL::Size::Make(image->width(), image->height(), 1),
 				snapshot, 0, 0, MTL::Origin::Make(0, 0, 0));
 
-			resources.defer_release(snapshot);
+			// A ring-owned snapshot stays in the ring; only the fallback copy is
+			// released through the present timeline.
+			if (transient)
+			{
+				resources.defer_release_present(snapshot);
+			}
+
 			return snapshot;
 		};
 
@@ -646,10 +746,11 @@ namespace mtl
 
 			if (!image)
 			{
-				// The copy is an optimisation of the hand-over, not the present
-				// itself.  A failed allocation keeps the live source, which is what
-				// the path used before the snapshot existed.
-				return source;
+				// B-5: present must only ever see a snapshot; returning the live
+				// surface would let the surface trim free it while the present queue
+				// reads it.  An allocation failure drops this composition instead.
+				rsx_log.error("Metal 4: the present snapshot could not be created; dropping the composition");
+				return {};
 			}
 
 			result.image = image;
@@ -661,7 +762,10 @@ namespace mtl
 
 			if (!image)
 			{
-				return source;
+				// B-5: see the first eye above.  A stereo request whose second eye
+				// has no snapshot cannot expose either eye's surface.
+				rsx_log.error("Metal 4: the second present snapshot could not be created; dropping the composition");
+				return {};
 			}
 
 			result.image2 = image;
@@ -1307,7 +1411,9 @@ namespace mtl
 			// N38: the RSX-side output tier still needs the retire for the
 			// capture-with-overlays renderer.  The present ring's output tier is
 			// present-owned and is retired by the present thread after its compose.
-			resources.output.retire_overlays(RSX(m_ctx)->overlay_manager());
+			// B-6: drop this tier's temporary images, but leave the manager's shared
+			// dirty list for the present tier, which owns the final dispose.
+			resources.output.retire_overlays(RSX(m_ctx)->overlay_manager(), false);
 
 			// The cache retires the temporary subresources and the predictor state of
 			// the frame that just ended (GLPresent.cpp:535).
@@ -1780,7 +1886,8 @@ namespace mtl
 		// The area outside the aspect rectangle is the letterbox, and it is black
 		// (GLPresent.cpp:279).
 		attachment->setLoadAction(MTL::LoadActionClear);
-		attachment->setStoreAction(MTL::StoreActionStore);
+					// B-4: the recorder chooses the action at the pass close.
+			attachment->setStoreAction(MTL::StoreActionUnknown);
 		attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
 		// The drawable is the pass's only attachment.  Metal sizes a pass from
 		// its attachments, but the fault record and the validation layer read the

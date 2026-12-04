@@ -139,8 +139,8 @@ namespace mtl
 	// from the most significant one.  Apple documents B5G6R5Unorm as stored
 	// `gggbbbbb rrrrrggg`, i.e. blue in bits 4:0 and red in bits 15:11, and
 	// MoltenVK relies on the same reading for every packed format it maps.  The
-	// guest pack is named from the top, so the two agree for four of these five
-	// layouts and only ABGR4 needs a permutation.
+	// guest pack is named from the top, so every layout carries the guest word
+	// unchanged; only the channel naming differs.
 	enum class packed_word_layout
 	{
 		none,
@@ -150,19 +150,13 @@ namespace mtl
 		abgr4,    // ABGR4Unorm:  R[15:12] G[11:8] B[7:4] A[3:0] (guest a4r4g4b4)
 	};
 
-	// F-3: the same fact as a single table, so the CPU permutation, the GPU
-	// kernel and the sampler swizzle cannot disagree.  Each entry is the host
-	// field that holds the guest field of the same name.
-	constexpr bool packed_layout_names_from_lsb = true;
-
 	// The layout of a host pixel format, or `none` for a plain/unhandled format.
 	packed_word_layout get_packed_word_layout(MTL::PixelFormat format);
 
 	// Guest packed word <-> host packed word.  Both are the numeric 16-bit word,
-	// not the bytes; the uploader and the plane helpers already byte-swap.  The
-	// inverse of `packed_word_to_host` is `packed_word_to_guest`.  `r5g6b5`,
-	// `bgr5a1` and `a1bgr5` are the identity; only `abgr4` is a rotation, and a
-	// rotation by four is not its own inverse (F-3).
+	// not the bytes; the uploader and the plane helpers already byte-swap.  Every
+	// layout is the identity, because the host packed word keeps the guest bits
+	// (F-3).
 	u16 packed_word_to_host(u16 guest_value, packed_word_layout layout);
 	u16 packed_word_to_guest(u16 host_value, packed_word_layout layout);
 
@@ -182,8 +176,6 @@ namespace mtl
 		bswap16,              // reverse the bytes of each 16-bit word
 		bswap32,              // reverse the bytes of each 32-bit word
 		swap_16,              // exchange the two 16-bit halves of each 32-bit word
-		abgr4_to_host,        // guest A4R4G4B4 word -> ABGR4Unorm word (rotate left 4)
-		abgr4_to_guest,       // ABGR4Unorm word -> guest A4R4G4B4 word (rotate right 4)
 	};
 
 	// Plan the shuffle a colour typeless copy needs between two host pixel formats

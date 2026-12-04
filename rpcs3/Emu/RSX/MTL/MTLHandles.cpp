@@ -145,7 +145,19 @@ namespace mtl
 		{
 			view->disown();
 			m_resources->defer_release(image);
-			texture_view_generation.fetch_add(1, std::memory_order_release);
+
+			const u32 slot = retired_view_count.fetch_add(1, std::memory_order_acq_rel);
+
+			if (slot < retired_view_capacity)
+			{
+				retired_view_ids[slot].store(view->view_id(), std::memory_order_release);
+			}
+			else
+			{
+				// More views retired between two draws than the ring holds.  The
+				// renderer falls back to dirtying every unit for that draw.
+				retired_view_overflow.store(true, std::memory_order_release);
+			}
 		}
 
 		view.reset();

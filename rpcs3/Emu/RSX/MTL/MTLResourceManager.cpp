@@ -473,6 +473,7 @@ namespace mtl
 		}
 
 		m_guest_blocks.clear();
+		m_guest_pages.clear();
 
 		{
 			std::lock_guard lock(m_mapping_lock);
@@ -577,14 +578,10 @@ namespace mtl
 		// an import from before the remap (R1-window).
 		process_pending_mappings();
 
-		for (auto it = m_guest_blocks.rbegin(); it != m_guest_blocks.rend(); ++it)
+		if (guest_block* block = find_guest_block(address, sizeof(u32)))
 		{
-			if (address >= it->base && static_cast<u64>(address) + sizeof(u32) <= static_cast<u64>(it->base) + it->size)
-			{
-				it->last_used = ++m_guest_use_clock;
-				offset = address - it->base;
-				return it->buffer;
-			}
+			offset = address - block->base;
+			return block->buffer;
 		}
 
 		// The host page is the unit of a guest mapping, so it is the unit of the
@@ -730,6 +727,7 @@ namespace mtl
 
 			m_guest_blocks.erase(std::remove_if(m_guest_blocks.begin(), m_guest_blocks.end(),
 				[](const guest_block& block) { return block.buffer == nullptr; }), m_guest_blocks.end());
+			rebuild_guest_pages();
 
 			MTL::Buffer* buffer = m_device->newBuffer(vm::g_sudo_addr + base, length,
 				MTL::ResourceStorageModeShared, nullptr);
@@ -744,6 +742,7 @@ namespace mtl
 
 			m_residency.make_persistent(buffer);
 			m_guest_blocks.push_back({ base, length, buffer, ++m_guest_use_clock });
+			index_guest_block(static_cast<u32>(m_guest_blocks.size() - 1));
 
 			// A guest can map a very large number of small blocks, and every one
 			// would stay resident for the session.  The window still resolves an
@@ -763,6 +762,7 @@ namespace mtl
 				// may still be referenced by this frame's state (R1-window).
 				defer_release(victim->buffer);
 				m_guest_blocks.erase(victim);
+				rebuild_guest_pages();
 				stats::get().guest_import_evictions.fetch_add(1, std::memory_order_relaxed);
 			}
 
@@ -770,18 +770,65 @@ namespace mtl
 		}
 	}
 
-	MTL::Buffer* resource_manager::guest_buffer_for(u32 address, u64 length, u32& offset)
+	void resource_manager::rebuild_guest_pages()
 	{
-		process_pending_mappings();
+		m_guest_pages.clear();
 
+		for (u32 index = 0; index < m_guest_blocks.size(); ++index)
+		{
+			index_guest_block(index);
+		}
+	}
+
+	void resource_manager::index_guest_block(u32 index)
+	{
+		const guest_block& block = m_guest_blocks[index];
+		const u64 end = static_cast<u64>(block.base) + block.size;
+
+		for (u64 page = block.base & ~0xfffull; page < end; page += 0x1000)
+		{
+			m_guest_pages[static_cast<u32>(page >> 12)] = index;
+		}
+	}
+
+	resource_manager::guest_block* resource_manager::find_guest_block(u32 address, u64 length)
+	{
+		// The common case: one import covers the whole range and its first page
+		// names it.  A later import overwrites the page entry, matching the old
+		// reverse-order scan.
+		if (const auto it = m_guest_pages.find(address >> 12); it != m_guest_pages.end())
+		{
+			guest_block& block = m_guest_blocks[it->second];
+
+			if (address >= block.base && static_cast<u64>(address) + length <= static_cast<u64>(block.base) + block.size)
+			{
+				block.last_used = ++m_guest_use_clock;
+				return &block;
+			}
+		}
+
+		// A range can span two imports, or start in one that does not cover it.
+		// The reverse scan preserves the previous choice in that rare case.
 		for (auto it = m_guest_blocks.rbegin(); it != m_guest_blocks.rend(); ++it)
 		{
 			if (address >= it->base && static_cast<u64>(address) + length <= static_cast<u64>(it->base) + it->size)
 			{
 				it->last_used = ++m_guest_use_clock;
-				offset = address - it->base;
-				return it->buffer;
+				return &*it;
 			}
+		}
+
+		return nullptr;
+	}
+
+	MTL::Buffer* resource_manager::guest_buffer_for(u32 address, u64 length, u32& offset)
+	{
+		process_pending_mappings();
+
+		if (guest_block* block = find_guest_block(address, length))
+		{
+			offset = address - block->base;
+			return block->buffer;
 		}
 
 		offset = address;
@@ -938,7 +985,7 @@ namespace mtl
 		// first safe moment (one queue, monotone values).
 		if (m_open_commit_value)
 		{
-			m_pending_releases.push_back({ m_open_commit_value, allocation, event, event_value });
+			m_pending_releases.push_back({ m_open_commit_value, allocation, event, event_value, false });
 			return;
 		}
 
@@ -946,6 +993,29 @@ namespace mtl
 		// old rule deferred it to the next slot rotation; that was a workaround for
 		// a missing stamp, not a lifetime requirement.
 		retire(allocation);
+	}
+
+	void resource_manager::defer_release_present(MTL::Allocation* allocation)
+	{
+		if (!allocation)
+		{
+			return;
+		}
+
+		// No open commit means no RSX work names the snapshot, but the present
+		// queue can still read it, so it keeps the external gate.
+		if (!m_open_commit_value)
+		{
+			m_pending_releases.push_back({ 0, allocation, nullptr, 0, true });
+			return;
+		}
+
+		defer_release(allocation);
+
+		if (!m_pending_releases.empty() && m_pending_releases.back().allocation == allocation)
+		{
+			m_pending_releases.back().external = true;
+		}
 	}
 
 	void resource_manager::hold_external()
@@ -996,13 +1066,10 @@ namespace mtl
 			return;
 		}
 
-		// F-6: objects the present queue reads must survive both timelines.  A
-		// hand-over that has not committed yet holds every release; a committed one
-		// holds them until its present commit has actually run.
-		if (!external_fence_ready())
-		{
-			return;
-		}
+		// B-5: only a release the present queue samples takes the external gate.
+		// A surface, a ring block or a retired view is owned by the RSX timeline,
+		// so a busy present queue must not hold all of them (M-1).
+		const bool external_ready = external_fence_ready();
 
 		// The timeline is monotone and one queue orders every commit, so an entry
 		// whose value the event has reached can reference nothing in flight.
@@ -1013,7 +1080,9 @@ namespace mtl
 			pending_release& entry = m_pending_releases[index];
 
 			const bool rsx_done = entry.value <= signaled_value;
-			const bool present_done = !entry.event || entry.event->signaledValue() >= entry.event_value;
+			const bool present_done = entry.external
+				? external_ready
+				: (!entry.event || entry.event->signaledValue() >= entry.event_value);
 
 			if (rsx_done && present_done)
 			{

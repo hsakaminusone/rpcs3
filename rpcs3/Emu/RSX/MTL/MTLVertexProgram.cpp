@@ -134,6 +134,17 @@ namespace mtl
 			"	draw_parameters_t draw_parameters[];\n"
 			"};\n\n";
 
+		// P-2: hardware conditional render.  The argument table binds this slot to
+		// the query's visibility counter while a conditional region is active and
+		// to a word of all ones otherwise, so the branch below is a single load in
+		// the common case.  This is the same emulation VK uses when it has no
+		// native conditional rendering (VKVertexProgram.cpp:118-135, :450-458).
+		OS <<
+			"layout(std430, set=0, binding=" << conditional_render_predicate_slot << ") readonly restrict buffer ConditionalRenderBuffer\n"
+			"{\n"
+			"\tuint cr_predicate_value;\n"
+			"};\n\n";
+
 		// MSL has no push constants; MTLShader.cpp maps this block onto the
 		// substituted slot vertex_draw_params_slot (HLD-05 §3.3, §3.2 †).
 		OS <<
@@ -376,6 +387,16 @@ namespace mtl
 
 		OS << "void main ()\n";
 		OS << "{\n\n";
+
+		// P-2: a zero count means the conditional region is skipped.  A clip-space
+		// position at w = -1 is outside the frustum, and returning before vs_main
+		// leaves every varying undefined, which is legal for a primitive the
+		// clipper discards.
+		OS << "	if (cr_predicate_value == 0)\n";
+		OS << "	{\n";
+		OS << "		gl_Position = vec4(0., 0., 0., -1.);\n";
+		OS << "		return;\n";
+		OS << "	}\n\n";
 
 		OS << "	vs_main();\n\n";
 

@@ -215,12 +215,12 @@ static AVX512_ICL_FUNC u32 fragment_constant_slots(__m512i lo, __m512i hi)
 	return _pext_u32(candidateBits & ~flowControlBits, 0x88888888u);
 }
 
-static AVX512_ICL_FUNC NEVER_INLINE usz get_fragment_program_ucode_hash_512(const RSXFragmentProgram& program)
+static AVX512_ICL_FUNC NEVER_INLINE usz get_fragment_program_ucode_hash_512(const void* const_data, u32 ucode_length)
 {
 	// Each instruction slot occupies two 64-bit lanes
-	const usz slots = program.ucode_length / 16;
+	const usz slots = ucode_length / 16;
 
-	const u8* instBuffer = static_cast<const u8*>(program.get_data());
+	const u8* instBuffer = static_cast<const u8*>(const_data);
 	__m512i acc0 = _mm512_setzero_si512();
 	__m512i acc1 = _mm512_setzero_si512();
 

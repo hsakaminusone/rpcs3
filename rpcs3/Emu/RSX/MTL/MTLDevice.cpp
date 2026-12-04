@@ -109,6 +109,19 @@ namespace mtl
 		return false;
 	}
 
+	u32 device::performance_core_count()
+	{
+		u32 count = 0;
+		usz size = sizeof(count);
+
+		if (sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nullptr, 0) != 0)
+		{
+			return 0;
+		}
+
+		return count;
+	}
+
 	std::unique_ptr<device> device::create()
 	{
 		// init creates many autoreleased framework objects on the RSX thread, which
@@ -264,8 +277,13 @@ namespace mtl
 
 		// Let the compiler keep more than one pipeline in flight.  The default is
 		// NO, which serialises library and link work behind the RSX thread's
-		// submission rate (C30).
-		m_device->setShouldMaximizeConcurrentCompilation(true);
+		// submission rate (C30).  P-5: on a 1P or 2P machine the compilers would
+		// take the only fast cores, so leave the default there and let the pool
+		// cap below keep the work small.
+		if (const u32 p_cores = performance_core_count(); p_cores > 2)
+		{
+			m_device->setShouldMaximizeConcurrentCompilation(true);
+		}
 
 		// A device removal cannot be recovered by this backend.  The observer only
 		// stops new shader submissions; the existing RSX fatal path stops the frame
@@ -985,7 +1003,11 @@ namespace mtl
 		// the last; the draw path rotates every primitive group so the two agree
 		// (MTL/MTLGSRender.cpp, Common/BufferUtils.cpp expand_indexed_flat).
 		cfg.supports_last_provoking_vertex = true;
-		cfg.supports_hw_conditional_render = false;// bring-up: CPU skip (HLD-04 §3.6)
+		// P-2: the vertex stage reads the query's visibility counter and discards the
+		// primitive when it is zero, so the shared evaluation never has to drain the
+		// GPU on the RSX thread.  The predicate slot is always bound (zcull's
+		// all-ones word outside a conditional region).
+		cfg.supports_hw_conditional_render = true;
 		// The guest label is memory the CPU parser reads at the acquire.  A host
 		// store at the release is visible to that read immediately, which is what
 		// VK and GL do by default (VK: nv47_sync.hpp:83 with the setting off;

@@ -103,7 +103,8 @@ namespace rsx
 
 		static bool enabled()
 		{
-			return std::getenv("RSX_FP_WATCH_LOG") != nullptr;
+			static const bool value = std::getenv("RSX_FP_WATCH_LOG") != nullptr;
+			return value;
 		}
 
 		static entry* slots()

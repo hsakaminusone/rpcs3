@@ -1,4 +1,16 @@
 #include "stdafx.h"
+
+// EXCISE-BEGIN ppu-cache-flavour
+// TODO(excise): level 5; the dev build's objects may contain the store hook, so
+// they must never share a file name with a release object.  Release removes this
+// define and the fallback below leaves the tag empty.
+#define RPCS3_PPU_OBJECT_FLAVOUR "-dev"
+// EXCISE-END ppu-cache-flavour
+
+#ifndef RPCS3_PPU_OBJECT_FLAVOUR
+#define RPCS3_PPU_OBJECT_FLAVOUR ""
+#endif
+
 #include "Utilities/ppu_patch.h"
 #include "Utilities/JIT.h"
 #include "Utilities/StrUtil.h"
@@ -5796,6 +5808,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				contains_symbol_resolver,
 				daz_and_ftz,
 				accurate_vest,
+				fp_stage_watch,
 
 				__bitset_enum_max
 			};
@@ -5828,14 +5841,21 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				settings += ppu_settings::daz_and_ftz;
 			if (g_cfg.core.ppu_set_vest)
 				settings += ppu_settings::accurate_vest;
+			// EXCISE-BEGIN fp-stage-store-watch-settings
+			// TODO(excise): level 5; the translator only emits the store hook when
+			// a watch is active, so the choice is part of the object identity.
+			// Without this a cached object from either state could be loaded into
+			// the other.
+			if (vm::fp_stage_watch_enabled())
+				settings += ppu_settings::fp_stage_watch;
+			// EXCISE-END fp-stage-store-watch-settings
 
 			// Write version, hash, CPU, settings.  The hash covers the guest
 			// module bytes, not the translator, so this literal must be bumped
 			// whenever PPUTranslator's emitted code changes -- otherwise the old
-			// object is loaded from cache and the change never runs.  v10 is the
-			// stage-store-watch hook; without it every cached object predates the
-			// hook and no PPU store is ever reported.
-			fmt::append(obj_name, "v10-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			// object is loaded from cache and the change never runs.  v11 emits
+			// the store hook only when a watch is active; v10 always emitted it.
+			fmt::append(obj_name, "v11" RPCS3_PPU_OBJECT_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())

@@ -183,7 +183,7 @@ namespace mtl
 
 		// MR1: this command writes only `dst`, so a batch of uploads to different
 		// textures does not need the intra-encoder edge between them.
-		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(dst->value());
+		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(root_texture_resource(dst->value()));
 		if (!encoder)
 		{
 			return;
@@ -617,7 +617,7 @@ namespace mtl
 
 		// MR1: the clear writes only `image`; consecutive clears of different
 		// images are disjoint.
-		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(image->value());
+		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(root_texture_resource(image->value()));
 		if (!encoder)
 		{
 			return;
@@ -679,6 +679,10 @@ namespace mtl
 		MTL_PERF_SCOPE(1, "texture/readback copy");
 		ensure(exists());
 
+		// A retry starts a new synchronization; only the empty branch below may
+		// retire this one without a copy.
+		flush_skipped = false;
+
 		// TODO(excise): level 2; a host image read back to guest memory, with the
 		// guest format.  A depth guest format here is the depth-plane path.  One
 		// latch per branch, because a latch registers its name once per call site.
@@ -730,29 +734,18 @@ namespace mtl
 		// that shape, a scaled copy into a pooled temporary gives the read-back an
 		// image it can address (VKTextureCache.h:238-262).  A depth image cannot be
 		// a colour attachment, so a scaled depth read-back keeps the old crop.
-		std::unique_ptr<texture> readback_helper;
-
 		if (target->width() != readback_width || target->height() != readback_height)
 		{
 			if (!is_depth_format(target->pixel_format()) && cmd.get_blitter())
 			{
-				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
-					target->pixel_format(), readback_width, readback_height, false);
-				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
-				MTL::Texture* image = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
-				descriptor->release();
-
-				if (image)
+				if (texture* helper = static_cast<mtl::texture_cache*>(m_tex_cache)->acquire_readback_helper(cmd, target->pixel_format(), readback_width, readback_height))
 				{
-					readback_helper = std::make_unique<texture>(&cmd.resources());
-					readback_helper->assign(image);
-
-					cmd.get_blitter()->scale_image(cmd, target->value(), image,
+					cmd.get_blitter()->scale_image(cmd, target->value(), helper->value(),
 						areai{0, 0, static_cast<s32>(target->width()), static_cast<s32>(target->height())},
 						areai{0, 0, static_cast<s32>(readback_width), static_cast<s32>(readback_height)},
 						true);
 
-					target = readback_helper.get();
+					target = helper;
 				}
 			}
 			else if (cmd.get_blitter())
@@ -774,24 +767,11 @@ namespace mtl
 
 				if (!combined || stencil_source)
 				{
-					MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
-						target->pixel_format(), readback_width, readback_height, false);
-					descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
-					MTL::Texture* image = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
-					descriptor->release();
-
-					if (image)
+					if (texture* helper = static_cast<mtl::texture_cache*>(m_tex_cache)->acquire_readback_helper(cmd, target->pixel_format(), readback_width, readback_height))
 					{
-						readback_helper = std::make_unique<texture>(&cmd.resources());
-						readback_helper->assign(image);
-
-						if (cmd.get_blitter()->scale_depth_image(cmd, target->value(), image, stencil_source))
+						if (cmd.get_blitter()->scale_depth_image(cmd, target->value(), helper->value(), stencil_source))
 						{
-							target = readback_helper.get();
-						}
-						else
-						{
-							readback_helper.reset();
+							target = helper;
 						}
 					}
 				}
@@ -856,10 +836,25 @@ namespace mtl
 		// A trimmed region can be empty: the section's confirmed range may not
 		// intersect the rectangle at all.  There is nothing to copy to guest memory,
 		// and asserting here aborts a title that simply flushed an empty section
-		// (C12).
+		// (C12).  The synchronization is still complete, so mark it as such and
+		// tell flush() that this is a no-copy retirement; leaving synchronized
+		// false made flush_set() call flush() and its ensure() aborted the RSX
+		// thread.
 		if (!transfer_width || !transfer_height)
 		{
+			synchronized = true;
+			flush_skipped = true;
+			sync_timestamp = rsx::get_shared_tag();
 			return;
+		}
+
+		// P-3: a second read-back can arrive before the first is mapped.  Complete
+		// the pending one before this call can move or reuse its staging plane or
+		// its transformed-copy plane; otherwise the first copy's destination is
+		// freed while it is still pending.
+		if (m_readback_cmd || m_readback_encode != readback_encode::none)
+		{
+			flush_deferred_readback();
 		}
 
 		const u32 staging_size = std::max<u32>(rsx_pitch * readback_height, static_cast<u32>(get_section_size()));
@@ -904,7 +899,7 @@ namespace mtl
 			if (dst_offset < length)
 			{
 				std::memset(static_cast<u8*>(staging) + dst_offset, 0,
-					std::min<u64>(static_cast<u64>(rsx_pitch) * transfer_height, length - dst_offset));
+					std::min<u64>(static_cast<u64>(rsx_pitch) * readback_height, length - dst_offset));
 			}
 		}
 
@@ -933,10 +928,13 @@ namespace mtl
 			const u32 bpp = rsx::get_format_block_size_in_bytes(gcm_format);
 			const u32 plane_pitch = transfer_width * 4;
 			const u32 plane_rows = transfer_height;
-			const command_recorder::upload_allocation plane =
-				cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows, 4);
+			const u32 stencil_pitch = (transfer_width + 3u) & ~3u;
+			const bool combined = rsx::is_depth_stencil_format(depth_format);
+			const u64 depth_bytes = static_cast<u64>(plane_pitch) * plane_rows;
+			const u64 stencil_bytes = combined ? static_cast<u64>(stencil_pitch) * plane_rows : 0;
+			buffer* plane = readback_plane(cmd, depth_bytes + stencil_bytes);
 
-			if (!plane.data)
+			if (!plane)
 			{
 				rsx_log.error("Metal 4: the depth read-back staging buffer could not be created");
 				return;
@@ -945,34 +943,29 @@ namespace mtl
 			encoder->copyFromTexture(source, 0, 0,
 				MTL::Origin::Make(transfer_x, transfer_y, 0),
 				MTL::Size::Make(transfer_width, transfer_height, 1),
-				plane.buffer, plane.offset, plane_pitch, plane_pitch * plane_rows,
+				plane->value(), 0, plane_pitch, plane_pitch * plane_rows,
 				get_depth_plane_option(format, false));
 
-			const u32 stencil_pitch = (transfer_width + 3u) & ~3u;
-			const bool combined = rsx::is_depth_stencil_format(depth_format);
-			command_recorder::upload_allocation stencil{};
 			if (combined)
 			{
-				stencil = cmd.alloc_upload(static_cast<u64>(stencil_pitch) * plane_rows, 4);
-				if (!stencil.data)
-				{
-					rsx_log.error("Metal 4: the stencil read-back staging buffer could not be created");
-					return;
-				}
-
 				encoder->copyFromTexture(source, 0, 0,
 					MTL::Origin::Make(transfer_x, transfer_y, 0),
 					MTL::Size::Make(transfer_width, transfer_height, 1),
-					stencil.buffer, stencil.offset, stencil_pitch, stencil_pitch * plane_rows,
+					plane->value(), depth_bytes, stencil_pitch, stencil_pitch * plane_rows,
 					get_depth_plane_option(format, true));
 			}
 
-			cmd.flush_for_readback();
-			m_readback_cmd = nullptr;
-
-			encode_depth_plane(static_cast<u8*>(m_staging->value()->contents()) + dst_offset,
-				plane.data, transfer_width, transfer_height, rsx_pitch, bpp, depth_format,
-				stencil.data, stencil.data ? stencil_pitch : 0);
+			m_readback_cmd = &cmd;
+			m_readback_value = cmd.open_commit_value();
+			m_readback_encode = readback_encode::depth;
+			m_readback_encode_dst = dst_offset;
+			m_readback_encode_width = transfer_width;
+			m_readback_encode_height = transfer_height;
+			m_readback_encode_pitch = rsx_pitch;
+			m_readback_encode_format = static_cast<u32>(depth_format);
+			m_readback_encode_bpp = bpp;
+			m_readback_stencil_offset = combined ? static_cast<u32>(depth_bytes) : 0;
+			m_readback_stencil_pitch = combined ? stencil_pitch : 0;
 
 			// TODO(excise): level 1; running total.
 			MTL_PERF_COUNT(1, "texture/readback bytes", static_cast<u64>(rsx_pitch) * transfer_height);
@@ -996,10 +989,9 @@ namespace mtl
 				{
 					const u32 plane_pitch = transfer_width * 2;
 					const u32 plane_rows = transfer_height;
-					const command_recorder::upload_allocation plane =
-						cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows, 4);
+					buffer* plane = readback_plane(cmd, static_cast<u64>(plane_pitch) * plane_rows);
 
-					if (!plane.data)
+					if (!plane)
 					{
 						rsx_log.error("Metal 4: the packed colour read-back staging buffer could not be created");
 						return;
@@ -1008,13 +1000,16 @@ namespace mtl
 					encoder->copyFromTexture(source, 0, 0,
 						MTL::Origin::Make(transfer_x, transfer_y, 0),
 						MTL::Size::Make(transfer_width, transfer_height, 1),
-						plane.buffer, plane.offset, plane_pitch, plane_pitch * plane_rows);
+						plane->value(), 0, plane_pitch, plane_pitch * plane_rows);
 
-					cmd.flush_for_readback();
-					m_readback_cmd = nullptr;
-
-					encode_packed16_plane(static_cast<u8*>(m_staging->value()->contents()) + dst_offset,
-						plane.data, transfer_width, transfer_height, rsx_pitch, color_format);
+					m_readback_cmd = &cmd;
+					m_readback_value = cmd.open_commit_value();
+					m_readback_encode = readback_encode::packed16;
+					m_readback_encode_dst = dst_offset;
+					m_readback_encode_width = transfer_width;
+					m_readback_encode_height = transfer_height;
+					m_readback_encode_pitch = rsx_pitch;
+					m_readback_encode_format = static_cast<u32>(color_format);
 
 					// TODO(excise): level 1; running total.
 					MTL_PERF_COUNT(1, "texture/readback bytes", static_cast<u64>(rsx_pitch) * transfer_height);
@@ -1040,10 +1035,9 @@ namespace mtl
 		{
 			const u32 plane_pitch = transfer_width * 4;
 			const u32 plane_rows = transfer_height;
-			const command_recorder::upload_allocation plane =
-				cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows, 4);
+			buffer* plane = readback_plane(cmd, static_cast<u64>(plane_pitch) * plane_rows);
 
-			if (!plane.data)
+			if (!plane)
 			{
 				rsx_log.error("Metal 4: the r6g5b5 read-back staging buffer could not be created");
 				return;
@@ -1052,13 +1046,15 @@ namespace mtl
 			encoder->copyFromTexture(source, 0, 0,
 				MTL::Origin::Make(transfer_x, transfer_y, 0),
 				MTL::Size::Make(transfer_width, transfer_height, 1),
-				plane.buffer, plane.offset, plane_pitch, plane_pitch * plane_rows);
+				plane->value(), 0, plane_pitch, plane_pitch * plane_rows);
 
-			cmd.flush_for_readback();
-			m_readback_cmd = nullptr;
-
-			encode_r6g5b5_plane(static_cast<u8*>(m_staging->value()->contents()) + dst_offset,
-				plane.data, transfer_width, transfer_height, rsx_pitch);
+			m_readback_cmd = &cmd;
+			m_readback_value = cmd.open_commit_value();
+			m_readback_encode = readback_encode::r6g5b5;
+			m_readback_encode_dst = dst_offset;
+			m_readback_encode_width = transfer_width;
+			m_readback_encode_height = transfer_height;
+			m_readback_encode_pitch = rsx_pitch;
 
 			// TODO(excise): level 1; running total.
 			MTL_PERF_COUNT(1, "texture/readback bytes", static_cast<u64>(rsx_pitch) * transfer_height);
@@ -1126,9 +1122,93 @@ namespace mtl
 		MTL_PERF_COUNT(1, "texture/readback bytes", static_cast<u64>(rsx_pitch) * transfer_height);
 
 		m_readback_cmd = &cmd;
+		m_readback_value = cmd.open_commit_value();
 
 		synchronized = true;
 		sync_timestamp = rsx::get_shared_tag();
+	}
+
+	buffer* cached_texture_section::readback_plane(command_recorder& cmd, u64 bytes)
+	{
+		// A second read-back can arrive before the first is mapped.  Apply the
+		// first one now, so neither reusing nor replacing the plane can free a
+		// buffer its copy is still reading.
+		if (m_readback_encode != readback_encode::none)
+		{
+			flush_deferred_readback();
+		}
+
+		if (m_readback_plane && m_readback_plane_capacity >= bytes)
+		{
+			return m_readback_plane.get();
+		}
+
+		m_readback_plane.reset();
+		auto plane = std::make_unique<buffer>(&cmd.resources());
+		plane->assign(cmd.resources().new_buffer(bytes, MTL::StorageModeShared));
+
+		if (!plane->value())
+		{
+			m_readback_plane_capacity = 0;
+			return nullptr;
+		}
+
+		m_readback_plane = std::move(plane);
+		m_readback_plane_capacity = bytes;
+		return m_readback_plane.get();
+	}
+
+	void cached_texture_section::apply_deferred_encode()
+	{
+		if (m_readback_encode == readback_encode::none)
+		{
+			return;
+		}
+
+		ensure(m_staging && m_readback_plane);
+
+		u8* const dst = static_cast<u8*>(m_staging->value()->contents()) + m_readback_encode_dst;
+		const u8* const plane = static_cast<const u8*>(m_readback_plane->value()->contents());
+
+		switch (m_readback_encode)
+		{
+		case readback_encode::depth:
+			encode_depth_plane(dst, plane, m_readback_encode_width, m_readback_encode_height,
+				m_readback_encode_pitch, m_readback_encode_bpp,
+				static_cast<rsx::surface_depth_format2>(m_readback_encode_format),
+				m_readback_stencil_offset ? plane + m_readback_stencil_offset : nullptr,
+				m_readback_stencil_pitch);
+			break;
+		case readback_encode::packed16:
+			encode_packed16_plane(dst, plane, m_readback_encode_width, m_readback_encode_height,
+				m_readback_encode_pitch, static_cast<rsx::surface_color_format>(m_readback_encode_format));
+			break;
+		case readback_encode::r6g5b5:
+			encode_r6g5b5_plane(dst, plane, m_readback_encode_width, m_readback_encode_height,
+				m_readback_encode_pitch);
+			break;
+		case readback_encode::none:
+			break;
+		}
+
+		m_readback_encode = readback_encode::none;
+	}
+
+	void cached_texture_section::flush_deferred_readback()
+	{
+		if (m_readback_cmd)
+		{
+			if (m_readback_value > m_readback_cmd->last_committed_value())
+			{
+				m_readback_cmd->commit_open_no_wait("readback");
+			}
+
+			m_readback_cmd->await_readback_value(m_readback_value, "readback");
+			m_readback_cmd = nullptr;
+			m_readback_value = 0;
+		}
+
+		apply_deferred_encode();
 	}
 
 	void* cached_texture_section::map_synchronized(u32 offset, u32 size)
@@ -1138,12 +1218,17 @@ namespace mtl
 		ensure(m_staging);
 		ensure(offset + size <= m_staging->value()->length());
 
-		if (m_readback_cmd)
+		if (m_readback_cmd || m_readback_encode != readback_encode::none)
 		{
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "texture/readback wait/flush");
-			m_readback_cmd->flush_for_readback();
-			m_readback_cmd = nullptr;
+
+			// P-3: commit only if the copy is still in the open buffer, and wait
+			// for that copy's value.  A copy whose commit is already in flight
+			// costs a usually-already-signalled wait, not a new full-buffer
+			// commit and a wait for later draws.  The deferred CPU transform then
+			// runs against the plane the copy filled.
+			flush_deferred_readback();
 		}
 
 		if (m_deferred_swap_element)
@@ -1156,6 +1241,42 @@ namespace mtl
 		}
 
 		return static_cast<u8*>(m_staging->value()->contents()) + offset;
+	}
+
+	texture* texture_cache::acquire_readback_helper(command_recorder& cmd, MTL::PixelFormat format, u32 width, u32 height)
+	{
+		for (readback_helper& helper : m_readback_helpers)
+		{
+			if (helper.format == format && helper.width == width && helper.height == height)
+			{
+				return helper.image.get();
+			}
+		}
+
+		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(format, width, height, false);
+		descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+		MTL::Texture* image = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
+		descriptor->release();
+
+		if (!image)
+		{
+			return nullptr;
+		}
+
+		// The pool only exists to stop a per-read-back allocation.  Four shapes
+		// cover the guest grid at the common scale factors; anything older is
+		// released through the resource timeline, which is safe even if a command
+		// buffer still names it.
+		if (m_readback_helpers.size() >= 4)
+		{
+			m_readback_helpers.erase(m_readback_helpers.begin());
+		}
+
+		auto helper = std::make_unique<texture>(&cmd.resources());
+		helper->assign(image);
+		texture* result = helper.get();
+		m_readback_helpers.push_back({ std::move(helper), format, width, height });
+		return result;
 	}
 
 	texture* texture_cache::create_temporary_subresource_impl(command_recorder& cmd, texture* src, MTL::PixelFormat format, MTL::TextureType dst_type,

@@ -555,6 +555,25 @@ namespace rsx
 			AUDIT(m_texture_memory_in_use == 0);
 		}
 
+		// Return every locked section's pages to writable without any GPU work.
+		// The device-loss teardown uses this: the old renderer will never service
+		// a flush, so the guest must be able to write the pages the new renderer
+		// does not know about.  Unlocking also releases the surface the section
+		// held, which is the matching half of the lock the fault path took.
+		void unprotect_all()
+		{
+			for (block_type* block : m_in_use)
+			{
+				for (auto& section : *block)
+				{
+					if (section.is_locked())
+					{
+						section.unprotect();
+					}
+				}
+			}
+		}
+
 		void purge_unreleased_sections()
 		{
 			std::vector<section_storage_type*> textures_to_remove;
@@ -1086,6 +1105,9 @@ namespace rsx
 
 		u64 sync_timestamp = 0;
 		bool synchronized = false;
+		// A transfer that found no guest bytes to read back still completes the
+		// synchronization, but there is nothing for flush() to copy.
+		bool flush_skipped = false;
 		bool flushed = false;
 		bool speculatively_flushed = false;
 
@@ -1155,6 +1177,7 @@ namespace rsx
 
 			sync_timestamp = 0ull;
 			synchronized = false;
+			flush_skipped = false;
 			flushed = false;
 			speculatively_flushed = false;
 
@@ -1454,6 +1477,7 @@ namespace rsx
 			//Reset properties and protect again
 			flushed = false;
 			synchronized = false;
+			flush_skipped = false;
 			sync_timestamp = 0ull;
 
 			protect(prot);
@@ -1470,6 +1494,7 @@ namespace rsx
 			//Reset properties and protect again
 			flushed = false;
 			synchronized = false;
+			flush_skipped = false;
 			sync_timestamp = 0ull;
 
 			protect(prot, range);
@@ -1668,6 +1693,17 @@ namespace rsx
 				flush_exclusions.clear();
 				on_flush();
 			};
+
+			// copy_texture() completed the synchronization but the confirmed range
+			// did not intersect the read-back rectangle, so there are no bytes to
+			// copy (C12).  Retire the section normally; asserting here killed the
+			// RSX thread on the first such empty flush.
+			if (flush_skipped)
+			{
+				flush_skipped = false;
+				cleanup_flush();
+				return;
+			}
 
 			// If we are fully inside the flush exclusions regions, we just mark ourselves as flushed and return
 			// We apply the same skip if there is nothing new in the surface data

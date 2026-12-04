@@ -137,6 +137,11 @@ namespace rsx
 	{
 		rsx::context* ctx = nullptr; // Context owning the surface cache this surface belongs to
 		u64 last_use_tag = 0;         // tag indicating when this block was last confirmed to have been written to
+		// Bumped on every write that reaches the surface.  A GPU copy of the
+		// surface (Metal's depth mirror) uses this as its cache key: unlike the
+		// guest tag it changes for every write pass, including several in one
+		// guest write.
+		u64 write_serial = 0;
 		u32 base_addr = 0;
 
 #if (ENABLE_SURFACE_CACHE_DEBUG)
@@ -667,6 +672,8 @@ namespace rsx
 			rsx::surface_state_flags resolve_flags = surface_state_flags::require_resolve,
 			surface_raster_type type = rsx::surface_raster_type::undefined)
 		{
+			++write_serial;
+
 			if (write_tag)
 			{
 				// Update use tag if requested
@@ -711,6 +718,7 @@ namespace rsx
 		inline void on_write_fast(u64 write_tag)
 		{
 			ensure(write_tag);
+			++write_serial;
 			last_use_tag = write_tag;
 
 			if (spp > 1 && sample_layout != surface_sample_layout::null)

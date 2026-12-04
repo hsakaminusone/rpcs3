@@ -644,6 +644,7 @@ namespace rsx
 		header[0] = REGS(m_ctx)->shader_control();
 		header[1] = m_ctx->program.fragment_program.texture_state.texture_dimensions;
 		header[2] = m_ctx->program.fp_metadata.referenced_textures_mask;
+		header[3] = m_ctx->program.fp_metadata.program_ucode_length / 16;
 	}
 
 	void draw_command_processor::fill_user_clip_data(void* buffer) const

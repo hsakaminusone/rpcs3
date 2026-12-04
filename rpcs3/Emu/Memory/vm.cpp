@@ -2589,6 +2589,11 @@ namespace vm
 
 			rsx::fp_stage_watch::note_mem(addr, size, writer, pc, name.empty() ? "-" : name.c_str(), nullptr);
 		}
+
+		bool fp_stage_watch_enabled()
+		{
+			return rsx::fp_stage_watch::enabled() || rsx::producer_ledger::enabled();
+		}
 	}
 	// EXCISE-END fp-stage-store-watch
 }

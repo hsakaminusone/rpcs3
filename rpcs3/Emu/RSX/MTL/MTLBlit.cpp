@@ -78,9 +78,10 @@ fragment blit_depth_output blit_depth_fragment(depth2d<float, access::read> sour
     float4 position [[position]])
 {
     const uint2 limit = uint2(source.get_width() - 1, source.get_height() - 1);
-    // L-34: sample the texel at the centre of the destination pixel, which is
-    // what vkCmdBlitImage's nearest filter does at a non-integer ratio.
-    const uint2 coord = min(uint2(floor((position.xy + 0.5) * values.src_uv.zw)), limit);
+    // `position` is already the centre of the destination pixel (i + 0.5), so
+    // multiplying it by the extent ratio is the nearest-neighbour step.  Adding
+    // another half texel would sample i + 1 at a 1:1 ratio.
+    const uint2 coord = min(uint2(position.xy * values.src_uv.zw), limit);
     blit_depth_output out;
     out.depth = source.read(coord);
     return out;
@@ -102,8 +103,8 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
     float4 position [[position]])
 {
     const uint2 limit = uint2(source.get_width() - 1, source.get_height() - 1);
-    // L-34: the half-texel offset, as in blit_depth_fragment above.
-    const uint2 coord = min(uint2(floor((position.xy + 0.5) * values.src_uv.zw)), limit);
+    // The same nearest-neighbour step as blit_depth_fragment above.
+    const uint2 coord = min(uint2(position.xy * values.src_uv.zw), limit);
     blit_depth_stencil_output out;
     out.depth = source.read(coord);
     out.stencil = source_stencil.read(coord).x;
@@ -423,14 +424,15 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
 		depth->setTexture(dst);
 		depth->setLoadAction(MTL::LoadActionDontCare);
-		depth->setStoreAction(MTL::StoreActionStore);
+		// B-4: the recorder chooses the action at the pass close.
+		depth->setStoreAction(MTL::StoreActionUnknown);
 
 		if (combined)
 		{
 			MTL::RenderPassStencilAttachmentDescriptor* stencil = descriptor->stencilAttachment();
 			stencil->setTexture(dst);
 			stencil->setLoadAction(MTL::LoadActionDontCare);
-			stencil->setStoreAction(MTL::StoreActionStore);
+			stencil->setStoreAction(MTL::StoreActionUnknown);
 		}
 
 		MTL4::RenderCommandEncoder* encoder = cmd.open_pass(descriptor);
@@ -545,7 +547,8 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		attachment->setSlice(slice);
 		attachment->setDepthPlane(depth_plane);
 		attachment->setLoadAction(MTL::LoadActionLoad);
-		attachment->setStoreAction(MTL::StoreActionStore);
+		// B-4: the recorder chooses the action at the pass close.
+		attachment->setStoreAction(MTL::StoreActionUnknown);
 
 		MTL4::RenderCommandEncoder* encoder = cmd.open_pass(descriptor);
 		descriptor->release();

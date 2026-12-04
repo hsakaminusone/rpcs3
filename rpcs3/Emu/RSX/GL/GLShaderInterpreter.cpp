@@ -435,7 +435,7 @@ namespace gl
 			"	uint shader_control;\n"
 			"	uint texture_control;\n"
 			"	uint textures_resident;\n"
-			"	uint reserved2;\n"
+			"	uint instruction_count;\n"
 			"	uvec4 fp_instructions[];\n"
 			"};\n\n";
 

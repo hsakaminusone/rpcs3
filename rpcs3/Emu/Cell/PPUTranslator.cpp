@@ -999,7 +999,7 @@ void PPUTranslator::WriteMemory(Value* addr, Value* value, bool is_be, u32 align
 	// and `pc` is the guest instruction that issued it.  Sizes below 4 bytes are
 	// covered for a partially written staging word; 16-byte vector stores are
 	// covered so a quad copied by stvx is not invisible.
-	if (size >= 8 && size <= 128)
+	if (size >= 8 && size <= 128 && vm::fp_stage_watch_enabled())
 	{
 		Call(GetType<void>(), "__ppu_stage_watch", Trunc(addr), m_ir->getInt32(size / 8),
 			m_ir->getInt32(is_be ? 1u : 0u), Trunc(GetAddr()));
@@ -3753,8 +3753,11 @@ void PPUTranslator::STVLX(ppu_opcode_t op)
 	// TODO(excise): level 5; a masked vector store bypasses WriteMemory.  The
 	// whole aligned 16-byte block is reported after the store, so a partially
 	// written staging quad is still attributed to this opcode.
-	Call(GetType<void>(), "__ppu_stage_watch", Trunc(m_ir->CreateAnd(addr, ~0xfull)),
-		m_ir->getInt32(16), m_ir->getInt32(0), Trunc(GetAddr()));
+	if (vm::fp_stage_watch_enabled())
+	{
+		Call(GetType<void>(), "__ppu_stage_watch", Trunc(m_ir->CreateAnd(addr, ~0xfull)),
+			m_ir->getInt32(16), m_ir->getInt32(0), Trunc(GetAddr()));
+	}
 	// EXCISE-END fp-stage-store-watch
 }
 
@@ -3789,8 +3792,11 @@ void PPUTranslator::STVRX(ppu_opcode_t op)
 	// TODO(excise): level 5; a masked vector store bypasses WriteMemory.  The
 	// whole aligned 16-byte block is reported after the store, so a partially
 	// written staging quad is still attributed to this opcode.
-	Call(GetType<void>(), "__ppu_stage_watch", Trunc(m_ir->CreateAnd(addr, ~0xfull)),
-		m_ir->getInt32(16), m_ir->getInt32(0), Trunc(GetAddr()));
+	if (vm::fp_stage_watch_enabled())
+	{
+		Call(GetType<void>(), "__ppu_stage_watch", Trunc(m_ir->CreateAnd(addr, ~0xfull)),
+			m_ir->getInt32(16), m_ir->getInt32(0), Trunc(GetAddr()));
+	}
 	// EXCISE-END fp-stage-store-watch
 }
 

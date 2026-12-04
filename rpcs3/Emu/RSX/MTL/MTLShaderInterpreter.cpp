@@ -13,6 +13,7 @@
 #include "../Program/SPIRVCommon.h"
 #include "../Program/ShaderInterpreter.h"
 #include "Emu/RSX/Core/RSXContext.h"
+#include "Emu/RSX/Utils/color_utils.hpp"
 #include "Emu/RSX/rsx_methods.h"
 
 #include "Emu/system_config.h"
@@ -220,7 +221,7 @@ namespace mtl
 				"	uint shader_control;\n"
 				"	uint texture_control;\n"
 				"	uint textures_resident;\n"
-				"	uint reserved2;\n"
+				"	uint instruction_count;\n"
 				"	uvec4 fp_instructions[];\n"
 				"};\n\n";
 
@@ -717,15 +718,54 @@ namespace mtl
 		// Attribute interpolation is intentionally absent: it is normal triangle
 		// state, not an interpreter limitation (R20).  Alpha kill is implemented
 		// by the shared body (C18), so it is no longer a refusal.
-		// M-12: the depth-bounds test is emulated in the compiled fragment stage and
-		// reads the depth mirror, which this body does not declare.  Refusing keeps a
-		// draw from running without the test; the compiled path takes it instead.
-		if (fragment.ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE |
+		// P-4: renormalization is the one format conversion the body can do in
+		// shader ALU, and it now does it (FragmentInterpreter.glsl).  The other
+		// conversion bits (sign-extension, BX2 expand, gamma, per-format feature
+		// flags) still need the compiled texture path.
+		constexpr u32 interpreter_format_control =
+			(1u << rsx::texture_control_bits::ALPHAKILL) |
+			(1u << rsx::texture_control_bits::RENORMALIZE) |
+			(1u << rsx::texture_control_bits::CLAMP_TEXCOORDS_BIT) |
+			(1u << rsx::texture_control_bits::WRAP_S) |
+			(1u << rsx::texture_control_bits::WRAP_T) |
+			(1u << rsx::texture_control_bits::WRAP_R) |
+			(1u << rsx::texture_control_bits::FILTERED_MAG) |
+			(1u << rsx::texture_control_bits::FILTERED_MIN) |
+			(1u << rsx::texture_control_bits::UNNORMALIZED_COORDS) |
+			(1u << rsx::texture_control_bits::BORDER_S) |
+			(1u << rsx::texture_control_bits::BORDER_T) |
+			(1u << rsx::texture_control_bits::BORDER_R);
+
+		bool needs_compiled_conversion = false;
+
+		if (fragment.ctrl & RSX_SHADER_CONTROL_TEXTURE_FORMAT_CONVERT)
+		{
+			for (u32 i = 0; i < rsx::limits::fragment_textures_count && !needs_compiled_conversion; ++i)
+			{
+				if (!(fragment_metadata.referenced_textures_mask & (1u << i)))
+				{
+					continue;
+				}
+
+				const u32 control = fragment.texture_params.slots_[i].control;
+				needs_compiled_conversion = (control & ~interpreter_format_control) != 0;
+			}
+
+			// A program flag with no referenced unit behind it is stale; the
+			// interpreter can still run the draw.
+		}
+
+		// The depth-bounds and sample-mask tests are emulated in the compiled
+		// fragment stage: the bounds test reads the depth mirror, which this body
+		// does not declare, and neither test exists in the body.  Refusing keeps a
+		// draw from running without them; the compiled path takes it instead.
+		if (needs_compiled_conversion ||
+			(fragment.ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE |
 			RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE |
 			RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION |
-			RSX_SHADER_CONTROL_TEXTURE_FORMAT_CONVERT |
+			RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION |
 			RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING |
-			RSX_SHADER_CONTROL_LOGIC_OP))
+			RSX_SHADER_CONTROL_LOGIC_OP)))
 		{
 			note_refusal(interpreter_refusal::fragment_control);
 

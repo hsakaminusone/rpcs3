@@ -99,6 +99,10 @@ namespace mtl
 		struct attachment_use
 		{
 			attachment_key key{};
+			// The descriptor's real attachment index.  `pass_use` stores the used
+			// attachments compactly, so the store plan's position is not the
+			// Metal attachment index (B-4).
+			u32 index = 0;
 			bool loads = true;
 			bool stores = true;
 			bool resolves = false;
@@ -145,6 +149,9 @@ namespace mtl
 		// True while a recorded pass is open.  close_encoder() asks this before it
 		// applies a plan, so an internal pass never touches the graph.
 		bool pass_open() const { return m_open_valid; }
+
+		// The pass that is open, for the store actions its encoder still needs.
+		const pass_use& open_pass_use() const { return m_open; }
 
 		// A compute or blit command the segment encoded.  `bytes` is the larger of
 		// the copy's two sides, so the segment total is a lower bound on traffic.

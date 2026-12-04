@@ -111,6 +111,9 @@ namespace mtl
 		// The recorder that encoded the staging copy.  The readback waits on it, so
 		// the CPU never reads a copy the GPU has not written (REVIEW-FINDINGS.md, B4).
 		command_recorder* m_readback_cmd = nullptr;
+		// P-3: the completion value the copy will signal.  The map waits for this
+		// copy, not for everything the open buffer holds after it.
+		u64 m_readback_value = 0;
 
 		// P-13 fallback: the GPU exchange can be unavailable (a missing shuffle
 		// kernel).  The copy's bytes are only valid after the read-back wait, so
@@ -119,6 +122,40 @@ namespace mtl
 		u32 m_deferred_swap_offset = 0;
 		u64 m_deferred_swap_length = 0;
 		u32 m_deferred_swap_element = 0;
+
+		// P-3: a read-back whose guest layout needs a CPU transform (depth/
+		// stencil packing, packed colour, R6G5B5) copies into this shared plane
+		// and leaves the transform for map_synchronized.  The previous code
+		// committed and waited inside copy_texture, which stalled the RSX thread
+		// for the whole open buffer.
+		enum class readback_encode : u8
+		{
+			none,
+			depth,
+			packed16,
+			r6g5b5,
+		};
+
+		std::unique_ptr<buffer> m_readback_plane;
+		u64 m_readback_plane_capacity = 0;
+		readback_encode m_readback_encode = readback_encode::none;
+		u32 m_readback_encode_dst = 0;
+		u32 m_readback_encode_width = 0;
+		u32 m_readback_encode_height = 0;
+		u32 m_readback_encode_pitch = 0;
+		u32 m_readback_encode_format = 0;
+		u32 m_readback_encode_bpp = 0;
+		u32 m_readback_stencil_offset = 0;
+		u32 m_readback_stencil_pitch = 0;
+
+		// P-3: the shared plane a transformed read-back copies through.  Flushes
+		// the previous deferred read-back first if the plane has to be re-sized.
+		buffer* readback_plane(command_recorder& cmd, u64 bytes);
+
+		// Apply the pending CPU transform after its copy's wait.  Called by the
+		// map and by readback_plane when a second read-back arrives early.
+		void apply_deferred_encode();
+		void flush_deferred_readback();
 
 		MTL::PixelFormat format = MTL::PixelFormat::PixelFormatBGRA8Unorm;
 
@@ -306,6 +343,19 @@ namespace mtl
 		};
 
 		std::vector<std::unique_ptr<temporary_texture>> m_temporary_surfaces;
+
+		// Scaled read-backs used to allocate a private image per call.  The image
+		// only needs to outlive the copies encoded into the current queue, so a
+		// small cache keyed by shape and format reuses it; work on one queue is
+		// ordered, so a later scale cannot overtake the earlier copy.
+		struct readback_helper
+		{
+			std::unique_ptr<texture> image;
+			MTL::PixelFormat format = MTL::PixelFormat::PixelFormatInvalid;
+			u32 width = 0;
+			u32 height = 0;
+		};
+		std::vector<readback_helper> m_readback_helpers;
 		// M-5(c): one line per refused source/destination format pair, not one per
 		// draw.  A refusal persists for the session, so repeating it is a log storm.
 		mutable std::unordered_set<u64> m_scale_refusals;
@@ -325,6 +375,20 @@ namespace mtl
 		mtl::blitter m_blitter;
 
 	public:
+		// CPU-only teardown of the guest page protections.  A lost device leaves
+		// these sections with no renderer to flush them, so the next guest write
+		// must not fault forever; see the device-loss path in MTLGSRender.
+		void unprotect_all_cpu()
+		{
+			std::lock_guard lock(m_cache_mutex);
+			m_storage.unprotect_all();
+		}
+
+		// A cached read-back image of the requested shape, created on first use.
+		// The section's read-back runs on the RSX thread and the images are only
+		// named by copies on that queue, so reuse is ordered.
+		texture* acquire_readback_helper(command_recorder& cmd, MTL::PixelFormat format, u32 width, u32 height);
+
 		void set_bc_texture_support(bool supported) { m_supports_bc = supported; }
 		void set_blitter(blit_pass* pass, constants_heap* constants);
 
