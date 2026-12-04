@@ -1,0 +1,741 @@
+# RPCS3 native Metal 4 backend — Review VI
+
+**Branch** `metal4-dev` @ `9c672142c` (16 commits since review FINAL `31d28b9d1`; 87 files, +8,131 / −6,641)
+**Target** Demon's Souls (BLUS30443) on MacBook Neo (A18 Pro: 2 P-cores + 4 E-cores, 5-core GPU, 8 GB, fanless, macOS 27)
+**Method** Static review only. Nothing was built or run. Every finding below was read in code at HEAD; claims that come from subagents were re-read before inclusion, and the ones that could not be confirmed are marked *unverified*.
+**Inputs**
+- Five subagent passes (stall hunt, 16-commit audit, performance audit, web research, prior-review status).
+- My own walk of the runtime workflows: draw, readback, fault, label, ZCULL, upload and present.
+- Apple documentation, upstream RPCS3 issues and PRs, and hardware reviews (§13).
+
+---
+
+## 0. Summary
+
+**State.** The 16 commits closed most of review FINAL (F-1, F-2 and F-5 fixed; 16 of 21 Mediums fixed) and the Demon's Souls rendering is correct. The release scrub is clean: 0 needs-review, 0 residuals, 0 orphans. The backend is now 46,258 lines in 91 files, up from 42.5k.
+
+The same commits also brought in about a dozen new Medium bugs. These are the four that matter most:
+- the store-action elision breaks Apple's API contract;
+- the L-34 depth-scale change shifts every depth readback by one pixel;
+- interpreted draws silently skip the depth-bounds and sample-mask tests;
+- the copy path rotates ABGR4 textures a second time.
+
+**The permanent stall at spawn** is most likely two defects combining:
+1. *A trigger.* Any GPU timeout. The most likely source is the fragment interpreter, whose main loop has no iteration cap or bounds check. Commit `11830f573` made the interpreter cover every shader miss, and spawn is when misses peak. The same symptom is reported upstream for this game in interpreter mode with cold caches ([#19925](https://github.com/RPCS3/rpcs3/issues/19925)).
+2. *No recovery.* After the device is lost, the backend leaks the old renderer. That leaves guest pages write-protected and guest threads spinning forever in the flush queue. Even one GPU timeout therefore ends as a permanent freeze.
+
+Two more mechanisms freeze with **no GPU error at all**:
+- The new 50 ms rate limit drops ZCULL sync hints, and the shared ZCULL code never re-sends them.
+- With "Allow Host GPU Labels" on, only back-end labels request a commit.
+
+**Ruled out:**
+- The arm64 SPU spin hang ([#19609](https://github.com/RPCS3/rpcs3/issues/19609)). Its fix is in the fork as `965f4f589`.
+- A cross-queue deadlock between the RSX and present queues.
+
+**10–15 fps with audio stutter.** First check which build you are measuring.
+- *Dev build (`metal4-dev`).* The PPU JIT emits an out-of-line call after **every guest store** (`__ppu_stage_watch`). This costs 15–40% of PPU throughput, whatever the renderer. Building with `RPCS3_METAL_DIAGNOSTICS=OFF` does **not** remove it.
+- *Release build.* The main costs are:
+  - GPU drains, from conditional rendering done on the CPU, forced ZCULL reads, and readbacks that wait for the whole open buffer;
+  - interpreter refusals compiled synchronously on the RSX thread;
+  - compile workers and thread QoS competing for the two P-cores;
+  - per-draw full depth copies;
+  - no vertex cache.
+
+  Demon's Souls is SPU/Havok-bound, so the Neo's thermal limit (about 4 W sustained CPU) caps how far any fix can go.
+
+**Top 10 fixes in order:**
+
+| # | Fix | Section |
+|---|---|---|
+| 1 | Bound the fragment interpreter loop | S-2 |
+| 2 | Clean teardown on device loss | S-1 |
+| 3 | Never drop `zcull_sync` hints | S-3 |
+| 4 | Remove the PPU store hook from dev builds by default, and split the cache tag | P-1 |
+| 5 | Make readbacks wait only for the commit that holds their copy | P-3 |
+| 6 | Emulate conditional render on the GPU | P-2 |
+| 7 | Stop compiling interpreter refusals synchronously | P-4 |
+| 8 | Fix thread QoS and the compile-worker class | P-5 |
+| 9 | Cache the depth mirror | P-6 |
+| 10 | Revert L-34, and fix the interpreter emulation bits, the ABGR4 copy and the store-action contract | B-1 to B-4 |
+
+---
+
+## 1. What changed in the 16 commits
+
+| Commit | What it did |
+|---|---|
+| `1cf185d27` | Dropped `.gitattributes` and restored upstream CRLF blobs (M-15) |
+| `6cc54494e` | Lifetime and ordering fixes from review FINAL (F-1, F-2) |
+| `9cc8d9e34` | Packed 16-bit bit order (F-3); present on one queue (M-10); L-34 (which regresses, see B-1) |
+| `c05486af4` | Six Low items (L-4, L-12, L-13, L-21, L-27) |
+| `5a3f16253` | Depth-bounds test reads stored depth (M-12, but see P-6 and B-2); scrub gate in CI (F-5) |
+| `d210fba4b` | Multi-draw u32 strip conversion (L-6), surface LOD zeroing, resolve-parameter ring (L-32) |
+| `e229d7b07` | Fragment sampler tied to the view the cache binds (L-1) |
+| `470ddaf6d` | Skips the empty pipeline-registry walk |
+| `248e030ca` | Caches per-draw state blocks (P-1) |
+| `8194a749f` | Folds draw staging into the emit loop (A-2 partial); present snapshot plus external fence (A-3/A-9) |
+| `489d3987e` | One upload ring (P-12); disjoint copy barriers skipped (MR1, see B-8) |
+| `11830f573` | **Interpreter covers every miss**; sync hints batched behind a 50 ms limit (see S-2 and S-3) |
+| `cd8821f04` | Stages each subdraw's index array once (A-7, CPU-side only) |
+| `b2959f2f0` | Pass graph with store elision (A-5, see B-4); remaining review fixes |
+| `c96f84872` | Names the hung submit; workload summary per commit |
+| `9c672142c` | Dumps the peer recorder on loss |
+
+The last two commits are diagnostics chasing the present-queue timeout. That timeout is real, but it is a downstream symptom: the present queue waits on an RSX value that never arrives because the RSX work itself hung (S-2) or never committed (S-3, S-4).
+
+---
+
+## 2. Status of review FINAL items
+
+Legend:
+- **✔** fixed and correct.
+- **✔\*** fixed, with a new defect (listed in §4).
+- **◐** partial.
+- **✘** open.
+
+| Group | Status |
+|---|---|
+| **F (High)** | F-1 ✔, F-2 ✔, F-3 ✔\* (B-3), F-4 ✔\* (B-11), F-5 ✔ (CI is a token check only, X-6), F-6 ✔ but gated globally (B-5) |
+| **M** | Fixed: 2\*, 3, 4, 5, 6, 8, 10, 11, 12\*, 13, 15, 16, 17, 19. Partial: M-1 (no-op under B-5), M-7 (heap reuse needs an exact size), M-14 (idle window not continuous; flush is synchronous), M-18 (8 KB copy per multi-subdraw clause), M-20 (Metal still blocks on first use) |
+| **L** | Most fixed. Open: L-2, L-3 (vertex textures still refused), L-5 (wide lines), L-7 (672 comment lines with internal IDs, 277 `file:line` citations; see X-3), L-8, L-10. L-34 is a regression (B-1) |
+| **P** | Fixed: P-1, 3, 4, 5, 6, 7, 8, 12, 13, 14. Partial: P-2, P-9. **Worse:** P-10 (per-draw depth copy, P-6). Open: P-15, P-16 (three write-barrier loops now) |
+| **A** | A-1 done (but see P-4). A-9 done with issues (B-6, B-7). Partial: A-2, A-3, A-5, A-6, A-7. Open: A-4 (bindless), A-8 (zero-copy vertex streams) |
+
+A-2 made the problem it was meant to fix worse: `emit_geometry` grew from 1,971 to **2,257** lines and `end_draw` from 1,574 to **1,686**.
+
+---
+
+## 3. Permanent stall at spawn
+
+### S-1 · Device loss leaves the guest stuck forever · **High**
+
+**Mechanism**
+- On loss, the shared core calls `reset_renderer(true)` (`RSXThread.cpp:1270-1275`), which shuts Metal down and builds a new renderer.
+- Metal's loss branch of `on_shutdown` (`MTLGSRender.cpp:610-620`, and the shader-jobs branch at `590-607`) leaks everything: `m_frame_resources.release(); m_device.release();`.
+- `on_release_context_resources` is empty (`MTLGSRender.cpp:1932-1934`). VK destroys its texture cache in that hook even on loss (`VKGSRender.cpp:1500`).
+
+**What the leak leaves behind**
+1. **Guest pages stay write-protected.** The next guest write to one of those pages faults into a renderer that doesn't know the section. That gives `Access violation writing location … (read-only memory)`, then `Emu.Pause(true)` (`Utilities/Thread.cpp:2256-2281`). To the player, the game looks frozen.
+2. **Guest threads already in `producer_wait()` spin forever** (`MTLFlushQueue.h:41-45`, `utils::spin_wait(processed, …)`, no timeout). Their requests are destroyed with the leaked queue.
+3. **The old present thread keeps taking drawables** from the same `CAMetalLayer`.
+
+**Made worse in release builds.** The early exit from `await_value` once loss is declared sits inside `EXCISE-BEGIN fault-witness-wait-stop` (`MTLCommandRecorder.cpp:2272-2284`). The scrubbed build therefore waits the full **10 s** on every pending CPU wait after the loss. That's production behaviour inside a diagnostics range; see H-3.
+
+**Confirm.** Look for this sequence in the log:
+1. `device is treated as lost`
+2. `device removed; leaking` or `shader jobs did not drain; leaking`
+3. `Replacing the renderer`
+4. `Access violation writing location`
+
+**Fix plan**
+1. Add `texture_cache::unprotect_all_cpu()` and `surface_cache::unprotect_all_cpu()`. These walk the sections and call `rsx::memory_protect(range, rw)` with no GPU work. Call them from both leak branches *before* leaking.
+2. Under the queue lock, set `processed = true` on every pending `flush_queue::request`, so faulting threads return and retry. On the new renderer, the fault resolves as unprotected.
+3. Call `present.stop_acquire()`: set `m_acquire_stop`, then join. Skip residency removal on a dead device.
+4. Move the early exit out of EXCISE into production: `if (device_lost()) return false;` in the spin loop. Keep only `dump_hang_witness` in the range.
+5. Test: inject `mark_device_lost()` from a debug key mid-game. The game should continue on the new renderer, or at worst stop with a clean error. It must never freeze.
+
+### S-2 · The fragment interpreter can loop forever on the GPU · **Medium-High (most likely trigger)**
+
+**Mechanism**
+- `FragmentInterpreter.glsl:699` is `while (!inst.end)`. It has no iteration cap and no `ip` bound.
+- IFE/ELSE targets can jump backward (`:761`), and BRK/LOOP rewrite `ip` (`:765-797`).
+- The upstream loop-counter clamp (`04dd333`) is present (`:775`), but it only bounds LOOP counts. It does not stop a program whose END bit is missing.
+- The vertex interpreter *is* bounded (`< 544`, `VertexInterpreter.glsl:446`).
+- The fragment block is copied from **live guest memory at draw-prepare time** (`MTLDrawPrepare.cpp:2133`), using a length measured at prefetch. `header[3] = 0` (`:2132`), so no instruction count reaches the shader.
+- The block is an unsized `uvec4 fp_instructions[]` (`MTLShaderInterpreter.cpp:218-224`).
+- If the guest rewrites the program between prefetch and draw, the copy can lose its END bit. This branch's own write-watch instrumentation shows Demon's Souls does exactly that ("scratch buffer reused"). The shader then walks into the next ring block or into zeroed memory.
+- On Metal, a ~5 s hang gives `kIOGPUCommandBufferCallbackErrorTimeout`. Repeated timeouts give `SubmissionsIgnored` / `accessRevoked` ([MoltenVK #2675](https://github.com/KhronosGroup/MoltenVK/issues/2675), [omlx #3706](https://github.com/jundot/omlx/issues/3706), [Apple MTLCommandBufferError](https://developer.apple.com/documentation/metal/mtlcommandbuffererror/code)), and S-1 makes that permanent.
+- Upstream: a Demon's Souls GPU hang on the first world load, 5 of 5 boots in interpreter mode with cold caches and 0 of 3 in plain async ([#19925](https://github.com/RPCS3/rpcs3/issues/19925)). kd-11 explains the failure class in [#16587](https://github.com/RPCS3/rpcs3/issues/16587).
+
+**Confirm**
+- Probe level ≥2. Look for `submit N … PENDING … interp I` with `I > 0`.
+- A/B test Shader Mode `async` against `async_with_interpreter` with cold caches.
+
+**Fix plan**
+1. CPU side: write `header[3] = program_ucode_length / 16`.
+2. Shader side: `if (uint(ip) >= header_len || ++guard > 65536u) { discard; }` at the top of the loop. The guard is shader-only; at 512 instructions × 128 iterations, 65,536 leaves ample headroom.
+3. After the copy, re-hash the copied ucode. If it differs from `fp_metadata.ucode_hash`, refuse the interpreter for that draw and take the async skip.
+4. Upstream the bound. The GLSL is shared with VK/GL, and VK has the same exposure.
+
+### S-3 · A dropped ZCULL sync hint can stall the guest with no error · **Medium**
+
+**Mechanism**
+- `11830f573` added a rate limit to `MTLSync.cpp:111-132`. Any `zcull_sync` or `conditional_render_eval` hint within 50 ms of the last commit returns without committing.
+- The shared ZCULL control raises `m_sync_tag` *before* calling the backend (`RSXZCULL.cpp:421`). Every re-hint is then suppressed by `sync_tag > m_sync_tag` (`:544`, `:654`, `:676`, `:827`).
+- The query's result is ready only once its open commit has been signalled (`MTLZCULL.cpp:240`).
+- With the FIFO empty, nothing commits, so a guest polling the report spins forever.
+- The comment says this matches VK. It doesn't: VK calls `flush_command_queue()` unconditionally for `zcull_sync` (`VKGSRender.cpp:1870, 1894`).
+
+**Confirm.** The game freezes with no `treated as lost` line, the RSX thread sits idle with an empty FIFO, and a PPU thread polls a report address.
+
+**Fix plan**
+1. Never drop `zcull_sync`. If the rate limit is kept, apply it only to `conditional_render_eval`, and always `request_label_commit()` so the next boundary commits.
+2. Add a backstop in `on_local_task`: when the FIFO is idle and the open commit holds a counted query, commit.
+
+### S-4 · Host GPU labels: NV406E and texture-read labels are never committed · **High in code; only applies if the setting is on**
+
+**Mechanism**
+- Only `NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE` requests a commit (`MTLSync.cpp:187-195`). Other label types are staged.
+- A pass boundary moves the staged labels into the open buffer and clears the pending count.
+- After that, neither `on_semaphore_acquire_wait` nor `on_local_task` sees any work to commit.
+
+**Confirm.** The log shows `guest labels are written by the GPU (host label synchronization)`.
+
+**Fix.** Request a commit for every label type. In `on_local_task`, also test `label_writes_pending()`.
+
+**User workaround.** Keep "Allow Host GPU Labels" off. That is the default.
+
+### S-5 · Long freezes that recover · **Low as a cause of a *permanent* stall**
+
+- Each new variant waits up to 250 ms for the interpreter link (`MTLDrawPrepare.cpp:1766, 1906`).
+- Refused programs then compile synchronously (`:1924, 1936`).
+- A burst at spawn freezes for seconds and then recovers. Fixed by P-4.
+
+### S-6 · Smaller risks
+
+- **Reset can hang joining the link workers.** `stop_link_worker()` joins them with no bound (`MTLProgramPipeline.cpp:672-678`). A compile that never returns would hang the reset; the log would stop after `Replacing the renderer`.
+- **A 10 s wait can raise a spurious loss.** CPU waits that time out call `mark_device_lost` (read-back `:2951`, label `:3482`, pool `:2771`). A wait queued behind a present commit stuck on its drawable could therefore raise a loss when nothing has hung. Prefer to skip the loss while the present value that gates the wait is still pending.
+
+### Ruled out
+
+| Candidate | Why |
+|---|---|
+| Arm64 SPU spin hang ([#19609](https://github.com/RPCS3/rpcs3/issues/19609)) | The fix ([PR #20005](https://github.com/RPCS3/rpcs3/pull/20005)) is in the fork as `965f4f589` |
+| RSX↔present value cycle | Only committed values are published and waited on |
+| Present-thread lock inversion | None found. The present thread reads the overlays only under the overlay manager's lock (`MTLPresent.cpp:217, 237, 343`) |
+| Drop policy, skip/no-acquire frames, stale drawables | Each path either signals or never queues a wait |
+
+**Fastest discriminator.** Run at probe level ≥2 and capture a full log.
+- *No loss line:* S-3 or S-4.
+- *Loss followed by an access violation:* S-2 (or S-6) plus S-1.
+
+---
+
+## 4. New correctness bugs (verified)
+
+### B-1 · L-34 shifts every depth-scale read by one pixel · **Medium**
+
+- **Where:** `MTLBlit.cpp:83` and `:106`: `uint2(floor((position.xy + 0.5) * src_uv.zw))`.
+- **Why it's wrong:** Metal's fragment `[[position]]` is already the pixel centre (i + 0.5). At 1:1 this reads texel i+1 and clamps at the edge. At a 2× downscale it reads 2i+2 instead of 2i+1.
+- **Impact:** every F-4 depth/z24s8 scaled readback.
+- **Fix:** revert to `uint2(position.xy * src_uv.zw)`. Review FINAL's L-34 premise was wrong.
+
+### B-2 · Interpreted draws skip the depth-bounds and sample-mask tests · **Medium**
+
+- **Where:** `fragment_key.ctrl |= DEPTH_BOUNDS_EMULATION / SAMPLE_MASK_EMULATION` (`MTLDrawPrepare.cpp:1803, 1812`). But `build_request(…, m_ctx->program.fragment_program, …)` (`:1871`) passes the unmodified program.
+- **Why it's wrong:** the refusal at `MTLShaderInterpreter.cpp:720-726` never sees the depth-bounds bit, and sample mask isn't in that list at all. Every interpreted draw runs without either test, including every draw in interpreter-only mode.
+- **Fix:** pass the effective `ctrl`, meaning `fragment_key.ctrl`, into `build_request`. Add `SAMPLE_MASK_EMULATION` to the refusal mask, or implement both tests in the interpreter.
+
+### B-3 · Copied ABGR4 textures are rotated twice · **Medium**
+
+- **Background:** after F-3, uploads keep the guest word, and the A4R4G4B4 sampling swizzle is the identity (`MTLFormats.cpp:1112-1118`). Host R holds guest A, which gives the ARGB order the shared remap expects.
+- **Where:** the copy planner still applies `typeless_shuffle::abgr4_to_host/abgr4_to_guest` (`:660-685`, used at `:726-758, 806`). These are the `rsx_permute_abgr4_*` kernels at `MTLCommandRecorder.cpp:194-204`.
+- **Why it's wrong:** any typeless copy or conversion into or out of ABGR4 lands rotated by one nibble.
+- **Fix:** make `abgr4` the identity in both planner functions and delete the kernels. Delete the dead `packed_layout_names_from_lsb` and the stale "forces the RGB swap" comment (`MTLFormats.cpp:99`).
+- **Test:** a unit test that copies an R5G6B5 render target into an A4R4G4B4 view and samples a known pixel.
+
+### B-4 · Store-action elision breaks the Metal API contract · **Medium**
+
+- **Where:** `apply_store_plan` calls `setColorStoreAction / setDepthStoreAction / setStencilStoreAction(DontCare)` (`MTLCommandRecorder.cpp:3623-3647`) on encoders whose descriptors say `StoreActionStore` (`MTLCommandRecorder.cpp:1038, 1150, 1157, 1224, 1284, 1291`).
+- **Why it's wrong:** Apple: *"A render command encoder created with a non-`MTLStoreActionUnknown` store action cannot have its store action changed after creation."* ([Metal Programming Guide, Deferred Store Action](https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/WhatsNewiniOS10tvOS10andOSX1012/WhatsNewiniOS10tvOS10andOSX1012.html)). The likely outcome is either a validation assert or a silent no-op, in which case the elision saves nothing.
+- **What is sound:** the elision decision itself. It only elides when the very next encoder is a render pass that overwrites the same image, level, slice and render area without loading or resolving it.
+- **Fix:**
+  - Create framebuffer passes with `StoreActionUnknown`, and always set the final action in `close_encoder`, including `Store`.
+  - Remember that the depth and stencil actions must both be Unknown or both known; validation rejects a mix ([MoltenVK #2312](https://github.com/KhronosGroup/MoltenVK/issues/2312)).
+  - Run once with `MTL_DEBUG_LAYER=1`.
+- **Latent bug to fix at the same time:** `describe_pass` compacts the colour slots (`use.color[use.color_count++]`, `:3043`), but `apply_store_plan` uses that compacted position as the Metal attachment index (`:3631-3637`). Store the real attachment index in `attachment_use`.
+
+### B-5 · One global present gate holds back every deferred release · **Medium (memory on 8 GB)**
+
+- **Where:** `collect_releases` returns for **every** entry while `!external_fence_ready()` (`MTLResourceManager.cpp:1002`). The same gate guards `surface_cache::trim` (`MTLSurfaceCache.cpp:321`) and `is_reusable_now` (`MTLSurface.h:110`).
+- **Why it hurts:**
+  - The flip takes the hold (`MTLPresentFrame.cpp:1528`), and it stays held until the present commit completes on the GPU, after its drawable wait.
+  - Whenever the present queue is busy, nothing is reclaimed. That includes the full-frame snapshot texture allocated on every flip, upload-ring growth, retired views and invalidated surfaces.
+  - M-1 is effectively a no-op under load.
+  - The per-entry second fence (`defer_release(alloc, event, value)`) exists but is never passed.
+- **Fix:**
+  - Stamp each release with the present sequence current at defer time, and test per entry.
+  - Only the snapshot textures need the present gate. Surfaces never do, because present reads snapshots.
+  - Replace the per-flip `new_texture` snapshot with a 3-entry ring keyed on size and format.
+
+### B-6 · Overlays retired on both threads leak present-side images · **Low-Medium**
+
+- **Where:** the RSX flip calls `retire_overlays` (`MTLPresentFrame.cpp:1310`), and the present worker calls it again (`:1578`). `retire_overlays` ends in `overlays->dispose(uids)` (`MTLPresent.cpp:249`), which empties the manager's shared dirty list.
+- **Why it's wrong:** whichever output tier retires first wins. The other never calls `remove_temp_resources` for those uids, so its temporary images leak.
+- **Fix:** retire on the present thread only, or have both tiers remove their temporary images before one owner disposes.
+
+### B-7 · Display-link pacing drops frames after 2 ms · **Low-Medium**
+
+- **Where:** `drawable_handover_timeout = 2ms` (`MTLPresenter.cpp:217-218`).
+- **Why it matters:** any display-link lag drops the frame, which causes judder, and vsync no longer applies back-pressure.
+- **Fix:** wait up to one refresh interval, or let the display link drive composition.
+
+### B-8 · The copy-barrier skip misses write-after-read · **Medium**
+
+- **Where:** `489d3987e` tracks only `write_hit` and `read_hit` (`MTLCommandRecorder.cpp:3263-3266`).
+- **Why it's wrong:**
+  - A write to a resource that an earlier dispatch in the same encoder *read* skips its barrier.
+  - Identity is the raw pointer, so stencil and format views never match their root texture.
+- **Fix:** track a read set per encoder, and key both sets on the root `MTL::Resource`.
+
+### B-9 · Interpreter-only mode waits 2 s per new variant · **Low**
+
+- **Where:** the 2000 ms wait at `MTLDrawPrepare.cpp:1919`, on the RSX thread.
+- **Fix:** with the interpreter compiled at boot (M-20), this wait should never be needed. Remove it after M-20.
+
+### B-10 · Recorder registry can dangle after a loss (dev only) · **Low**
+
+- **Where:** recorders register in `init` (`MTLCommandRecorder.cpp:161`) and unregister only in `shutdown()` (`:2329`). The device-lost path never shuts down the present recorder.
+- **Effect:** a second loss runs `dump_peer_witnesses` on freed memory.
+- **Fix:** unregister in the destructor.
+
+### B-11 · F-4 staging zero uses the clamped height · **Low**
+
+- **Where:** `MTLTextureCache.cpp:906`.
+- **Why it's wrong:** short rows flush stale pooled bytes to guest memory.
+- **Fix:** zero `rsx_pitch × readback_height`, not the clamped rectangle.
+
+### B-12 · Unnormalized samplers are forced to Nearest · **Low**
+
+- **Where:** `MTLSamplerState.cpp:379-380`.
+- **Why it's wrong:** Metal only requires min == mag, so bilinear filtering on RECT/unnormalized textures is lost.
+- **Fix:** use the guest mag filter for both.
+
+### B-13 · The RSX thread faults on its own protected pages every frame · **Medium (open defect)**
+
+- **Where:** `MTLSync.cpp:340-351`, in production code: *"TODO: the RSX thread faults on this page while it owns it, every frame, and the access that reaches a protected page is still to be found."*
+- **What happens:** each such fault flushes in place. With Write Color Buffers on, as Demon's Souls requires, a flush is a full GPU drain (P-3). Each fault also logs a `notice` line in release builds.
+- **Most likely cause:** a CPU read on the RSX thread (vertex fetch, a CPU-side texture decode, or a label) of a range that `lock_memory_region(…, true)` protected for a colour target.
+- **Fix:** log the faulting address against `surface_cache` / `texture_cache` lookups once (dev), find the reader, and either:
+  - flush explicitly through `flush_if_cache_miss_likely` before the read, batched once per draw like VK; or
+  - route the read through the GPU copy path.
+
+  Demote the log line to `trace`.
+
+### B-14 · M-14 archive rotation: the idle window is not continuous · **Low**
+
+- **Where:** `maybe_rotate_archive` runs only when the job registry is idle (`MTLGSRender.cpp:811-814`), and `m_idle_since` is never reset by a busy period.
+- **Effect:** generation 0 is flushed once, synchronously on the RSX thread. Pipelines compiled later reach disk only at exit, so a crash loses the cache.
+- **Fix:** reset the idle window when the registry is busy, and serialize the archive on a background thread.
+
+---
+
+## 5. Performance: ranked causes and fixes
+
+**Build matters.** P-1 and P-9 exist only on `metal4-dev`; every other item also hits release builds.
+
+### P-1 · PPU JIT call after every guest store · **Dev only · biggest single factor**
+
+**Where**
+- `PPUTranslator.cpp:992-1007` (every `WriteMemory`), `:3756` (STVLX) and `:3792` (STVRX) emit `Call("__ppu_stage_watch", …)`, registered at `PPUThread.cpp:5200`.
+- `vm.h:349` adds `fp_stage_watch_write` to every HLE `vm::write`.
+- Each call checks a `call_once` plus a static flag (`vm.cpp:2561`).
+
+**Cost**
+- LLVM must treat the call as reading and writing all memory. Vector registers are spilled around it and loads can't be hoisted, so memcpy-style loops make one call per 8–16 bytes.
+- Estimated 15–40% of PPU throughput, and several times slower inside copy loops. When the PPU falls behind, cellAudio underruns, which matches the audio stutter.
+
+**Two traps**
+1. `RPCS3_METAL_DIAGNOSTICS=OFF` does not remove the hook. EXCISE ranges aren't preprocessor-gated.
+2. The PPU object name `"v10-kusa-…"` (`PPUThread.cpp:5838`) sits **outside** EXCISE. Release builds use the same `v10` tag and can load dev-built objects that reference `__ppu_stage_watch`, a symbol release doesn't register.
+
+**Fix plan**
+1. Emit the call only when `RSX_FP_STAGE_WATCH` or `RSX_FP_LEDGER` is set at translation time, and add that flag to the PPU cache settings hash.
+2. Gate `vm.h:349` behind `#if RSX_FP_WATCH_BUILD`.
+3. Give dev objects a distinct tag (`v10-dev-…`), inside an EXCISE range, so release falls back to `v10-…` (X-4).
+4. Tell testers to clear the PPU and SPU caches once.
+
+### P-2 · Conditional rendering on the CPU and ZCULL reads that drain the GPU · **Release · High**
+
+**Where**
+- `MTLDevice.cpp:988`: `supports_hw_conditional_render = false; // bring-up: CPU skip`. Every evaluation reaches `zcull_ctrl->read_barrier` (`RSXCoreRenderer.cpp:353-367`).
+- That leads to `get_occlusion_query_result`, then `flush_for_readback`, which commits and waits for everything (`MTLZCULL.cpp:278-280`).
+- "Accurate ZCULL stats" defaults to true. That disables the early exit (`RSXZCULL.cpp:571`) and selects Counting mode (`MTLZCULL.cpp:146`).
+- FlushPipe label releases call `thread::sync()`, which then runs `zcull_ctrl->sync` (`nv47_sync.hpp:65`, `RSXThread.cpp:1655`).
+
+**Cost.** Each forced read is a full CPU↔GPU serialization of 0.5–3 ms. That includes polling slack: `await_value` spins 256 times, then sleeps 50 µs, and macOS rounds that up to 60–100 µs.
+
+**Fix plan**
+1. Emulate hardware conditional render.
+   - Bind the visibility buffer and the predicate index as a vertex-stage argument. The `conditional_render_predicate` slot already exists (`MTLArgumentBinds.h:26, 144`).
+   - When the referenced count is 0, write `position = float4(NaN)`, or set `[[clip_distance]] < 0`.
+   - Set `supports_hw_conditional_render = true`, so the shared code takes the no-wait path.
+2. Wait on the event instead of polling. Use `MTLSharedEvent::waitUntilSignaledValue(value, timeoutMS)` (macOS 15+), falling back to `notifyListener` plus a condition variable.
+3. Fix S-3; the shared hint logic then commits before the read.
+
+### P-3 · Readbacks wait for the whole open buffer, not their own copy · **Release · High for Demon's Souls (Write Color Buffers on)**
+
+**Where**
+- With Write Color Buffers on, colour targets are locked for flushing (`MTLGSRender.cpp:1055-1062`), and stale targets are flushed speculatively (`:957-961`).
+- `copy_texture` records the copy into the *open* buffer and sets `m_readback_cmd = &cmd` (`MTLTextureCache.cpp:1128`).
+- When the guest touches the page, `map_synchronized` calls `m_readback_cmd->flush_for_readback()` (`:1145`). That commits *everything recorded since*, including the draws after the copy, and waits for all of it (`MTLCommandRecorder.cpp:2938-2949`).
+- If the copy's commit had already been submitted, the wait is still for the newest work.
+- Three branches block synchronously inside `copy_texture` itself, bypassing the speculative design entirely: depth (`:970`), packed 16-bit colour (`:1013`) and R6G5B5 (`:1057`).
+- Demon's Souls reads its colour buffer on the CPU (dynamic exposure). That is why Write Color Buffers is required and why the "Disable Dynamic Exposure" patch lets you turn it off ([wiki](https://wiki.rpcs3.net/index.php?title=Demon%27s_Souls)).
+
+**Cost.** One or more full-frame GPU drains per frame on the RSX thread, plus the guest thread blocked in `producer_wait` for the same time.
+
+**Fix plan**
+1. In `copy_texture`, store `m_copy_value = cmd.open_commit_value()` instead of a recorder pointer.
+2. In `map_synchronized`:
+   - if `m_copy_value <= cmd.last_committed_value()`, just `await_value(m_copy_value)`, which is usually already signalled and costs nothing;
+   - otherwise commit, but wait only for `m_copy_value`.
+3. Move the CPU encodes for depth, packed 16-bit and R6G5B5 into `map_synchronized`, the way `m_deferred_swap_*` already works. Better still, do them on the GPU as compute shuffles next to `swap_bytes`. Then `copy_texture` never blocks.
+4. VK model: speculative copies land in the current command buffer, a flush at the frame boundary submits them, and the map waits on that buffer's fence (`VKTextureCache.h`, `vk::cached_texture_section::flush`).
+
+### P-4 · Interpreter refusals compiled synchronously on the RSX thread · **Release · High during spawn**
+
+**Where**
+- `MTLDevice.cpp:982` sets `supports_hw_renormalization = false`, so every packed 16-bit texture gets `TEXTURE_FORMAT_CONVERT`.
+- The interpreter refuses that bit, along with depth-range and depth-compare emulation, logic op, programmable blend, shadow and MSAA textures, and more (`MTLShaderInterpreter.cpp:706-773`).
+- Refused programs run `build_real(false)`, a synchronous `newRenderPipelineState` on the RSX thread (`MTLDrawPrepare.cpp:1934-1937`).
+- Depth-range emulation forces synchronous compiles outright (`:1790-1791`).
+- Each new interpreter variant may also wait 250 ms (`:1900-1908`).
+
+**Cost.** 5–50 ms per first-seen refused program. A burst at spawn becomes hundreds of milliseconds with the FIFO stopped, and the audio drops out.
+
+**Fix plan**
+1. Implement renormalization and shadow compare in the interpreter. Both are a few ALU operations.
+2. For anything still refused, skip the draw, as plain `async` does, instead of compiling synchronously.
+3. Lower the link wait to one frame (16 ms).
+4. Long-term, link interpreter pipelines through **flexible render pipelines** (Metal 4, [WWDC25 254](https://developer.apple.com/videos/play/wwdc2025/254/)), so attachment-format variants specialize cheaply.
+
+### P-5 · Thread QoS is cancelled and compile workers compete for the P-cores · **Release · Medium-High on 2P+4E**
+
+**Where**
+- `Utilities/Thread.cpp:2854-2856` calls `pthread_attr_set_qos_class_np(USER_INTERACTIVE)`, then `setschedpolicy(SCHED_RR)` and `setschedparam(99)`.
+- Apple's libpthread takes the sched-param path once `schedset=1` and drops the QoS ([pthread.c](https://github.com/apple-oss-distributions/libpthread/blob/libpthread-535/src/pthread.c), [qos.h](https://github.com/apple-oss-distributions/libpthread/blob/main/include/pthread/qos.h)).
+- This is upstream code. The fork's fix, `43c652f90`, exists only on `origin/cpu-native-p1`.
+- Pipeline link workers are plain `std::thread` with no QoS (`MTLProgramPipeline.cpp:584, 607`). The pool is sized to `maximumConcurrentCompilationTaskCount` (`MTLGSRender.cpp:418-420`), and `setShouldMaximizeConcurrentCompilation(true)` is set (`MTLDevice.cpp:268`).
+
+**Fix plan**
+1. Cherry-pick `43c652f90`: QoS only, no `setschedparam` on Darwin. Apple's guidance is to replace `setschedparam` with QoS ([tuning guide](https://developer.apple.com/documentation/apple-silicon/tuning-your-code-s-performance-for-apple-silicon)).
+2. Have link workers call `pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0)`.
+3. Default the pool to 2 on machines with ≤2 P-cores, and skip `setShouldMaximizeConcurrentCompilation` there.
+
+### P-6 · Full depth copy on every depth-bounds draw · **Release · Medium (regression from M-12)**
+
+**Where.** `mirror_depth` (`MTLSurface.cpp:239-260`) runs per draw (`MTLDrawPrepare.cpp:2164-2167`). It opens a compute encoder, which ends the render pass, then copies the whole depth surface with no caching.
+
+**Cost.** On a tile-based GPU, each split stores and reloads every attachment.
+
+**Fix plan**
+1. Cache the mirror against a depth-write generation that `surface` bumps whenever a pass with depth writes closes. Copy only when it has changed.
+2. Better: on Apple GPUs, read depth with programmable blending, or from tile memory in the fragment stage. That needs no copy and no pass split.
+
+### P-7 · No vertex cache on Metal · **Release · Medium**
+
+- **Where:** `emit_geometry` re-converts and re-uploads vertex data on every draw. "Disable Vertex Cache" has no effect.
+- **Fix:** port `rsx::vertex_cache` the way VK uses it (`VKVertexBuffers.cpp:252-283`), keyed on guest range, format and stride, and invalidated through the existing write-barrier path.
+
+### P-8 · Barriers and pass splits · **Release · Medium**
+
+- **All-stages barrier on every encoder close.** `close_encoder` emits a consumer `StageAll` (`MTLCommandRecorder.cpp:3714-3715`). That stops the next pass's vertex work from overlapping the current pass's fragment work. Narrow it to the stage the next encoder actually uses.
+- **Labels open a copy encoder per pass.** `flush_label_writes` can open a copy encoder at each pass boundary. Write labels from the render encoder (a tiny vertex-less draw, or `setBytes` plus a store), or batch them once per commit.
+- **Three write-barrier loops (P-16).** Merge them into one.
+
+### P-9 · Uncached `getenv` on hot shared RSX paths · **Dev only · Low-Medium**
+
+- **Where:**
+  - `ProgramStateCache.cpp:718, 762, 891, 924, 1027`, on every fragment-constant upload;
+  - `RSXProgramWriteWatch.h:106`;
+  - `nv308a.cpp:123`;
+  - `RSXGraphEngine.cpp:1057, 1576`.
+- **Fix:** cache each one in a `static const bool`.
+
+### P-10 · Compile backlog walk · **Release · Low-Medium**
+
+- **Where:** `pipeline_jobs::advance()` walks every job under a mutex once per draw clause during a backlog (`MTLProgramPipeline.cpp:922-1028`).
+- **Fix:** link workers push completed jobs onto a ready queue, and the RSX thread drains only that queue.
+
+### P-11 · Memory: upload ring and snapshots never shrink · **Release · Medium on 8 GB**
+
+**Where**
+- The per-slot upload ring doubles on demand and never shrinks (`MTLCommandRecorder.cpp:3335-3360`), across 3 slots.
+- A texture-streaming spike at spawn leaves three oversized shared buffers for the whole session.
+- Together with B-5, which stalls reclamation, and a full-frame snapshot texture per flip, this pushes an 8 GB machine toward compression and swap. Performance degrades over time.
+
+**Fix**
+- Shrink to the high-water mark of the last N frames, once the timeline proves the slot idle.
+- Cap the ring and fall back to a dedicated transient buffer for outliers.
+- Fix B-5.
+- Ring the snapshots.
+
+**Quick check.** Watch RPCS3's memory in Activity Monitor across 10 minutes of play. Steady growth confirms the problem.
+
+### P-12 · Smaller items
+
+- **`setVisibilityResultMode` on every draw** (`MTLDrawEmit.cpp:3202`). Cache it per encoder, keyed on the recorder's encoder stamp rather than the pointer, which the code already notes is unsound.
+- **The instanced-constants path** zero-initializes an 8 KB `std::array` on the stack per instanced draw (`MTLDrawPrepare.cpp:2548`), even when `restore_constant_file` is false.
+- **The guest-import lookup** is a linear scan of up to 1024 entries (`MTLResourceManager.cpp:771-785`). Use a page-indexed map.
+- **The global `texture_view_generation`** re-resolves every unit whenever any view is retired. Make it per unit or per texture.
+- **Scaled readbacks** allocate a new helper texture per call (`MTLTextureCache.cpp:739-749`), despite the "pooled temporary" comment. Use the temporary pool.
+
+---
+
+## 6. Hacks and workarounds to call out
+
+| # | Hack | Where | Why it's a problem | Action |
+|---|---|---|---|---|
+| H-1 | DeS-specific epilogue-scale/halves constant rewrite selected by `probe::variant` string compares per draw | `MTLDrawEmit.cpp:2001-2054` (EXCISE) | Game-specific shader-constant surgery in the draw path | Delete. The rendering is fixed without it |
+| H-2 | `RSX_FP_LITERAL_FIX`: guess that a float lane is byte-reversed if its reversal "looks plausible" | `ProgramStateCache.cpp:755-800+` (shared with VK/GL; EXCISE) | A heuristic correction in the constant uploader | Delete, now that the root cause (staging, F-3) is fixed |
+| H-3 | Production behaviour (the early exit on device loss) inside `EXCISE-BEGIN fault-witness-wait-stop` | `MTLCommandRecorder.cpp:2272-2284` | Release builds lose the early exit and wait the full 10 s | Move the check out (S-1 step 4) and add scrubber rule X-1 |
+| H-4 | `supports_hw_conditional_render = false // bring-up` | `MTLDevice.cpp:988` | Left over from bring-up; forces CPU drains | P-2 |
+| H-5 | Interpreter waits: 250 ms / 2000 ms timed waits, then a synchronous compile | `MTLDrawPrepare.cpp:1766, 1906, 1919, 1936` | Masks missing interpreter features with stalls | P-4, B-9 |
+| H-6 | `await_value`: spin, then `sleep_for(50µs)`, with a 10 s timeout | `MTLCommandRecorder.cpp:2264-2296` | Polling instead of a blocking event wait | P-2 step 2 |
+| H-7 | Fragment block key built by XOR (`ucode_hash ^ ctrl<<32 ^ …`) and never verified | `MTLDrawPrepare.cpp:2099-2103` | A collision would silently run the wrong program | Use a 128-bit hash, or compare the stored ucode on hit |
+| H-8 | Sync-hint rate limit whose comment claims VK parity | `MTLSync.cpp:104-132` | The comment is wrong, and the limit causes S-3 | S-3 |
+| H-9 | Global external fence for every release | `MTLResourceManager.cpp:972-985` | A blunt instrument that defeats trimming | B-5 |
+| H-10 | `TODO: the RSX thread faults on this page … every frame` | `MTLSync.cpp:340` | A known defect shipped with a notice-level log | B-13 |
+| H-11 | `Metal Depth Bias Scale` user setting | `system_config.h:196`, `MTLEncoderState.cpp:158` | A tuning dial for a conversion bug, exposed to users | Find the correct depth-bias conversion, then remove the setting |
+| H-12 | Shared `v10` PPU cache tag across dev and release | `PPUThread.cpp:5838` | Dev and release objects can be mixed | X-4 |
+| H-13 | `release/metal4` is stale: one old squashed commit | — | Users test old code | X-7 |
+
+---
+
+## 7. Code that isn't industry grade and should be rewritten
+
+1. **`emit_geometry` (2,257 lines) and `end_draw` (1,686 lines).**
+   - Split into a staged pipeline: *resolve* (pure, no GPU), *stage* (uploads into the ring), *bind* (encoder state diffing) and *encode*.
+   - Each stage gets a struct input and output, and is unit-testable without a device.
+   - Target: no function over 200 lines.
+   - `present_frame` (793), `resolve_sampler_state` (471), `copy_texture` (457) and `upload_texture_data` (430) need the same treatment.
+2. **Synchronization model.**
+   - Replace polling (`await_value`) and the ad-hoc `label_commit_due`, deadline and rate-limit flags with one **timeline scheduler**. Every CPU-visible dependency (labels, queries, readbacks, present) becomes a `(value, callback)` entry.
+   - The scheduler commits when a dependency is requested and nothing would otherwise commit, and waits with `waitUntilSignaledValue`.
+   - That removes S-3, S-4 and P-3 by construction.
+3. **Device-loss lifecycle.** Write an explicit state machine (`running → lost → draining-CPU-state → replaced`) with a CPU-only teardown path that every subsystem implements: `unprotect_all_cpu`, `fail_pending_requests`, `stop_threads`. See S-1.
+4. **Resource lifetime.** Release each resource once *every* timeline that touched it has passed. Use per-entry fences, built on Metal 4's untracked model with residency sets ([Understanding the Metal 4 core API](https://developer.apple.com/documentation/metal/understanding-the-metal-4-core-api)). Remove the global external fence and `is_reusable_now`'s present gate.
+5. **Render-pass model.**
+   - Build a real per-frame render graph: declare passes, then compile load/store actions, barriers and transient attachments.
+   - Use `StoreActionUnknown` throughout, and `MTLStorageModeMemoryless` for transients such as the depth mirror and MSAA intermediates.
+   - Replace the after-the-fact pass graph (B-4).
+6. **Shader strategy.**
+   - The interpreter as the universal fallback is right (Dolphin's ubershader model), but it needs feature parity with the recompiler for common bits (renormalization, shadow, depth bounds), bounded execution (S-2), and verified keys (H-7).
+   - Precompile interpreter pipelines through `MTL4PipelineDataSetSerializer` archives ([Apple](https://developer.apple.com/documentation/metal/mtl4pipelinedatasetserializer)).
+   - Specialize attachment formats through flexible pipelines.
+7. **Bindless and argument buffers (A-4).** Move textures and samplers to argument-buffer tables indexed by unit. Most per-draw sampler re-resolution and the global view generation go away.
+8. **Comment hygiene (L-7, X-3).**
+   - 672 comment lines carry review IDs (HLD-04 §3.6, R3-34, N38, A-5…) and 277 carry `file:line` citations that rot.
+   - Rewrite them to state the constraint and drop the provenance.
+   - The scrubber should enforce this (X-3).
+
+---
+
+## 8. Release scrubber: ideas to make release branches cleaner, faster and user-ready
+
+The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes code as syntactic units, then checks forbidden tokens, orphans and emptied bodies, and has a selftest. CI runs `selftest`, `check`, `apply` and `verify` on Ubuntu. These additions close the remaining gaps:
+
+**X-1 · Validate explicit EXCISE ranges**
+- **Problem:** `collect_explicit_ranges` (`:999-1017`) trusts every `EXCISE-BEGIN/END` range. The docstring says rule 5 may not delete `return`/`break`/`continue`/`goto`, but nothing enforces it. 46 ranges currently contain control flow. One of them is H-3, whose removal changes release behaviour.
+- **Fix:**
+  - Run `validate_code_unit` over every explicit range.
+  - Require a reason for the exceptions: `// EXCISE-BEGIN tag allow-control-flow: <why>`.
+  - Report a range that assigns production state (`production_writes`) as NEEDS-REVIEW.
+
+**X-2 · Check that dev and release behave the same**
+- **Problem:** dev-only behaviour switches (`probe::variant`, `getenv("RSX_FP_…")`, `MTL_PROBE_VARIANT`) live in EXCISE today. If a fix ever depends on one, release silently regresses.
+- **Fix:**
+  - Add a `parity` subcommand. It greps the excised spans for `probe::variant(`, `getenv(` and `MTL_PROBE` reads, and requires each to be gated on a dev-only condition (the `if` condition must be diagnostic, using `condition_is_diagnostic`).
+  - Fail any span that changes state unconditionally.
+  - At runtime, have the dev build log a one-line warning at boot if any variant or environment switch is active, so test results can't be confused with release behaviour.
+
+**X-3 · Clean the prose in comments and user-visible strings**
+- **Problem:** release currently ships internal review IDs and `file:line` citations in comments.
+- **Fix:**
+  - Add a `prose` lint (warn, then fail) for comments matching `\b(?:[A-Z]{1,3}-\d+|R\d-\d+|N\d{2}|HLD-\d+|LOG-FINDINGS|DEVIATIONS-[A-Z]+|RR\d-)` and `\b\w+\.(cpp|h|mm):\d+`.
+  - Optionally add a `--strip-provenance` transform that deletes the parenthetical `(VKGSRender.cpp:1234)` and `(A-5)` fragments.
+  - Fail any `rsx_log.*` string that contains a review ID, so users never see "R7" or "N52" in logs.
+
+**X-4 · Keep dev and release caches apart**
+- **Fix:**
+  - Put a dev cache suffix inside an EXCISE range: `#define RPCS3_CACHE_FLAVOUR "-dev"`, which release leaves undefined and so defaults to `""`.
+  - Use it in the PPU object name (`PPUThread.cpp:5838`), the SPU cache name, the Metal shader-cache directory and the pipeline-archive name.
+  - In `verify`, assert that every cache-tag string in release lacks `-dev`.
+
+  Dev and release can then never load each other's objects (H-12).
+
+**X-5 · Hide dev-only settings in release**
+- **Problem:** "Metal GPU Capture Frame" survives into release (`system_config.h:194`, `settings_dialog.cpp:1524`, `tooltips.h:62`), but its whole implementation is excised (`MTLStats.cpp:19-127`, `mtl-gpu-capture`). It's a dead setting with an "F12 starts a capture" tooltip that does nothing.
+- **Other candidates:** "Metal Diagnostics Overlay" can stay as a user-facing performance HUD. "Metal Depth Bias Scale" (H-11) should go.
+- **Fix:**
+  - Add `DELETE_SETTINGS = {"Metal GPU Capture Frame": ("system_config.h", "emu_settings_type.*", "settings_dialog.cpp", "tooltips.h", "settings_dialog.ui")}`, with a `.ui` XML transform.
+  - Or mark the `cfg` entry `// TODO(excise)`, and add rules for Qt `.ui` and `emu_settings_type` table rows.
+  - Add a `verify` check: every `g_cfg.video.metal_*` key in release must have at least one reader in non-test source.
+
+**X-6 · Make CI prove the release tree builds and runs**
+- **Problem:** CI runs on `ubuntu-latest` with no `--build-cmd`, so it never proves the scrubbed tree compiles.
+- **Fix:**
+  - Add a `macos-15` (or newer) job that scrubs, configures `-DRPCS3_METAL_DIAGNOSTICS=OFF -DCMAKE_BUILD_TYPE=Release`, builds `rpcs3` plus `rpcs3_test`, and runs the Metal unit tests: the interpreter-to-MSL test, the pass-graph test, the format tests, and the B-3 copy test once added.
+  - Cache ccache between runs.
+  - Optionally compile all interpreter variants to a `.metallib` in CI, so shader regressions fail CI rather than surfacing on first use.
+
+**X-7 · Generate release commits without force-pushing**
+- **Fix:**
+  - `apply` writes the scrubbed tree into a temporary index (`GIT_INDEX_FILE`) and calls `git commit-tree <tree> -p <previous release/metal4 head> -m "<generated message>"`.
+  - The generated message carries the dev commit, the scrub manifest hash, and the excised unit and file counts.
+  - Push it as a **fast-forward** of `release/metal4`. No force-push is needed, history stays linear, and each release commit maps back to its dev commit.
+  - Trigger it from `workflow_dispatch` or a `release-*` tag.
+
+**X-8 · Default release builds for speed**
+- Have the scrub set `option(RPCS3_METAL_DIAGNOSTICS … OFF)`, or delete the option entirely.
+- Have it remove `MTL_DEBUG_LOGS` / `MTL_PERF_ENABLED` defaults of `1` from any surviving header.
+- Assert in `verify` that no `std::getenv` call remains in `rpcs3/Emu/RSX/**` outside an allowlist, and that the release has no `rsx_log.notice` on per-draw or per-fault paths. This is a grep of `MTLDraw*.cpp` / `MTLSync.cpp` for `notice(`; B-13's log line would fail it.
+
+**X-9 · Write a scrub manifest and a size budget**
+- `apply --json` already exists. Commit the manifest summary (counts per file) into the release commit message, and fail if MTL release lines grow more than N% without a `size-budget` bump.
+- At 46k lines (up 9% since FINAL), the backend is above the size a human can maintain.
+
+**X-10 · Small cleanups**
+- Drop the stale `test_rsx_metal4_dials.cpp` from `DELETE_FILES`; the file is already gone.
+- Make `DELETE_PREFIXES` cover `docs/research/review/` explicitly. It already does through `docs/research/`; add an assertion that the review docs are never referenced from shipped files.
+- Fix the joined-line artifact `{\t\t// TODO(excise)` at `MTLCommandRecorder.cpp:3650` and add a lint for it, because the scrub otherwise leaves a dangling `{` line with trailing tabs.
+
+---
+
+## 9. Implementation plan (ordered, each one PR)
+
+| PR | Content | Risk | Validates by |
+|---|---|---|---|
+| 1 | **S-2:** interpreter bounds (header length, guard, re-hash). Shared GLSL, so upstream it as well | Low | Cold-cache spawn ×5 in `async_with_interpreter` |
+| 2 | **S-1 + H-3:** CPU-only teardown on loss, fail pending flushes, stop presenter threads, early exit on loss moved out of EXCISE | Medium | Debug-key loss injection mid-game |
+| 3 | **S-3 / S-4:** never drop `zcull_sync`; commit every label type; idle-FIFO backstop | Low | Spawn ×10; no freezes without a loss line |
+| 4 | **B-1, B-2, B-3, B-11, B-12:** one-line or small correctness fixes, plus unit tests | Low | Unit tests and visual check |
+| 5 | **B-4:** `StoreActionUnknown` contract; attachment-index fix; run under the validation layer | Medium | `MTL_DEBUG_LAYER=1` clean frame |
+| 6 | **P-1 + X-4:** PPU hook only at translation time when enabled; dev cache flavour | Low | PPU fps A/B on the same scene |
+| 7 | **P-3:** readbacks wait for their own commit; depth/packed/R6G5B5 encodes deferred to map or the GPU | Medium | Overlay "waits/readbacks" counters before and after |
+| 8 | **P-5:** QoS fix (`43c652f90`), worker UTILITY QoS, pool of 2 on ≤2 P-cores | Low | Instruments: thread states and core residency |
+| 9 | **P-4:** interpreter renormalization and shadow; skip instead of compiling synchronously; 16 ms link wait | Medium | Interpreter refusal count → near 0 |
+| 10 | **P-6:** depth-mirror generation cache | Low | Pass-split count per frame |
+| 11 | **B-5 + P-11 + B-6:** per-entry release fences, snapshot ring, ring shrink, single overlay owner | Medium | 30-min memory plot flat |
+| 12 | **P-2:** GPU conditional render; `waitUntilSignaledValue` | Medium-High | ZCULL drains per frame → 0 |
+| 13 | **B-13:** find the RSX-thread self-fault | Medium | "access violation … on the RSX thread" count → 0 |
+| 14 | **P-7:** vertex cache | Medium | RSX CPU time per frame |
+| 15 | **X-1 … X-10:** scrubber hardening and macOS release CI | Low | CI green on scrubbed build |
+| 16+ | §7 rewrites: timeline scheduler, render graph, draw-pipeline split, bindless | High | Incremental, behind flags |
+
+---
+
+## 10. What you can try today
+
+**Build**
+- Measure on a **release** (scrubbed) build, or rebuild dev with the P-1 hook removed.
+- Clear the PPU, SPU and shader caches when switching between dev and release (H-12).
+
+**Shader**
+- Mode `async`, not `async_with_interpreter`, until S-2 lands. It avoids the interpreter hang and the synchronous refusal compiles.
+- Expect pop-in on a cold cache. Warm the cache once.
+
+**ZCULL**
+- Relaxed ZCULL Sync **on**.
+- Accurate ZCULL stats **off**. This enables the early exit and Boolean visibility mode.
+
+**Labels.** Keep Allow Host GPU Labels **off** (S-4).
+
+**Write Color Buffers**
+- Keep it **on**; the Archstone load freezes without it.
+- Or turn it **off** together with the **Disable Dynamic Exposure** patch, which is about 20% faster and avoids most of P-3 ([wiki](https://wiki.rpcs3.net/index.php?title=Demon%27s_Souls)).
+
+**GPU**
+- Shader Compiler Threads **2**.
+- Resolution 100%.
+- MSAA disabled; the interpreter has no MSAA.
+- Multithreaded RSX off.
+- Emulate Special Depth Comparison / Extended Depth Range off (P-4, P-6).
+
+**CPU**
+- SPU block size **Safe**.
+- Max SPURS threads: try 4, then 3, checking load screens each time.
+- Preferred SPU threads: 2–3.
+- Thread scheduler: OS (others are unsupported below 12 threads).
+
+**Audio.** Buffer 100–150 ms with **time stretching on** ([PR #12523](https://github.com/RPCS3/rpcs3/pull/12523)).
+
+**Patches**
+- **Unlock FPS** to see the true rate. The in-game counter repeats frames, so "30" can be 15.
+- Disable Motion Blur.
+
+**Environment**
+- Native full-screen, so Game Mode engages.
+- Keep the window visible; the display link stops when occluded.
+- Close other apps (8 GB).
+- Expect sustained clocks to fall within minutes on the fanless Neo: P-cores settle around 2.9–3.2 GHz ([Ars Technica](https://arstechnica.com/gadgets/2026/03/apple-macbook-neo-review-can-a-mac-get-by-with-an-iphones-processor-inside/), [Notebookcheck](https://www.notebookcheck.net/Apple-MacBook-Neo-Review-Surprisingly-good-and-capable-laptop-for-599-with-one-big-flaw.1247679.0.html)).
+
+---
+
+## 11. Measurement plan
+
+1. **Baseline.** Release build, settings from §10, Unlock FPS patch, Boletaria 1-1 start. Record real fps after 2 minutes and after 10 minutes, which shows thermal drift.
+2. **Metal Diagnostics Overlay on.** Read the per-second counters, which show:
+   - `waits` / `wait µs` / `readbacks`: P-2 and P-3;
+   - `interpreter n/m` and "skipped compiling": P-4;
+   - commits per frame;
+   - upload bytes.
+3. **Instruments.**
+   - *Metal System Trace:* GPU idle gaps between command buffers mean CPU drains.
+   - *CPU Counters / thread states:* PPU/SPU threads on E-cores mean P-5.
+   - *Allocations:* memory growth means B-5 or P-11.
+4. **Stall capture.** Probe level 2, full log, then reproduce at spawn and classify by the discriminator in §3.
+5. **A/B one variable at a time:** Shader Mode, Write Color Buffers + patch, Accurate ZCULL, compiler threads.
+
+---
+
+## 12. Checked and found sound
+
+- **Pass graph elision decision:** only elides when the very next encoder overwrites the same image, level, slice and render area without loading or resolving it. Copies, readbacks and submits keep every store. Only the API mechanics are wrong (B-4).
+- **Present thread data access:** overlays are read only under the overlay manager's lock. The present thread reads snapshots, not live surfaces.
+- **Texture handle lifetime:** `~handle` always defers the release (`MTLHandles.h:41`), so the local readback helper in `copy_texture` is not a use-after-free.
+- **Fault queue:** `std::list` nodes are stable, and requests are removed only once both received and processed. Shared label path: CPU labels by default, matching VK.
+- **Per-draw path:** no heap allocations outside diagnostics. Program and block lookups are hashed. ZCULL mode is applied on every draw, so queries that start mid-pass count correctly.
+- **Diagnostics macros with the probe off:** about 1–2 ns each, under 1% of RSX time.
+- **Release scrub:** 210 files deleted, 732 units excised, 0 needs-review, 0 residuals, 0 orphans, 0 empty bodies.
+
+---
+
+## 13. References
+
+**Apple**
+- [Understanding the Metal 4 core API](https://developer.apple.com/documentation/metal/understanding-the-metal-4-core-api)
+- [MTLEvent](https://developer.apple.com/documentation/metal/mtlevent)
+- [MTLCommandBufferError codes](https://developer.apple.com/documentation/metal/mtlcommandbuffererror/code)
+- [MTL4CommitFeedback](https://developer.apple.com/documentation/metal/mtl4commitfeedback)
+- [MTL4PipelineDataSetSerializer](https://developer.apple.com/documentation/metal/mtl4pipelinedatasetserializer)
+- [Deferred store action](https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/WhatsNewiniOS10tvOS10andOSX1012/WhatsNewiniOS10tvOS10andOSX1012.html)
+- [CAMetalLayer allowsNextDrawableTimeout](https://developer.apple.com/documentation/quartzcore/cametallayer/allowsnextdrawabletimeout)
+- [CAMetalDisplayLink preferredFrameLatency](https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/preferredframelatency)
+- [WWDC25 "Explore Metal 4 games"](https://developer.apple.com/videos/play/wwdc2025/254/), [WWDC25 "Discover Metal 4"](https://developer.apple.com/videos/play/wwdc2025/205/)
+- [WWDC20 "Debug GPU-side errors"](https://developer.apple.com/videos/play/wwdc2020/10616/)
+- [WWDC21 10153](https://developer.apple.com/videos/play/wwdc2021/10153/), [WWDC21 10148](https://developer.apple.com/videos/play/wwdc2021/10148/)
+- [Tuning code for Apple silicon](https://developer.apple.com/documentation/apple-silicon/tuning-your-code-s-performance-for-apple-silicon)
+- [Game Mode](https://support.apple.com/en-us/105118)
+- libpthread [pthread.c](https://github.com/apple-oss-distributions/libpthread/blob/libpthread-535/src/pthread.c) / [qos.h](https://github.com/apple-oss-distributions/libpthread/blob/main/include/pthread/qos.h)
+
+**RPCS3**
+- Demon's Souls interpreter GPU hang: [#19925](https://github.com/RPCS3/rpcs3/issues/19925)
+- Interpreter hang class: [#16587](https://github.com/RPCS3/rpcs3/issues/16587), [PR #19084](https://github.com/RPCS3/rpcs3/pull/19084), [PR #20118](https://github.com/RPCS3/rpcs3/pull/20118)
+- Interpreter loop clamp: [04dd333](https://repo.or.cz/rpcs3.mirror.git/patch/04dd333f8d6365478da34792987dd4064cce21dc)
+- Arm64 SPU hang: [#19609](https://github.com/RPCS3/rpcs3/issues/19609), fixed by [PR #20005](https://github.com/RPCS3/rpcs3/pull/20005)
+- Arm64 16-byte atomics: [#19759](https://github.com/RPCS3/rpcs3/issues/19609)
+- macOS thread priority: [PR #17905](https://github.com/RPCS3/rpcs3/pull/17905)
+- Async with interpreter as default: [PR #18956](https://github.com/RPCS3/rpcs3/pull/18956)
+- Audio and SPU starvation: [PR #12523](https://github.com/RPCS3/rpcs3/pull/12523)
+- Demon's Souls is SPU/Havok-bound: [#6607](https://github.com/RPCS3/rpcs3/issues/6607)
+- [Demon's Souls wiki](https://wiki.rpcs3.net/index.php?title=Demon%27s_Souls), [default settings](https://wiki.rpcs3.net/index.php?title=Help%3ADefault_Settings)
+- [arm64 announcement](https://blog.rpcs3.net/2024/12/09/introducing-rpcs3-for-arm64/)
+
+**GPU timeouts in the field**
+- [MoltenVK #2675](https://github.com/KhronosGroup/MoltenVK/issues/2675)
+- [omlx #3706](https://github.com/jundot/omlx/issues/3706)
+- [MLX #1185](https://github.com/ml-explore/mlx-examples/issues/1185)
+- [TensorFold #2552](https://github.com/ashhart/TensorFold/issues/2552)
+- [MoltenVK #2312](https://github.com/KhronosGroup/MoltenVK/issues/2312) (store-action validation)
+
+**Hardware**
+- [Apple MacBook Neo specs](https://support.apple.com/en-us/126322)
+- [Ars Technica review](https://arstechnica.com/gadgets/2026/03/apple-macbook-neo-review-can-a-mac-get-by-with-an-iphones-processor-inside/)
+- [Notebookcheck review](https://www.notebookcheck.net/Apple-MacBook-Neo-Review-Surprisingly-good-and-capable-laptop-for-599-with-one-big-flaw.1247679.0.html)
+- [Jeff Geerling](https://www.jeffgeerling.com/blog/2026/macbook-neo-replace-m4-air/)
+
+**Prior art**
+- Dolphin Metal and ubershaders: [Jul–Aug 2022](https://dolphin-emu.org/blog/2022/09/13/dolphin-progress-report-july-and-august-2022/), [Sep–Nov 2022](https://dolphin-emu.org/blog/2022/12/21/dolphin-progress-report-september-october-november-2022/)
+- Display link stops when occluded: [sokol PR #1444](https://github.com/floooh/sokol/pull/1444)
