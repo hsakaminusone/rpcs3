@@ -22,6 +22,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <mach/mach_time.h>
+#include <string>
 #include <thread>
 
 namespace mtl
@@ -1727,6 +1728,26 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		entry.buffer = slot.buffer_index ? slot.buffer_index - 1 : 0;
 		entry.submit_value = m_completion_sequence + (slot.buffer_open ? 1 : 0);
 		++m_fault_draw_count[m_slot];
+
+		// The per-commit summary outlives the draw ring.  A draw is "heaviest" by
+		// the vertices it asks the GPU to run; the span and instance count are
+		// reported beside it because a huge indexed range and a huge instance
+		// count are different hangs.
+		frame_slot& open = m_slots[m_slot];
+		++open.buffer_draws;
+		open.buffer_interpreter_draws += draw.interpreter ? 1u : 0u;
+
+		const u32 span = (draw.max_index >= draw.min_index) ? (draw.max_index - draw.min_index + 1u) : 0u;
+
+		if (draw.index_count >= open.buffer_heaviest_vertices)
+		{
+			open.buffer_heaviest_draw = draw.draw_id;
+			open.buffer_heaviest_vertices = draw.index_count;
+			open.buffer_heaviest_instances = draw.instance_count;
+			open.buffer_heaviest_span = span;
+			open.buffer_heaviest_vp = draw.vp_id;
+			open.buffer_heaviest_fp = draw.fp_id;
+		}
 	}
 
 	void command_recorder::note_fault_command(u32 kind, u64 a, u64 b, u64 c, u64 d)
@@ -1744,12 +1765,43 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		const frame_slot& slot = m_slots[m_slot];
 		entry.buffer = slot.buffer_index ? slot.buffer_index - 1 : 0;
+		entry.submit_value = m_completion_sequence + (slot.buffer_open ? 1 : 0);
 		entry.kind = kind;
 		entry.a = a;
 		entry.b = b;
 		entry.c = c;
 		entry.d = d;
 		++m_fault_command_count[m_slot];
+	}
+
+	namespace
+	{
+		// One draw line, shared by the slot dump and the per-submit dump.  The
+		// INDEX-OUT-OF-RANGE flag is a direct GPU-fault indicator: the draw read
+		// past the index ring the backend staged.
+		void log_fault_draw_line(const command_recorder::fault_draw& d)
+		{
+			const bool index_out_of_range = d.index_address < d.index_ring_base ||
+				d.index_address + d.index_length > d.index_ring_base + d.index_ring_capacity;
+
+			rsx_log.error("  draw %llu: slot %u buffer %u submit %llu id %u/%u prim %u flags 0x%x "
+				"idx 0x%llx len %u count %u inst %u type %u vtx %u+%u range [%u..%u] "
+				"pipeline %u/0x%llx vp %u fp %u interp %u "
+				"rt 0x%x z 0x%x %ux%u bytes %u/%u "
+				"ring [0x%llx..0x%llx) off %u gen %u%s",
+				static_cast<unsigned long long>(d.serial), d.slot, d.buffer,
+				static_cast<unsigned long long>(d.submit_value), d.draw_id, d.subdraw,
+				d.primitive, d.flags,
+				static_cast<unsigned long long>(d.index_address), d.index_length, d.index_count,
+				d.instance_count, d.index_type, d.vertex_base, d.vertex_count, d.min_index, d.max_index,
+				d.pipeline_key, static_cast<unsigned long long>(d.pipeline_state),
+				d.vp_id, d.fp_id, d.interpreter,
+				d.color0, d.depth, d.width, d.height, d.persistent_bytes, d.volatile_bytes,
+				static_cast<unsigned long long>(d.index_ring_base),
+				static_cast<unsigned long long>(d.index_ring_base + d.index_ring_capacity),
+				d.index_offset, d.index_generation,
+				index_out_of_range ? " INDEX-OUT-OF-RANGE" : "");
+		}
 	}
 
 	void command_recorder::dump_fault_witness(u32 failed_slot) const
@@ -1769,43 +1821,180 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const u32 draws = std::min<u32>(m_fault_draw_count[failed_slot], fault_draw_capacity);
 		const u32 commands = std::min<u32>(m_fault_command_count[failed_slot], fault_command_capacity);
 
-		rsx_log.error("Metal 4: fault witness for slot %u: %u draw(s), %u command(s) kept, serial %llu",
-			failed_slot, draws, commands, static_cast<unsigned long long>(m_fault_serial));
+		rsx_log.error("Metal 4: %s recorder fault witness for slot %u: %u draw(s), %u command(s) kept, serial %llu",
+			m_debug_name, failed_slot, draws, commands, static_cast<unsigned long long>(m_fault_serial));
 
 		for (u32 i = 0; i < commands; ++i)
 		{
 			const fault_command& c = m_fault_commands[failed_slot][(m_fault_command_count[failed_slot] - commands + i) % fault_command_capacity];
 
-			rsx_log.error("  cmd %llu: slot %u buffer %u kind %u a 0x%llx b 0x%llx c 0x%llx d 0x%llx",
+			rsx_log.error("  cmd %llu: slot %u buffer %u kind %u submit %llu a 0x%llx b 0x%llx c 0x%llx d 0x%llx",
 				static_cast<unsigned long long>(c.serial), c.slot, c.buffer, c.kind,
+				static_cast<unsigned long long>(c.submit_value),
 				static_cast<unsigned long long>(c.a), static_cast<unsigned long long>(c.b),
 				static_cast<unsigned long long>(c.c), static_cast<unsigned long long>(c.d));
 		}
 
 		for (u32 i = 0; i < draws; ++i)
 		{
-			const fault_draw& d = m_fault_draws[failed_slot][(m_fault_draw_count[failed_slot] - draws + i) % fault_draw_capacity];
+			log_fault_draw_line(m_fault_draws[failed_slot][(m_fault_draw_count[failed_slot] - draws + i) % fault_draw_capacity]);
+		}
+	}
 
-			const bool index_out_of_range = d.index_address < d.index_ring_base ||
-				d.index_address + d.index_length > d.index_ring_base + d.index_ring_capacity;
+	void command_recorder::dump_fault_witness_for_value(u64 value) const
+	{
+		if (!probe::at_least(2) || !value)
+		{
+			return;
+		}
 
-			rsx_log.error("  draw %llu: slot %u buffer %u submit %llu id %u/%u prim %u flags 0x%x "
-				"idx 0x%llx len %u count %u type %u vtx %u+%u range [%u..%u] "
-				"pipeline %u/0x%llx vp %u fp %u interp %u "
-				"rt 0x%x z 0x%x %ux%u bytes %u/%u "
-				"ring [0x%llx..0x%llx) off %u gen %u%s",
-				static_cast<unsigned long long>(d.serial), d.slot, d.buffer,
-				static_cast<unsigned long long>(d.submit_value), d.draw_id, d.subdraw,
-				d.primitive, d.flags,
-				static_cast<unsigned long long>(d.index_address), d.index_length, d.index_count,
-				d.index_type, d.vertex_base, d.vertex_count, d.min_index, d.max_index,
-				d.pipeline_key, static_cast<unsigned long long>(d.pipeline_state),
-				d.vp_id, d.fp_id, d.interpreter,
-				d.color0, d.depth, d.width, d.height, d.persistent_bytes, d.volatile_bytes,
-				static_cast<unsigned long long>(d.index_ring_base),
-				static_cast<unsigned long long>(d.index_ring_base + d.index_ring_capacity),
-				d.index_offset, d.index_generation,
-				index_out_of_range ? " INDEX-OUT-OF-RANGE" : "");
+		std::lock_guard lock(m_fault_lock);
+
+		bool printed = false;
+
+		for (u32 slot = 0; slot < frame_slot_count; ++slot)
+		{
+			const u32 commands = std::min<u32>(m_fault_command_count[slot], fault_command_capacity);
+
+			for (u32 i = 0; i < commands; ++i)
+			{
+				const fault_command& c = m_fault_commands[slot][(m_fault_command_count[slot] - commands + i) % fault_command_capacity];
+
+				if (c.submit_value != value)
+				{
+					continue;
+				}
+
+				if (!printed)
+				{
+					rsx_log.error("Metal 4: %s recorder work encoded into submit %llu:", m_debug_name, static_cast<unsigned long long>(value));
+					printed = true;
+				}
+
+				rsx_log.error("  cmd %llu: slot %u buffer %u kind %u submit %llu a 0x%llx b 0x%llx c 0x%llx d 0x%llx",
+					static_cast<unsigned long long>(c.serial), c.slot, c.buffer, c.kind,
+					static_cast<unsigned long long>(c.submit_value),
+					static_cast<unsigned long long>(c.a), static_cast<unsigned long long>(c.b),
+					static_cast<unsigned long long>(c.c), static_cast<unsigned long long>(c.d));
+			}
+
+			const u32 draws = std::min<u32>(m_fault_draw_count[slot], fault_draw_capacity);
+
+			for (u32 i = 0; i < draws; ++i)
+			{
+				const fault_draw& d = m_fault_draws[slot][(m_fault_draw_count[slot] - draws + i) % fault_draw_capacity];
+
+				if (d.submit_value != value)
+				{
+					continue;
+				}
+
+				if (!printed)
+				{
+					rsx_log.error("Metal 4: %s recorder work encoded into submit %llu:", m_debug_name, static_cast<unsigned long long>(value));
+					printed = true;
+				}
+
+				log_fault_draw_line(d);
+			}
+		}
+
+		if (!printed)
+		{
+			rsx_log.error("Metal 4: %s recorder has no retained work for submit %llu (the draw ring wrapped)",
+				m_debug_name, static_cast<unsigned long long>(value));
+		}
+	}
+
+	void command_recorder::dump_recent_submits(const char* why) const
+	{
+		if (!probe::at_least(2))
+		{
+			return;
+		}
+
+		const u64 signaled = m_completion_event ? m_completion_event->signaledValue() : 0;
+		const u32 cursor = m_recent_submit_cursor.load(std::memory_order_acquire);
+		const u64 now_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count());
+
+		rsx_log.error("Metal 4: %s recorder submit history (%s): last commit %llu, gpu signalled %llu",
+			m_debug_name, why, static_cast<unsigned long long>(m_completion_sequence),
+			static_cast<unsigned long long>(signaled));
+
+		u32 pending = 0;
+
+		for (u32 i = 0; i < recent_submit_count; ++i)
+		{
+			const recent_submit& r = m_recent_submits[(cursor + i) % recent_submit_count];
+			const u64 value = r.value.load(std::memory_order_acquire);
+
+			if (!value)
+			{
+				continue;
+			}
+
+			const u64 submitted = r.submitted_ns.load(std::memory_order_relaxed);
+			const f64 age_ms = (submitted && now_ns >= submitted) ? static_cast<f64>(now_ns - submitted) * 1e-6 : 0.0;
+			const bool done = value <= signaled;
+
+			if (!done)
+			{
+				++pending;
+			}
+
+			const char* const what = r.what.load(std::memory_order_relaxed);
+
+			rsx_log.error("  submit %llu (%s) %s age %8.1f ms: slot %u buffer %u stamps %u labels %u upload %llu/%llu "
+				"draws %u interp %u heaviest id %u vtx %u inst %u span %u vp %u fp %u",
+				static_cast<unsigned long long>(value), what ? what : "?", done ? "done   " : "PENDING",
+				age_ms, r.index.load(std::memory_order_relaxed), r.buffer.load(std::memory_order_relaxed),
+				r.stamps.load(std::memory_order_relaxed), r.labels.load(std::memory_order_relaxed),
+				static_cast<unsigned long long>(r.upload.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(r.capacity.load(std::memory_order_relaxed)),
+				r.draws.load(std::memory_order_relaxed), r.interpreter_draws.load(std::memory_order_relaxed),
+				r.heaviest_draw.load(std::memory_order_relaxed), r.heaviest_vertices.load(std::memory_order_relaxed),
+				r.heaviest_instances.load(std::memory_order_relaxed), r.heaviest_span.load(std::memory_order_relaxed),
+				r.heaviest_vp.load(std::memory_order_relaxed), r.heaviest_fp.load(std::memory_order_relaxed));
+		}
+
+		rsx_log.error("Metal 4: %s recorder: %u submit(s) pending above signalled %llu",
+			m_debug_name, pending, static_cast<unsigned long long>(signaled));
+	}
+
+	void command_recorder::dump_hang_witness(const char* why)
+	{
+		if (!probe::at_least(2))
+		{
+			return;
+		}
+
+		if (m_hang_dumped.exchange(true, std::memory_order_acq_rel))
+		{
+			return;
+		}
+
+		const u64 signaled = m_completion_event ? m_completion_event->signaledValue() : 0;
+		const frame_slot& slot = m_slots[m_slot];
+
+		rsx_log.error("Metal 4: %s recorder hang witness (%s): current slot %u, open buffer %u, open %u",
+			m_debug_name, why, m_slot, slot.buffer_index ? slot.buffer_index - 1 : 0, slot.buffer_open ? 1u : 0u);
+
+		dump_fault_witness(m_slot);
+		dump_recent_submits(why);
+
+		// The pending commits are the only candidates for the hang; print the work
+		// encoded into each of them.
+		const u32 cursor = m_recent_submit_cursor.load(std::memory_order_acquire);
+
+		for (u32 i = 0; i < recent_submit_count; ++i)
+		{
+			const u64 value = m_recent_submits[(cursor + i) % recent_submit_count].value.load(std::memory_order_acquire);
+
+			if (value && value > signaled)
+			{
+				dump_fault_witness_for_value(value);
+			}
 		}
 	}
 	// EXCISE-END fault-witness-impl
@@ -1995,10 +2184,27 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				continue;
 			}
 
+			// EXCISE-BEGIN fault-witness-wait-stop
+			// The present queue or the driver can declare the loss while this
+			// recorder is the one holding the scene work.  A dead timeline will
+			// never signal, so stop the doomed wait and dump the RSX-side witness.
+			if (m_lost && m_lost->load(std::memory_order_acquire))
+			{
+				rsx_log.error("Metal 4: %s wait stopped at value %llu (event %llu): the device is lost",
+					what, static_cast<unsigned long long>(value),
+					static_cast<unsigned long long>(m_completion_event->signaledValue()));
+				dump_hang_witness(what);
+				return false;
+			}
+			// EXCISE-END fault-witness-wait-stop
+
 			if (std::chrono::steady_clock::now() >= deadline)
 			{
 				rsx_log.error("Metal 4: %s waited %u s for completion value %llu, the event is at %llu",
 					what, std::max<u32>(timeout_seconds, 1u), value, m_completion_event->signaledValue());
+				// EXCISE-BEGIN fault-witness-wait-timeout
+				dump_hang_witness(what);
+				// EXCISE-END fault-witness-wait-timeout
 				return false;
 			}
 
@@ -2241,6 +2447,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// may still be in use, so resetting or freeing them is undefined.  The
 			// only safe action is to stop recording and report the loss; the core
 			// then stops issuing draws.
+			// EXCISE-BEGIN fault-witness-begin-frame
+			dump_hang_witness("begin frame slot wait");
+			// EXCISE-END fault-witness-begin-frame
 			mark_device_lost("a frame slot did not complete");
 			return false;
 		}
@@ -2324,6 +2533,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
+		// EXCISE-BEGIN fault-witness-wait-target
+		// TODO(excise): level 2; the value a timeout names.  The present queue waits
+		// on the RSX recorder's event; if that commit times out, this is the value
+		// the RSX queue never reached.
+		m_last_wait_value.store(value, std::memory_order_relaxed);
+		// EXCISE-END fault-witness-wait-target
 		m_queue->wait(event, value);
 	}
 
@@ -2343,6 +2558,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// The cursor names the next slot to write, so it is also the oldest
 			// entry: walking from it yields the ring in submission order.
 			const u32 cursor = m_recent_submit_cursor.load(std::memory_order_acquire);
+			const u64 signaled_now = m_completion_event ? m_completion_event->signaledValue() : 0;
+			const u64 now_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+
+			// EXCISE-BEGIN fault-witness-lost-name
+			rsx_log.error("Metal 4: %s recorder lost: last commit %llu, gpu signalled %llu",
+				m_debug_name, static_cast<unsigned long long>(m_completion_sequence),
+				static_cast<unsigned long long>(signaled_now));
+			// EXCISE-END fault-witness-lost-name
 
 			for (u32 i = 0; i < recent_submit_count; ++i)
 			{
@@ -2355,9 +2579,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				}
 
 				const char* const what = recent.what.load(std::memory_order_relaxed);
+				const u64 submitted = recent.submitted_ns.load(std::memory_order_relaxed);
+				const f64 age_ms = (submitted && now_ns >= submitted) ? static_cast<f64>(now_ns - submitted) * 1e-6 : 0.0;
 
-				rsx_log.error("Metal 4: in flight: submit %llu (%s) slot %u, buffer %u, stamps %u, labels %u, upload %llu of %llu",
+				rsx_log.error("Metal 4: submit %llu (%s) %s age %.1f ms, slot %u, buffer %u, stamps %u, labels %u, upload %llu of %llu",
 					static_cast<unsigned long long>(value), what ? what : "?",
+					value <= signaled_now ? "done" : "PENDING", age_ms,
 					recent.index.load(std::memory_order_relaxed),
 					recent.buffer.load(std::memory_order_relaxed),
 					recent.stamps.load(std::memory_order_relaxed),
@@ -2366,6 +2593,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 					static_cast<unsigned long long>(recent.capacity.load(std::memory_order_relaxed)));
 			}
 		}
+
+		// EXCISE-BEGIN fault-witness-hang
+		// The failing commit may belong to another recorder: the present queue
+		// reports a timeout while it waits on the RSX timeline, whose recorder is
+		// the one holding the scene draws.  Each recorder dumps its own witness when
+		// it first learns of the loss.
+		dump_hang_witness(why);
+		// EXCISE-END fault-witness-hang
 
 		if (m_lost)
 		{
@@ -2494,6 +2729,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		slot.upload_offset = 0;
 		slot.labels.clear();
 		slot.committed_label_count = 0;
+		// EXCISE-BEGIN fault-witness-summary-reset
+		slot.buffer_draws = 0;
+		slot.buffer_interpreter_draws = 0;
+		slot.buffer_heaviest_draw = 0;
+		slot.buffer_heaviest_vertices = 0;
+		slot.buffer_heaviest_instances = 0;
+		slot.buffer_heaviest_span = 0;
+		slot.buffer_heaviest_vp = 0;
+		slot.buffer_heaviest_fp = 0;
+		// EXCISE-END fault-witness-summary-reset
 		return true;
 	}
 
@@ -3470,6 +3715,25 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			recent.stamps.store(m_encoder_stamp, std::memory_order_relaxed);
 			// EXCISE-END encoder-provenance-stamp
 			recent.labels.store(static_cast<u32>(slot.labels.size()), std::memory_order_relaxed);
+			// EXCISE-BEGIN fault-witness-summary-commit
+			// The commit's own workload, copied before the next buffer resets it.
+			recent.draws.store(slot.buffer_draws, std::memory_order_relaxed);
+			recent.interpreter_draws.store(slot.buffer_interpreter_draws, std::memory_order_relaxed);
+			recent.heaviest_draw.store(slot.buffer_heaviest_draw, std::memory_order_relaxed);
+			recent.heaviest_vertices.store(slot.buffer_heaviest_vertices, std::memory_order_relaxed);
+			recent.heaviest_instances.store(slot.buffer_heaviest_instances, std::memory_order_relaxed);
+			recent.heaviest_span.store(slot.buffer_heaviest_span, std::memory_order_relaxed);
+			recent.heaviest_vp.store(slot.buffer_heaviest_vp, std::memory_order_relaxed);
+			recent.heaviest_fp.store(slot.buffer_heaviest_fp, std::memory_order_relaxed);
+			slot.buffer_draws = 0;
+			slot.buffer_interpreter_draws = 0;
+			slot.buffer_heaviest_draw = 0;
+			slot.buffer_heaviest_vertices = 0;
+			slot.buffer_heaviest_instances = 0;
+			slot.buffer_heaviest_span = 0;
+			slot.buffer_heaviest_vp = 0;
+			slot.buffer_heaviest_fp = 0;
+			// EXCISE-END fault-witness-summary-commit
 			recent.what.store(what, std::memory_order_relaxed);
 			recent.value.store(completion, std::memory_order_release);
 
@@ -3517,6 +3781,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			MTL_PROBE_LATCH(2, "fault/commit failed");
 
 			const char* message = (error->localizedDescription()) ? error->localizedDescription()->utf8String() : "no description";
+			const NS::Integer code = error->code();
 
 			// L3: a GPU error is a lost device, not a completed commit.  The
 			// completion counter must not advance, or the query gate would read a
@@ -3527,8 +3792,37 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// reason: without it a hang is an anonymous commit.
 			std::string reason = "the ";
 			reason += (what && *what) ? what : "unnamed";
-			reason += " commit on slot " + std::to_string(index) + " reported a GPU error: ";
+			reason += " commit on slot " + std::to_string(index);
+			// EXCISE-BEGIN fault-witness-reason-name
+			reason += " of the ";
+			reason += m_debug_name;
+			reason += " recorder";
+			// EXCISE-END fault-witness-reason-name
+			reason += " reported a GPU error (code " + std::to_string(static_cast<long long>(code)) + "): ";
 			reason += message;
+
+			// MTL4CommandQueueErrorTimeout is 1 (MTL4CommandQueue.h).  A timeout is
+			// not a bad resource: the commit ran past the system's GPU time limit,
+			// which on a present queue that waits on another queue means the waited
+			// timeline never advanced.
+			if (code == 1)
+			{
+				reason += " [timeout: the GPU did not finish this commit within the system limit]";
+			}
+
+			// EXCISE-BEGIN fault-witness-wait-target-report
+			// The value the present queue was waiting for, and how far the waited
+			// event has got.  This turns "a timeout" into "the RSX timeline stopped
+			// at N while the present wanted M".
+			{
+				const u64 wait_value = m_last_wait_value.load(std::memory_order_relaxed);
+
+				if (wait_value)
+				{
+					reason += " [last cross-queue wait for value " + std::to_string(static_cast<unsigned long long>(wait_value)) + "]";
+				}
+			}
+			// EXCISE-END fault-witness-wait-target-report
 
 			// The failed commit is the only place the fault can be, so its slot
 			// selects the draws and encoder opens the witness keeps.

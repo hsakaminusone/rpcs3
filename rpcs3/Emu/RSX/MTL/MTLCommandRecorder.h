@@ -100,6 +100,21 @@ namespace mtl
 		// It is written on the RSX thread and read on the driver's feedback
 		// callback thread, so it is atomic like the generation beside it.
 		std::atomic<f64> diagnostic_commit_time{0.0};
+
+		// EXCISE-BEGIN fault-witness-summary
+		// TODO(excise): level 2; the workload summary of the command buffer that
+		// is currently open.  The per-draw ring can wrap before a hang is
+		// reported, so the summary is what still names the heaviest draw of the
+		// hung commit.  It is reset by every commit.
+		u32 buffer_draws = 0;
+		u32 buffer_interpreter_draws = 0;
+		u32 buffer_heaviest_draw = 0;
+		u32 buffer_heaviest_vertices = 0;
+		u32 buffer_heaviest_instances = 0;
+		u32 buffer_heaviest_span = 0;
+		u32 buffer_heaviest_vp = 0;
+		u32 buffer_heaviest_fp = 0;
+		// EXCISE-END fault-witness-summary
 	};
 
 	// The command recorder (HLD-01 C4, HLD-04 §3.1).  It is the single chokepoint
@@ -381,6 +396,7 @@ namespace mtl
 			u32 index_count = 0;
 			u32 vertex_base = 0;
 			u32 vertex_count = 0;
+			u32 instance_count = 0;
 			u32 min_index = 0;
 			u32 max_index = 0;
 			u32 persistent_bytes = 0;
@@ -411,6 +427,7 @@ namespace mtl
 			u64 b = 0;
 			u64 c = 0;
 			u64 d = 0;
+			u64 submit_value = 0;
 			u32 slot = 0;
 			u32 buffer = 0;
 			u32 kind = 0;
@@ -419,6 +436,19 @@ namespace mtl
 		void note_fault_draw(const fault_draw& draw);
 		void note_fault_command(u32 kind, u64 a, u64 b, u64 c, u64 d);
 		void dump_fault_witness(u32 failed_slot) const;
+		// The draws encoded into one completion value, and the submit ring with
+		// each commit's age and pending state.  A GPU timeout is asynchronous: the
+		// hung commit is the oldest value above the event's signalled value, and
+		// these two dumps name it without depending on the per-draw ring having
+		// survived the wait.
+		void dump_fault_witness_for_value(u64 value) const;
+		void dump_recent_submits(const char* why) const;
+		// Dump the RSX-side hang witness exactly once, from whichever wait or
+		// frame boundary noticed the loss first.
+		void dump_hang_witness(const char* why);
+		// The recorder identity in a lost-device report, so the present recorder's
+		// empty compose passes are not mistaken for the scene recorder's work.
+		void set_debug_name(const char* name) { m_debug_name = name; }
 		// EXCISE-END fault-witness
 
 		// EXCISE-BEGIN encoder-watch
@@ -662,6 +692,18 @@ namespace mtl
 			std::atomic<u32> stamps{0};
 			std::atomic<u32> labels{0};
 			std::atomic<const char*> what{nullptr};
+			// EXCISE-BEGIN fault-witness-summary-fields
+			// TODO(excise): level 2; the commit's workload, so a hung submit is
+			// named by its heaviest draw even after the per-draw ring wrapped.
+			std::atomic<u32> draws{0};
+			std::atomic<u32> interpreter_draws{0};
+			std::atomic<u32> heaviest_draw{0};
+			std::atomic<u32> heaviest_vertices{0};
+			std::atomic<u32> heaviest_instances{0};
+			std::atomic<u32> heaviest_span{0};
+			std::atomic<u32> heaviest_vp{0};
+			std::atomic<u32> heaviest_fp{0};
+			// EXCISE-END fault-witness-summary-fields
 		};
 		static constexpr u32 recent_submit_count = 32;
 		recent_submit m_recent_submits[recent_submit_count]{};
@@ -684,7 +726,19 @@ namespace mtl
 		u32 m_fault_command_count[frame_slot_count]{};
 		u64 m_fault_serial = 0;
 		mutable std::mutex m_fault_lock;
+		// Dumped once per loss: the present queue's timeout and the RSX thread's
+		// slot wait both notice the same loss, and the first one wins.
+		std::atomic<bool> m_hang_dumped{false};
+		const char* m_debug_name = "?";
 		// EXCISE-END fault-witness-state
+
+		// EXCISE-BEGIN fault-witness-wait-target
+		// TODO(excise): level 2; the last cross-queue event wait this recorder
+		// issued.  A present commit that times out was waiting on the RSX timeline,
+		// so this names the value the RSX queue never reached.  The waited event's
+		// own progress is printed by its owning recorder, which knows its type.
+		std::atomic<u64> m_last_wait_value{0};
+		// EXCISE-END fault-witness-wait-target
 		MTL::Buffer* m_label_staging = nullptr;
 		// The per-slot resolve-parameter regions (L32).  One buffer, one region per
 		// slot, so a block written for one frame slot is never rewritten while that

@@ -100,8 +100,12 @@ namespace mtl
 		// indices a second time.  The cache is valid only while the index ring
 		// keeps the buffer it staged into, because a ring growth starts a fresh
 		// buffer and leaves the earlier offsets behind (byte_ring::generation).
+		// The generation is carried with the cache and re-checked on every
+		// replay: the pre-pass guards its own growth, but nothing guarantees a
+		// later staging step cannot grow the ring before the encode reads it.
 		std::vector<vertex_input_state> prepared_inputs;
 		bool prepared_valid = false;
+		u32 prepared_generation = 0;
 
 		// The transform-constant file changes rarely, so it is uploaded only when
 		// the shared state flag says so (Core/RSXDriverState.h:15) and the block
