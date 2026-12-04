@@ -1250,6 +1250,7 @@ u32 diagnostic_sampled_count = 0;
 		// generations, so the whole cache is discarded and re-staged there.
 		if (frame.constants.index_ring().generation() == index_generation)
 		{
+			frame.prepared_generation = index_generation;
 			frame.prepared_valid = true;
 		}
 		else

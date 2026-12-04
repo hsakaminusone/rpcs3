@@ -398,6 +398,12 @@ namespace mtl
 			return false;
 		}
 
+		// EXCISE-BEGIN fault-witness-name
+		// A loss report must say which recorder it came from: the present queue's
+		// timeout is the canary, and the RSX recorder is the one holding the scene.
+		m_frame_resources->recorder.set_debug_name("RSX");
+		// EXCISE-END fault-witness-name
+
 		m_frame_resources->fill.init(*m_device, m_frame_resources->resources);
 		m_frame_resources->blit.init(*m_device, m_frame_resources->resources);
 		m_frame_resources->constants.init(m_frame_resources->resources, frame_slot_count);
@@ -465,6 +471,10 @@ namespace mtl
 			rsx_log.error("Metal 4: the present command recorder could not be initialized");
 			return false;
 		}
+
+		// EXCISE-BEGIN fault-witness-name-present
+		m_present_resources->recorder.set_debug_name("present");
+		// EXCISE-END fault-witness-name-present
 
 		// N40/M-10: the composition samples the RSX surfaces, which live in the RSX
 		// arena.  The present queue therefore needs that residency set too, or a

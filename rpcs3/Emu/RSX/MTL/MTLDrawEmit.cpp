@@ -1191,11 +1191,15 @@ namespace mtl
 		// The index array and the vertex range of this subdraw
 		// (GLVertexBuffers.cpp:66-150).  A-7: the pre-pass staged it and cached
 		// the result, so the page-tracked guest indices are not read again here.
-		// The cache is used only when it is valid and names this subdraw; a ring
-		// growth during the pre-pass discarded it.
+		// The cache is used only when it is valid, names this subdraw, and still
+		// names the live ring generation.  A growth during the pre-pass already
+		// discards it; re-checking here also covers any staging between the two
+		// phases, and keeps a stale offset from being replayed against a fresh
+		// buffer.
 		vertex_input_state input;
 
-		if (frame.prepared_valid && sub_index < frame.prepared_inputs.size())
+		if (frame.prepared_valid && frame.prepared_generation == frame.constants.index_ring().generation() &&
+			sub_index < frame.prepared_inputs.size())
 		{
 			input = frame.prepared_inputs[sub_index];
 		}

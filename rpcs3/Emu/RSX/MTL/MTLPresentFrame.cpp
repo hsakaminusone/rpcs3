@@ -1778,6 +1778,12 @@ namespace mtl
 		attachment->setLoadAction(MTL::LoadActionClear);
 		attachment->setStoreAction(MTL::StoreActionStore);
 		attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
+		// The drawable is the pass's only attachment.  Metal sizes a pass from
+		// its attachments, but the fault record and the validation layer read the
+		// explicit render-target size, and a descriptor that leaves it at its
+		// default reports 1x1 for a full-screen compose.
+		pass->setRenderTargetWidth(present_width);
+		pass->setRenderTargetHeight(present_height);
 
 		if (MTL4::RenderCommandEncoder* encoder = resources.recorder.open_pass(pass))
 		{
