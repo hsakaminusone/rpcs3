@@ -34,6 +34,12 @@ namespace mtl
 		bool init(const device& dev, void* view, MTL4::CommandQueue* queue);
 		void shutdown();
 
+		// Stop the display-link thread and release the drawables it holds, without
+		// touching the device, the queue or the layer.  A lost device cannot remove
+		// the residency set or detach the layer, but the acquire thread must still
+		// stop or it keeps taking drawables from a layer the leaked renderer owned.
+		void stop_acquire();
+
 		bool valid() const { return m_layer != nullptr; }
 
 		// Acquire the frame's drawable, sized to the client area, and return its

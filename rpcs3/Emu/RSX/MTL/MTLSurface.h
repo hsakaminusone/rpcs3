@@ -70,6 +70,12 @@ namespace mtl
 		// first use because most depth surfaces never need it.
 		texture* depth_mirror();
 
+		// The write serial the mirror was filled from, and the mirror's id.  A
+		// mirror that already holds the current write skips the copy and the
+		// pass split it opens (P-6).
+		u64 m_depth_mirror_serial = ~0ull;
+		MTL::ResourceID m_depth_mirror_id{};
+
 		// Copy the depth surface into its mirror and return the mirror's resource
 		// id.  The copy runs in its own encoder, so both edges are queue-scope: the
 		// depth surface the previous pass wrote, and the mirror this pass reads.
@@ -104,10 +110,11 @@ namespace mtl
 
 		bool is_reusable_now() const
 		{
+			// B-5: the present queue reads the snapshot, not the surface, so a
+			// busy present timeline must not hold every invalidated surface.
 			return !m_resources ||
 				(m_resources->rsx_complete(rsx_value) &&
-				 m_resources->present_complete(present_value) &&
-				 m_resources->external_fence_ready());
+				 m_resources->present_complete(present_value));
 		}
 
 		// The frame the surface was invalidated in.  Only the trim age reads it.

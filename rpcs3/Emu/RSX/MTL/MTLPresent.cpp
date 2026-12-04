@@ -227,7 +227,7 @@ namespace mtl
 	// manager then keeps it in its dirty list until the renderer has dropped the
 	// images it owned (overlay_manager.h:110).  The temporary images belong to this
 	// pass, so the frame that ended retires them here (VKPresent.cpp:256).
-	void frame_output::retire_overlays(rsx::overlays::display_manager* overlays)
+	void frame_output::retire_overlays(rsx::overlays::display_manager* overlays, bool retire_shared)
 	{
 		if (!overlays || !overlays->has_dirty())
 		{
@@ -246,7 +246,16 @@ namespace mtl
 		}
 
 		overlays->unlock_shared();
-		overlays->dispose(uids);
+
+		// B-6: two output tiers (the RSX capture tier and the present tier) hold
+		// their own temporary images for the same uids.  Only the present tier,
+		// which runs after the flip that produced the dirty list, clears the
+		// manager's shared list.  The RSX tier drops its own images here so the
+		// present tier's later dispose cannot take them away first.
+		if (retire_shared)
+		{
+			overlays->dispose(uids);
+		}
 	}
 
 	void frame_output::request_capture(command_recorder& recorder, constants_heap& constants,
@@ -317,7 +326,8 @@ namespace mtl
 			MTL::RenderPassColorAttachmentDescriptor* attachment = pass->colorAttachments()->object(0);
 			attachment->setTexture(m_capture_target);
 			attachment->setLoadAction(MTL::LoadActionClear);
-			attachment->setStoreAction(MTL::StoreActionStore);
+			// B-4: the recorder chooses the action at the pass close.
+			attachment->setStoreAction(MTL::StoreActionUnknown);
 			attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
 
 			MTL4::RenderCommandEncoder* pass_encoder = recorder.open_pass(pass);

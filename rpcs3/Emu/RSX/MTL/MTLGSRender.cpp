@@ -417,7 +417,20 @@ namespace mtl
 		{
 			const u32 device_tasks = static_cast<u32>(m_device->dev()->maximumConcurrentCompilationTaskCount());
 			const u32 configured = g_cfg.video.shader_compiler_threads_count.get();
-			m_frame_resources->jobs.set_worker_count(configured ? configured : device_tasks);
+			u32 workers = configured ? configured : device_tasks;
+
+			// P-5: on a machine with at most two performance cores the device's
+			// recommendation describes the E-cores too; two link workers already
+			// saturate the fast ones.  An explicit user setting still wins.
+			if (!configured)
+			{
+				if (const u32 p_cores = device::performance_core_count(); p_cores && p_cores <= 2)
+				{
+					workers = std::min(workers, 2u);
+				}
+			}
+
+			m_frame_resources->jobs.set_worker_count(workers);
 		}
 
 		// Every transfer route (the 2D engine here, and the cache's own subresource
@@ -593,6 +606,8 @@ namespace mtl
 				MTL_PROBE_LATCH(1, "session/archive skipped after abort");
 				rsx_log.error("Metal: shader jobs did not drain; leaking the frame resources and device");
 
+				release_cpu_state_on_loss();
+
 				// L-14: the present ring is independent of the shader registry, so it
 				// can still be drained here.  Leaving it open alongside the leaked
 				// device would keep its completion event and buffers alive too.
@@ -614,6 +629,7 @@ namespace mtl
 				// TODO(excise): level 1; the device disappeared during the session.
 				MTL_PROBE_LATCH(1, "device/removed at teardown");
 				rsx_log.error("Metal: device removed; leaking the frame resources and device");
+				release_cpu_state_on_loss();
 				m_frame_resources.release();
 				m_device.release();
 				destroy_frame_context();
@@ -713,6 +729,39 @@ namespace mtl
 		destroy_frame_context();
 	}
 
+	void MTLGSRender::release_cpu_state_on_loss()
+	{
+		// The guest pages a texture section locked are still write-protected on
+		// the CPU.  The next guest write would fault into a renderer that no
+		// longer knows the section, which takes the emulator down.  Unlock them
+		// here; this releases the matching surface lock too.
+		if (m_frame_resources)
+		{
+			m_frame_resources->textures.unprotect_all_cpu();
+
+			// The display-link thread takes drawables from the layer the leaked
+			// renderer owned and would keep doing so after the renderer is
+			// replaced.  Stop it without removing the residency set or detaching
+			// the layer: the device is dead and those calls need a live queue.
+			m_frame_resources->present.stop_acquire();
+		}
+
+		// A guest thread inside producer_wait spins until its request is marked
+		// processed.  The queue is leaked with the renderer, so no local task will
+		// ever do it; wake every waiter now and let the retried access find the
+		// pages writable.
+		if (m_flush_queue)
+		{
+			std::lock_guard lock(m_flush_queue->guard);
+
+			for (flush_queue::request& request : m_flush_queue->pending)
+			{
+				request.processed = true;
+			}
+		}
+
+	}
+
 	void MTLGSRender::note_draw_dropped(const char* ring)
 	{
 		++m_draws_skipped;
@@ -778,6 +827,10 @@ namespace mtl
 		m_frame_resources->output.on_slot_complete(slot);
 		m_frame_resources->zcull_control.on_frame_complete();
 		m_frame_resources->constants.begin_frame(m_frame_resources->recorder.slot());
+		// P-7: the persistent ring restarts its cursor with the new frame, so the
+		// offsets of the previous frame no longer name the data they staged.
+		m_frame_resources->vertex_cache.purge();
+		m_frame_resources->vertex_cache_generation = m_frame_resources->constants.persistent_stream().generation();
 		m_frame_resources->scheduler.begin_frame();
 		m_frame_resources->binder.reset();
 		m_frame_resources->interpreter_binder.reset();
@@ -805,12 +858,14 @@ namespace mtl
 		m_frame_open = true;
 
 		// A rotation happens only here: the frame boundary is the one point where
-		// no draw is mid-encode and the job registry can be idle.  A retired
-		// generation is flushed to its own file, so a crash loses at most the
-		// pipelines compiled since the previous boundary (C29).
-		if (m_device && m_frame_resources->jobs.idle())
+		// no draw is mid-encode.  A retired generation is flushed to its own file,
+		// so a crash loses at most the pipelines compiled since the previous
+		// boundary (C29).  B-14: the call is unconditional; the device resets its
+		// idle window when the registry is busy, so only a continuous idle period
+		// can flush the boot generation.
+		if (m_device)
 		{
-			m_device->maybe_rotate_archive(m_frame_resources->jobs.published_total(), true);
+			m_device->maybe_rotate_archive(m_frame_resources->jobs.published_total(), m_frame_resources->jobs.idle());
 		}
 
 #if MTL_DEBUG_LOGS
@@ -827,6 +882,28 @@ namespace mtl
 #endif
 	}
 
+	void MTLGSRender::on_begin_conditional_rendering(const std::vector<rsx::reports::occlusion_query_info*>& sources)
+	{
+		// P-2: the shared sync hint names the newest query first, and the CPU
+		// fallback reads that one.  Bind its visibility counter as the vertex
+		// predicate; the shader discards the whole region when the count is zero.
+		// No counter (pool exhausted) keeps the region enabled, the conservative
+		// answer, and never reads an unbound argument.
+		m_conditional_render_predicate = 0;
+
+		if (!m_frame_resources || sources.empty())
+		{
+			return;
+		}
+
+		m_conditional_render_predicate = m_frame_resources->zcull_control.predicate_address(sources.front());
+	}
+
+	void MTLGSRender::on_end_conditional_rendering()
+	{
+		m_conditional_render_predicate = 0;
+	}
+
 	void MTLGSRender::begin_draw()
 	{
 		// TODO(excise): level 1; block timer.
@@ -837,14 +914,9 @@ namespace mtl
 		}
 
 		// A view retired since the previous draw may be the image a unit resolved.
-		// The unit's registers need not change, so mark every unit dirty once per
-		// view change (F-2).
-		if (const u64 generation = mtl::texture_view_generation.load(std::memory_order_acquire);
-			generation != m_sampler_view_generation)
-		{
-			m_sampler_view_generation = generation;
-			invalidate_samplers();
-		}
+		// The unit's registers need not change, so dirty the units that named it
+		// (F-2).
+		apply_retired_texture_views();
 
 		// L-28: a fault on a guest thread sets the flag at once, so the invalidation
 		// is applied here rather than after the flush queue reaches the RSX thread.
@@ -1385,6 +1457,7 @@ namespace mtl
 				MTL_PROBE_LATCH(2, "texture/disabled");
 				frame.fragment_textures[i] = {};
 				frame.fragment_stencil[i] = {};
+				m_fs_sampler_view_ids[i] = 0;
 				continue;
 			}
 
@@ -1433,6 +1506,7 @@ namespace mtl
 				// resolve, so the draw samples a null slot.
 				MTL_PROBE_LATCH(2, "texture/bind null fragment");
 				frame.fragment_textures[i] = {};
+				m_fs_sampler_view_ids[i] = 0;
 				continue;
 			}
 
@@ -1496,6 +1570,9 @@ namespace mtl
 				}
 			}
 
+			// The resolved image may be a swizzled or format view whose id the
+			// retirement ring names directly.
+			m_fs_sampler_view_ids[i] = image ? image->view_id() : 0;
 			frame.fragment_textures[i] = texture_cache::make_texture_bind(image, sampler_object);
 
 #if MTL_DEBUG_LOGS
@@ -1738,6 +1815,7 @@ namespace mtl
 				// TODO(excise): level 2; a referenced unit was disabled.
 				MTL_PROBE_LATCH(2, "texture/disabled");
 				frame.vertex_textures[i] = {};
+				m_vs_sampler_view_ids[i] = 0;
 				continue;
 			}
 
@@ -1774,11 +1852,13 @@ namespace mtl
 				// resolve, so the draw samples a null slot.
 				MTL_PROBE_LATCH(2, "texture/bind null vertex");
 				frame.vertex_textures[i] = {};
+				m_vs_sampler_view_ids[i] = 0;
 				continue;
 			}
 
 			bool deferred = false;
 			texture* image = frame.textures.resolve_texture_image(frame.recorder, descriptor, deferred);
+			m_vs_sampler_view_ids[i] = image ? image->view_id() : 0;
 			frame.vertex_textures[i] = texture_cache::make_texture_bind(
 				image, image
 					? frame.samplers.get(capture_vertex_sampler(*m_ctx->register_state, static_cast<u8>(i)))
@@ -2232,6 +2312,49 @@ namespace mtl
 	{
 		m_ctx->textures.fragment_textures_dirty = (1u << rsx::limits::fragment_textures_count) - 1;
 		m_ctx->textures.vertex_textures_dirty = (1u << rsx::limits::vertex_textures_count) - 1;
+	}
+
+	void MTLGSRender::apply_retired_texture_views()
+	{
+		const u32 count = mtl::retired_view_count.exchange(0, std::memory_order_acq_rel);
+
+		if (!count)
+		{
+			// A previous overflow was already applied with the entries that fit.
+			mtl::retired_view_overflow.store(false, std::memory_order_relaxed);
+			return;
+		}
+
+		if (count > mtl::retired_view_capacity || mtl::retired_view_overflow.exchange(false, std::memory_order_acq_rel))
+		{
+			// More retirements than the ring can name: fall back to the old
+			// behaviour for this draw rather than miss a unit.
+			invalidate_samplers();
+			return;
+		}
+
+		for (u32 slot = 0; slot < count; ++slot)
+		{
+			const u64 id = mtl::retired_view_ids[slot].load(std::memory_order_acquire);
+
+			for (u32 i = 0; i < rsx::limits::fragment_textures_count; ++i)
+			{
+				if (m_fs_sampler_view_ids[i] == id)
+				{
+					m_ctx->textures.fragment_textures_dirty |= 1u << i;
+					m_fs_sampler_view_ids[i] = 0;
+				}
+			}
+
+			for (u32 i = 0; i < rsx::limits::vertex_textures_count; ++i)
+			{
+				if (m_vs_sampler_view_ids[i] == id)
+				{
+					m_ctx->textures.vertex_textures_dirty |= 1u << i;
+					m_vs_sampler_view_ids[i] = 0;
+				}
+			}
+		}
 	}
 
 	void MTLGSRender::on_unmap_memory_range(const utils::address_range32&)

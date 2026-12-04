@@ -79,6 +79,11 @@ namespace program_hash_util
 
 		static fragment_program_metadata analyse_fragment_program(const void* ptr);
 
+		// The hash of a ucode image.  `analyse_fragment_program` records it at
+		// prefetch time, and a consumer that holds a later copy of the same
+		// length can compare the two to detect a guest rewrite.
+		static usz get_fragment_program_ucode_hash(const void* instbuffer, u32 ucode_length);
+
 		static usz get_fragment_program_ucode_hash(const RSXFragmentProgram &program);
 	};
 

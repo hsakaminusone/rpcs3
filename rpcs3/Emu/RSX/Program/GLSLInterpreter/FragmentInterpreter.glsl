@@ -127,6 +127,11 @@ const vec4 vr_one = vec4(1.);
 // N21: this is Metal-only; the other backends' interpreters keep their
 // upstream behaviour.
 #define RSX_ALPHAKILL_BIT 4
+// RSX texture_control_bits::RENORMALIZE.  Apple silicon does not do the PS3's
+// 8-bit renormalization, so the control word asks the shader for it.  This is
+// the one conversion that is a single ALU step, and the only one the
+// interpreter accepts (MTLShaderInterpreter.cpp).
+#define RSX_RENORMALIZE_BIT 5
 bool interpreter_alpha_kill = false;
 #endif
 
@@ -475,6 +480,13 @@ vec4 _texture(in vec4 coord, float bias)
 	}
 #endif
 
+	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_RENORMALIZE_BIT))
+	{
+		// Renormalize to the PS3's 8-bit readout accuracy.  This runs before
+		// the instruction's normal-expand, as the compiled path does.
+		vr0 = floor(vr0 * 255.) / 255.;
+	}
+
 	if (TEST_INST_BIT(0, 21))
 	{
 		vr0 = vr0 * 2. - 1.;
@@ -548,6 +560,12 @@ vec4 _textureLod(in vec4 coord, float lod)
 		interpreter_alpha_kill = true;
 	}
 #endif
+
+	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_RENORMALIZE_BIT))
+	{
+		// Renormalize to the PS3's 8-bit readout accuracy.
+		vr0 = floor(vr0 * 255.) / 255.;
+	}
 
 	if (TEST_INST_BIT(0, 21))
 	{
@@ -696,10 +714,23 @@ void main()
 	}
 #endif
 
+	uint instruction_guard = 0u;
+
 	while (!inst.end)
 	{
 		ip += inst_length;
 		inst_length = 1;
+
+		// The block holds the instruction count measured when the program was
+		// prefetched.  A guest that rewrites the ucode after that measurement can
+		// leave the copy without an END bit, and control flow can also jump
+		// outside the block.  Bound both the address and the iteration count, so
+		// the shader always terminates.
+		if (uint(ip) >= instruction_count || ++instruction_guard > 65536u)
+		{
+			discard;
+			return;
+		}
 
 #ifdef WITH_FLOW_CTRL
 		if (ip == test_addr)

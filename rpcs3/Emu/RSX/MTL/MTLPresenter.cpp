@@ -108,10 +108,8 @@ namespace mtl
 		m_acquire_cv.notify_all();
 	}
 
-	void presenter::shutdown()
+	void presenter::stop_acquire()
 	{
-		// Stop the acquire thread before the layer goes away, and release the
-		// drawable it may be holding.
 		if (m_acquire_thread.joinable())
 		{
 			{
@@ -128,6 +126,13 @@ namespace mtl
 			m_acquired->release();
 			m_acquired = nullptr;
 		}
+	}
+
+	void presenter::shutdown()
+	{
+		// Stop the acquire thread before the layer goes away, and release the
+		// drawable it may be holding.
+		stop_acquire();
 
 		// A drawable of a frame that never presented still holds the reference the
 		// acquire took.
@@ -207,14 +212,14 @@ namespace mtl
 			MTL_PERF_SCOPE(1, "present/acquire/take drawable");
 
 			// R6/P1: the display link delivers a drawable on the display's cadence,
-			// so this is a handover, not a wait.  A short bounded wait covers the
-			// first frames and a display that has not ticked yet; anything longer
-			// drops the frame instead of stalling the present side.
+			// so this is a handover, not a wait.  B-7: the bound is one refresh
+			// interval, not a fixed 2 ms, so a display-link tick that arrives late
+			// still gets its drawable and vsync applies back-pressure instead of
+			// dropping the frame.  The published interval falls back to 60 Hz.
 			std::unique_lock lock(m_acquire_mutex);
-			// N52: a 2 ms handover bound keeps this thread responsive to the quit
-			// flag without spinning; a drawable that arrives inside it is taken by
-			// the next wait.
-			constexpr auto drawable_handover_timeout = std::chrono::milliseconds(2);
+			const f64 refresh_interval = metal_layer_refresh_interval(m_view);
+			const auto drawable_handover_timeout = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+				std::chrono::duration<f64>(refresh_interval > 0.0 ? refresh_interval : 1.0 / 60.0));
 			m_acquire_cv.wait_for(lock, drawable_handover_timeout, [this] { return m_acquired != nullptr; });
 
 			drawable = static_cast<CA::MetalDrawable*>(m_acquired);

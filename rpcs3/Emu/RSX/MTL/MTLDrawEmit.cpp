@@ -1246,7 +1246,41 @@ namespace mtl
 		void* persistent_data = nullptr;
 		void* volatile_data = nullptr;
 
-		if (required.first)
+		// P-7: a repeated vertex range reuses the converted bytes in the persistent
+		// ring.  The cache is only sound when one interleaved block describes the
+		// stream and the clause is not an inlined array (VKVertexBuffers.cpp:252-283),
+		// and only while the ring generation that holds the offsets is live.
+		bool persistent_cached = false;
+		u32 cache_address = 0;
+		bool cacheable = required.first && !g_cfg.video.disable_vertex_cache &&
+			frame.vertex_layout.interleaved_blocks.size() == 1 &&
+			draw_call.command != rsx::draw_command::inlined_array;
+
+		if (cacheable)
+		{
+			const auto& block = *frame.vertex_layout.interleaved_blocks[0];
+			cache_address = block.real_offset_address + vertex_base * block.attribute_stride;
+
+			const u32 generation = frame.constants.persistent_stream().generation();
+			if (frame.vertex_cache_generation != generation)
+			{
+				frame.vertex_cache.purge();
+				frame.vertex_cache_generation = generation;
+			}
+
+			if (const auto* cached = frame.vertex_cache.find_vertex_range(cache_address, required.first))
+			{
+				persistent_base = cached->offset_in_heap;
+				persistent_cached = true;
+				m_ctx->stats.vertex_cache_request_count++;
+			}
+			else
+			{
+				m_ctx->stats.vertex_cache_miss_count++;
+			}
+		}
+
+		if (required.first && !persistent_cached)
 		{
 			persistent_data = frame.constants.persistent_stream().alloc(required.first, persistent_base);
 
@@ -1257,6 +1291,11 @@ namespace mtl
 				note_draw_dropped("vertex-persistent");
 				MTL_PROBE_LATCH(2, "draw/skipped ring exhausted persistent");
 				return;
+			}
+
+			if (cacheable)
+			{
+				frame.vertex_cache.store_range(cache_address, required.first, persistent_base);
 			}
 		}
 
@@ -2875,6 +2914,12 @@ namespace mtl
 		binds.vertex_volatile_stream = MTL::ResourceID{ volatile_stream_id };
 		binds.vertex_draw_parameters = frame.constants.draw_parameters_address();
 		binds.vertex_draw_params = frame.constants.vertex_draw_params_block_address();
+		// P-2: the vertex stage always declares the predicate slot, so it always
+		// receives a valid word.  Outside a conditional region that word is all
+		// ones; inside one it is the newest query's visibility counter.
+		binds.conditional_render_predicate = m_conditional_render_predicate
+			? m_conditional_render_predicate
+			: frame.zcull_control.predicate_default_address();
 		binds.instancing_lookup = frame.instancing_lookup;
 		binds.instancing_constants = frame.instancing_constants;
 		binds.fragment_constants = frame.constants.fragment_constants_address();

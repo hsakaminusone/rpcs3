@@ -9,6 +9,7 @@
 #include "MTLDrawSubmission.h"
 #include "Utilities/Thread.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -81,6 +82,11 @@ namespace mtl
 
 		void begin_draw() override;
 		bool end_draw() override;
+
+		// P-2: the vertex-stage predicate address of the active conditional region,
+		// or zero outside one.  The draw binds either it or zcull's all-ones word.
+		void on_begin_conditional_rendering(const std::vector<rsx::reports::occlusion_query_info*>& sources) override;
+		void on_end_conditional_rendering() override;
 		void clear() override;
 		void emit_geometry(u32 sub_index) override;
 
@@ -209,8 +215,12 @@ namespace mtl
 		// Mark every texture unit dirty so the next draw re-resolves it.
 		void invalidate_samplers();
 
-		// The texture-view generation the last draw observed (F-2).
-		u64 m_sampler_view_generation = 0;
+		// Dirty only the units whose resolved view was retired since the last
+		// draw (F-2).  The ids are stable and never reused, so a unit whose view
+		// is gone is never confused with a new view at the same address.
+		void apply_retired_texture_views();
+		std::array<u64, rsx::limits::fragment_textures_count> m_fs_sampler_view_ids{};
+		std::array<u64, rsx::limits::vertex_textures_count> m_vs_sampler_view_ids{};
 
 		// L-28: a guest-thread fault sets this immediately, and the next begin_draw
 		// applies it, so a resolved sampler never outlives its section while the
@@ -225,6 +235,10 @@ namespace mtl
 
 		std::unique_ptr<device> m_device;
 		std::unique_ptr<frame_resources> m_frame_resources;
+
+		// P-2: the counter the vertex stage reads while a conditional region is
+		// active.  Zero selects zcull's all-ones word.
+		u64 m_conditional_render_predicate = 0;
 
 		// R6: the present side's own ring.  Its recorder, heap and output tier are
 		// separate from the draw path's, so the composition of a drawable never
@@ -285,6 +299,12 @@ namespace mtl
 		// clock, so a continuing refusal does not print every frame.
 		std::chrono::steady_clock::time_point m_refusal_log_deadline{};
 		void note_draw_dropped(const char* ring);
+
+		// A lost device is replaced, not shut down: the old renderer is leaked, so
+		// nothing will ever unprotect the guest pages it locked, service the flush
+		// requests that wait on it, or stop the display-link thread.  This returns
+		// the CPU-visible state to the new renderer before the leak.
+		void release_cpu_state_on_loss();
 	};
 }
 

@@ -17,6 +17,10 @@
 #include "util/logs.hpp"
 #include "Utilities/File.h"
 
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -620,6 +624,13 @@ namespace mtl
 
 	void pipeline_jobs::link_worker_main()
 	{
+#ifdef __APPLE__
+		// A link is background work and competes with the emulated PPU/SPU threads
+		// for the few performance cores, so it runs at utility QoS rather than the
+		// thread's inherited interactive class.
+		pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+
 		while (true)
 		{
 			std::function<void()> compile;
@@ -874,7 +885,7 @@ namespace mtl
 
 		pool->release();
 
-		const bool queued = enqueue_link([work, owner]
+		const bool queued = enqueue_link([this, work, owner]
 		{
 			NS::AutoreleasePool* compile_pool = NS::AutoreleasePool::alloc()->init();
 
@@ -888,6 +899,14 @@ namespace mtl
 			if (state)
 			{
 				state->release();
+
+				// P-10: publish the completed link through the ready queue.  advance()
+				// does not have to walk the in-flight set to discover it.
+				std::lock_guard lock(m_mutex);
+				if (!m_shutting_down && !m_abandoned)
+				{
+					m_ready.push_back(work);
+				}
 			}
 
 			compile_pool->release();
@@ -911,6 +930,7 @@ namespace mtl
 			entry.second->phase.store(job_phase::abandoned, std::memory_order_release);
 		}
 		m_jobs.clear();
+		m_ready.clear();
 		m_attention.store(0, std::memory_order_release);
 	}
 
@@ -927,6 +947,15 @@ namespace mtl
 		std::vector<std::shared_ptr<job>> publish;
 		{
 			std::lock_guard lock(m_mutex);
+
+			// P-10: completed jobs first.  They are still in m_jobs for ownership,
+			// but the walk below skips their phase; the erase after publication
+			// removes them.
+			if (!m_ready.empty())
+			{
+				publish.insert(publish.end(), m_ready.begin(), m_ready.end());
+				m_ready.clear();
+			}
 
 			if (m_jobs.empty())
 			{
@@ -1024,7 +1053,8 @@ namespace mtl
 				}
 				else if (phase == job_phase::link_ready)
 				{
-					publish.push_back(work);
+					// Already in m_ready; publishing it here would double-publish.
+					continue;
 				}
 			}
 

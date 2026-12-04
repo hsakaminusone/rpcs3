@@ -512,6 +512,7 @@ namespace rsx
 			virtual ~default_vertex_cache() = default;
 			virtual const storage_type* find_vertex_range(u32 /*local_addr*/, u32 /*data_length*/) { return nullptr; }
 			virtual void store_range(u32 /*local_addr*/, u32 /*data_length*/, u32 /*offset_in_heap*/) {}
+			virtual void purge_range(u32 /*local_addr*/, u32 /*data_length*/) {}
 			virtual void purge() {}
 		};
 
@@ -576,6 +577,31 @@ namespace rsx
 
 				const auto key = hash(local_addr, data_length);
 				vertex_ranges[key] = v;
+			}
+
+			void purge_range(u32 local_addr, u32 data_length) override
+			{
+				if (!data_length)
+				{
+					return;
+				}
+
+				const u64 first = local_addr;
+				const u64 last = first + data_length;
+
+				for (auto it = vertex_ranges.begin(); it != vertex_ranges.end();)
+				{
+					const u64 entry_first = it->second.local_address;
+					const u64 entry_last = entry_first + it->second.data_length;
+
+					if (entry_first < last && first < entry_last)
+					{
+						it = vertex_ranges.erase(it);
+						continue;
+					}
+
+					++it;
+				}
 			}
 
 			void purge() override

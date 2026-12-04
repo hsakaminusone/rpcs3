@@ -320,7 +320,8 @@ namespace mtl
 			// The multisampled image is the pass attachment; its sample mosaic is
 			// filled by the explicit resolve pass, not by a hardware average on
 			// store (T3).
-			attachment->setStoreAction(MTL::StoreActionStore);
+			// B-4: the recorder chooses the action at the pass close.
+			attachment->setStoreAction(MTL::StoreActionUnknown);
 
 			// EXCISE-BEGIN sentinel-clear-color
 			if (sentinel_passes)
@@ -343,7 +344,7 @@ namespace mtl
 			// The depth attachment always stores, and resolves in its own pass
 			// (surface::resolve), because a clause pass is not the last writer of the
 			// multisampled image.
-			depth->setStoreAction(MTL::StoreActionStore);
+			depth->setStoreAction(MTL::StoreActionUnknown);
 
 			if (clear_depth)
 			{
@@ -355,7 +356,7 @@ namespace mtl
 				MTL::RenderPassStencilAttachmentDescriptor* stencil = descriptor->stencilAttachment();
 				stencil->setTexture(m_depth->value());
 				stencil->setLoadAction(clear_stencil ? MTL::LoadActionClear : MTL::LoadActionLoad);
-				stencil->setStoreAction(MTL::StoreActionStore);
+				stencil->setStoreAction(MTL::StoreActionUnknown);
 
 				if (clear_stencil)
 				{

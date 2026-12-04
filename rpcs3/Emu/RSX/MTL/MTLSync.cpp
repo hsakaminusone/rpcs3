@@ -104,31 +104,36 @@ namespace mtl
 
 		// A commit is not free: it ends the open buffer and splits the open pass, so
 		// a hint earns one only when the guest is really about to read the result
-		// and not more often than every 50 ms.  Vulkan applies the same two guards
-		// (VKGSRender.cpp:1857-1874): without them a title that evaluates a
-		// conditional render every draw would commit on every draw and the buffer
-		// ring would become the frame rate.
+		// and not more often than every 50 ms.  Vulkan applies the same limit to
+		// the conditional-render hint (VKGSRender.cpp:1857-1874).
 		switch (hint)
 		{
 		case rsx::FIFO::interrupt_hint::conditional_render_eval:
+		{
 			// The Metal backend owns its occlusion queries (occlusion_queries()
 			// returns its own provider), so the shared ZCULL control the urgency
 			// test reads is null here and cannot be consulted.
+			const auto now = get_system_time();
+
+			if (now - m_last_sync_hint_commit < sync_hint_commit_interval_us)
+			{
+				return;
+			}
+
+			m_last_sync_hint_commit = now;
+			break;
+		}
 		case rsx::FIFO::interrupt_hint::zcull_sync:
+			// The shared ZCULL control raises its sync tag before it calls the
+			// backend, so it never sends this hint again for the same report.
+			// Dropping it would leave the guest polling a value whose commit was
+			// never requested (S-3); Vulkan flushes unconditionally here too.
 			break;
 		default:
 			return;
 		}
 
 		(void)payload;
-
-		const auto now = get_system_time();
-		if (now - m_last_sync_hint_commit < sync_hint_commit_interval_us)
-		{
-			return;
-		}
-
-		m_last_sync_hint_commit = now;
 		m_frame_resources->recorder.commit_for_sync_hint();
 	}
 
@@ -179,21 +184,15 @@ namespace mtl
 
 		if (m_frame_open && m_frame_resources->recorder.write_label(address, value))
 		{
-			// A back-end release is waited on by the guest without an RSX acquire.
-			// Committing here would close the open pass (tile store, then reload of
-			// every attachment), so the commit is deferred to the next pass
-			// boundary.  The deadline covers a parked FIFO that never reaches one
-			// (A2).
-			if (type == NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE)
-			{
-				// N52: the deadline is short enough that a parked FIFO notices the
-				// deferred commit within a frame and long enough that an ordinary
-				// pass boundary usually beats it.
-				constexpr auto label_commit_deadline_us = std::chrono::microseconds(150);
-				m_frame_resources->recorder.request_label_commit();
-				m_label_commit_deadline = std::chrono::steady_clock::now() + label_commit_deadline_us;
-			}
-
+			// Any label type can be waited on by the guest without an RSX acquire,
+			// not only the back-end release, so every staged write asks for a
+			// commit (S-4).  Committing here would close the open pass (tile store,
+			// then reload of every attachment), so the commit is deferred to the
+			// next pass boundary.  The deadline covers a parked FIFO that never
+			// reaches one (A2).
+			constexpr auto label_commit_deadline_us = std::chrono::microseconds(150);
+			m_frame_resources->recorder.request_label_commit();
+			m_label_commit_deadline = std::chrono::steady_clock::now() + label_commit_deadline_us;
 			return true;
 		}
 
@@ -275,15 +274,26 @@ namespace mtl
 			}
 		}
 
-		// A back-end release whose label never reached a pass boundary because the
-		// FIFO parked must still become visible: the guest is waiting on it (A2).
+		// A label whose write never reached a pass boundary because the FIFO parked
+		// must still become visible: the guest is waiting on it (A2).
 		if (m_frame_open && m_frame_resources &&
-			m_frame_resources->recorder.label_commit_due() &&
+			(m_frame_resources->recorder.label_commit_due() || m_frame_resources->recorder.label_writes_pending()) &&
 			std::chrono::steady_clock::now() >= m_label_commit_deadline)
 		{
 			// TODO(excise): level 2; a parked FIFO that forced a label commit.
 			MTL_PROBE_LATCH(2, "sync/label commit deadline");
 			m_frame_resources->recorder.commit_pending_labels();
+		}
+
+		// A ZCULL report is the same kind of out-of-band dependency: the shared
+		// control does not re-send its hint, and the result becomes final only when
+		// the commit that counts the query is submitted.  With the FIFO idle no pass
+		// boundary will do it, so commit here just as the label deadline does.
+		if (m_frame_open && m_frame_resources && RSX(m_ctx)->is_fifo_idle(m_ctx) &&
+			m_frame_resources->zcull_control.open_query_pending())
+		{
+			MTL_PROBE_LATCH(2, "sync/zcull commit backstop");
+			m_frame_resources->recorder.commit_open_no_wait("zcull backstop");
 		}
 
 		// The thread owns the flips, the invalidations and the native-UI path; the
@@ -321,6 +331,10 @@ namespace mtl
 #endif // MTL_DEBUG_LOGS
 
 		m_frame_resources->cache.invalidate_range(utils::address_range32::start_length(memory_address, memory_range));
+
+		// P-7: the guest bytes behind a cached vertex range changed, so the
+		// converted copy is stale.
+		m_frame_resources->vertex_cache.purge_range(memory_address, memory_range);
 	}
 
 	// A guest access to a locked page invalidates the sections that overlap it
@@ -345,10 +359,10 @@ namespace mtl
 
 		if (can_flush)
 		{
-			// The fault of the RSX thread is the one that stalls the run, so it is
-			// always reported; a fault of a guest thread is routine and handled by
-			// the deferred path below.
-			rsx_log.notice("Metal 4: access violation 0x%x, writing %u, on the RSX thread", address, is_writing ? 1u : 0u);
+			// B-13: a fault on the RSX thread is not an error; it means a CPU read
+			// reached a page this renderer protected.  It is handled in place, so it
+			// stays at trace instead of writing a notice line for every frame.
+			MTL_NOTE(3, "Metal 4: access violation 0x%x, writing %u, on the RSX thread", address, is_writing ? 1u : 0u);
 			// TODO(excise): level 1; running total.
 			MTL_PERF_COUNT(1, "fault/on RSX thread", 1);
 		}

@@ -120,7 +120,9 @@ namespace rsx
 				// the layer H9 is looking for; the FIFO put/get and byte delta
 				// order that write against the command stream.  Bounded (32
 				// addresses, 4096 lines) and inert unless RSX_FP_STAGE_LOG is set.
-				if (const char* stage_path = std::getenv("RSX_FP_STAGE_LOG"))
+				static const char* const stage_path = std::getenv("RSX_FP_STAGE_LOG");
+
+				if (stage_path)
 				{
 					struct stage_slot
 					{

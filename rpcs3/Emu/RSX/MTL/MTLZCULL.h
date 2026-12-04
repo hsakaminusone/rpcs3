@@ -51,11 +51,26 @@ namespace mtl
 		// before open_pass, with VisibilityResultTypeAccumulate.
 		MTL::Buffer* visibility_buffer(u32 slot) const;
 
+		// P-2: the word the vertex stage reads as the conditional-render predicate.
+		// A live query's counter is its 64-bit visibility word; the low 32 bits are
+		// the count.  Zero when the query has no counter, which makes the caller
+		// fall back to the all-ones word and keep the region enabled.
+		MTL::GPUAddress predicate_address(const rsx::reports::occlusion_query_info* query) const;
+
+		// The all-ones word bound when no conditional region is active, so every
+		// vertex shader can declare the predicate slot unconditionally.
+		MTL::GPUAddress predicate_default_address() const;
+
 		// Apply the pending counting mode to `encoder`.  The backend calls it once
 		// after it opens a pass and once before each draw, so a query that starts or
 		// ends between draws lands on the encoder that carries the following draws.
 		// It is a no-op when neither the mode nor the encoder changed.
 		void apply(MTL4::RenderCommandEncoder* encoder);
+
+		// True when the open commit is the one that will signal a counted query.
+		// Such a query's result is not final until that commit is submitted, and
+		// the shared hint machinery never repeats the request.
+		bool open_query_pending() const;
 
 		// The completion timeline has advanced.  Free the counters whose recorded
 		// value it has reached; a counter from an abandoned commit keeps its gate
@@ -106,6 +121,7 @@ namespace mtl
 		command_recorder* m_recorder = nullptr;
 		resource_manager* m_resources = nullptr;
 		MTL::Buffer* m_visibility = nullptr;
+		MTL::Buffer* m_predicate_default = nullptr;
 		std::array<query_counter, counter_capacity> m_counters{};
 		std::array<u32, counter_capacity> m_free{};
 		u32 m_free_count = 0;
@@ -118,6 +134,14 @@ namespace mtl
 		rsx::reports::occlusion_query_info* m_counting_query = nullptr;
 		// The exhaustion log fires once, because a full pool can repeat every query.
 		bool m_exhaustion_logged = false;
+
+		// The mode last emitted on the current encoder.  Visibility-result mode
+		// is encoder state, and a new encoder always starts disabled, so a cache
+		// keyed on the recorder's generation never carries a mode across passes
+		// while still skipping the per-draw re-emit.
+		u32 m_applied_generation = ~0u;
+		MTL::VisibilityResultMode m_applied_mode = MTL::VisibilityResultModeDisabled;
+		u32 m_applied_offset = 0;
 	};
 }
 

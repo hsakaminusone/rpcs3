@@ -324,6 +324,10 @@ namespace vm
 		// `from_jit` selects the matching per-layer kill switch so a crash can
 		// be bisected to a hook family without a rebuild.
 		void fp_stage_watch_write(u32 addr, u32 size, const char* writer, u32 pc, bool from_jit);
+		// True when a store hook has work to do.  A translation or a shared write
+		// path tests this before emitting or taking the hook, so the default build
+		// pays one cached flag load and no call.
+		bool fp_stage_watch_enabled();
 		// EXCISE-END fp-stage-store-watch
 
 #ifdef RPCS3_HAS_MEMORY_BREAKPOINTS
@@ -346,7 +350,10 @@ namespace vm
 			// bytes that were actually written.  HLE and interpreter stores come
 			// through here; the JIT has its own hook.  Bounded and inert unless
 			// RSX_FP_STAGE_WATCH names a file.
-			fp_stage_watch_write(addr, sizeof(dest_t), "vm-write", 0, false);
+			if (fp_stage_watch_enabled())
+			{
+				fp_stage_watch_write(addr, sizeof(dest_t), "vm-write", 0, false);
+			}
 			// EXCISE-END fp-stage-store-watch
 
 #ifdef RPCS3_HAS_MEMORY_BREAKPOINTS

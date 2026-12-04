@@ -88,6 +88,11 @@ namespace mtl
 		static std::unique_ptr<device> create();
 		~device();
 
+		// P-5: performance-core count (0 when the host does not report one).  A
+		// 2P+4E machine has two fast cores shared by the PPU/SPU threads, so a
+		// device-wide compile pool would take both and starve them.
+		static u32 performance_core_count();
+
 		MTL::Device* dev() const { return m_device; }
 		MTL4::CommandQueue* queue() const { return m_queue; }
 

@@ -213,6 +213,11 @@ namespace mtl
 		// timelines, which is the single cross-queue lifetime mechanism.
 		void defer_release(MTL::Allocation* allocation, MTL::SharedEvent* event = nullptr, u64 event_value = 0);
 
+		// B-5: a snapshot the present queue samples must survive the present
+		// timeline as well as the RSX one.  Only these releases take the external
+		// gate; a surface, a ring block or a retired view does not.
+		void defer_release_present(MTL::Allocation* allocation);
+
 		// The value the commit that is recording will signal (R2).  Zero means the
 		// recorder has not opened a frame, so nothing in flight can reference an
 		// object created now.
@@ -305,8 +310,18 @@ namespace mtl
 		std::mutex m_mapping_lock;
 		std::vector<std::pair<u32, u32>> m_pending_mappings;
 		std::vector<guest_block> m_guest_blocks;
+		// Page (4 KB) -> index into m_guest_blocks.  Resolution runs for every
+		// DMA buffer and every label write, and a linear scan of up to 1024
+		// imports is not a lookup.  The vector keeps ownership and the LRU
+		// stamps; this index only accelerates the common case.
+		std::unordered_map<u32, u32> m_guest_pages;
 		u64 m_guest_use_clock = 0;
 		void process_pending_mappings();
+		void rebuild_guest_pages();
+		void index_guest_block(u32 index);
+		// The import covering `address` for `length` bytes, or null.  Updates the
+		// block's LRU stamp on a hit.
+		guest_block* find_guest_block(u32 address, u64 length);
 		// (length, options) -> heapBufferSizeAndAlign, which is a driver call on the
 		// allocation path but depends only on these two values.
 		std::map<std::pair<u64, u64>, MTL::SizeAndAlign> m_buffer_size_align;
@@ -321,6 +336,7 @@ namespace mtl
 			MTL::Allocation* allocation = nullptr;
 			MTL::SharedEvent* event = nullptr;
 			u64 event_value = 0;
+			bool external = false;
 		};
 		std::vector<pending_release> m_pending_releases;
 		u64 m_open_commit_value = 0;

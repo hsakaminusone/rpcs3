@@ -7,6 +7,8 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+#include "Emu/RSX/rsx_cache.h"
+
 #include "MTLArgumentBinds.h"
 #include "MTLBlit.h"
 #include "MTLCommandRecorder.h"
@@ -72,6 +74,20 @@ namespace mtl
 		presenter present;
 		frame_output output;
 
+		// B-5: the flip used to allocate and release a full-frame snapshot every
+		// frame.  Three entries cover the present queue's depth; an entry is
+		// reused only after the previous composition's external fence, so a busy
+		// present never reads a texture the next flip overwrites.
+		struct present_snapshot
+		{
+			MTL::Texture* image = nullptr;
+			u32 width = 0;
+			u32 height = 0;
+			MTL::PixelFormat format = MTL::PixelFormat::PixelFormatInvalid;
+		};
+		std::array<present_snapshot, 3> present_snapshots{};
+		u32 present_snapshot_cursor = 0;
+
 		// The draw path (HLD-05 §3.5).
 		constants_heap constants;
 		depth_stencil_cache depth_cache;
@@ -94,6 +110,14 @@ namespace mtl
 		std::unique_ptr<shader_cache> shaders;
 		rsx::vertex_input_layout vertex_layout;
 		argument_binder binder;
+
+		// P-7: the vertex stream is already converted in the persistent ring.  A
+		// repeated (address, length) reuses that range instead of re-reading and
+		// re-converting the guest data.  The cache lives for one frame because the
+		// ring restarts at begin_frame; a guest write purges the overlapping
+		// entries, and a ring growth purges all of them.
+		rsx::vertex_cache::weak_vertex_cache vertex_cache;
+		u32 vertex_cache_generation = 0;
 
 		// A-7: the pre-pass stages every subdraw's index array and records the
 		// result here; the encode replays it instead of converting the guest

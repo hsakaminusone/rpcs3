@@ -316,13 +316,8 @@ namespace mtl
 
 	void surface_cache::trim(command_recorder& cmd, rsx::problem_severity severity)
 	{
-		// A present composition that is still queued or running reads surfaces this
-		// store owns, so a trim waits for the external fence (F-6).
-		if (!cmd.resources().external_fence_ready())
-		{
-			return;
-		}
-
+		// B-5: present reads the snapshot, not this store's surfaces, so a busy
+		// present queue does not block a trim (F-6).
 		// Three completed frames of disuse: the slot guard alone would let a surface
 		// go the instant its own commit finished, while a later, still-recording
 		// frame can still reference it through a bind group the cache handed out.

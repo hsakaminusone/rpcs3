@@ -23,6 +23,25 @@ namespace mtl
 	class command_recorder;
 	class blitter;
 
+	// B-8: an access set must name the resource a view aliases.  A stencil or
+	// format view is a separate MTL::Texture object, so its raw pointer never
+	// matches the image the other command touched; rootResource() names the
+	// owning image for both.
+	inline const void* root_texture_resource(const MTL::Texture* texture)
+	{
+		if (!texture)
+		{
+			return nullptr;
+		}
+
+		if (MTL::Resource* root = texture->rootResource())
+		{
+			return root;
+		}
+
+		return texture;
+	}
+
 	// The commit feedback blocks outlive the recorder: Metal keeps a block until
 	// the queue delivers its feedback, which can be after shutdown.  The block
 	// therefore captures this owner by value and reaches the recorder only
@@ -86,6 +105,15 @@ namespace mtl
 		MTL::Buffer* upload_buffer = nullptr;
 		u64 upload_capacity = 0;
 		u64 upload_offset = 0;
+		// P-11: the largest bump the slot needed since the last shrink check,
+		// and how many completed frames that check has waited.  A spawn-time
+		// streaming spike must not leave a three-slot oversized ring for the
+		// session.
+		u64 upload_high_water = 0;
+		u32 upload_idle_frames = 0;
+		// A single upload larger than the ring cap lives here until the slot is
+		// recycled; it is not allowed to grow the ring without bound.
+		std::vector<MTL::Buffer*> transient_uploads;
 		// True when the slot's command buffer has been begun since its last end.
 		bool buffer_open = false;
 		// The number of label addresses in `labels` that belong to a command
@@ -123,6 +151,8 @@ namespace mtl
 	class command_recorder
 	{
 	public:
+		~command_recorder();
+
 		// Prepare the ring.  False when a persistent object could not be created;
 		// the caller reports the failure and the core stops the RSX thread cleanly
 		// (N52).
@@ -158,6 +188,10 @@ namespace mtl
 		// in the open buffer is final once the signalled value reaches the open
 		// value, which is one wait on the event rather than a feedback round trip.
 		u64 open_commit_value() const { return m_completion_sequence + 1; }
+
+		// P-3: wait for one completion value without exposing the recorder's poll
+		// loop to a cached section.
+		bool await_readback_value(u64 value, const char* what) { return await_value(value, what); }
 		u64 signaled_value() const { return (m_completion_event ? m_completion_event->signaledValue() : 0); }
 
 		// N40: the timeline a consumer on another queue waits on.  The value is the
@@ -218,6 +252,11 @@ namespace mtl
 		// waiting on a label needs this; it does not wait for the GPU, the guest's
 		// own wait is the wait (HLD-04 §4.3).
 		void commit_pending_labels();
+
+		// Submit the open buffer without waiting.  A label commit one is the
+		// common path; this entry is for a dependency the recorder does not own,
+		// such as a ZCULL report whose hint must not be dropped.
+		u64 commit_open_no_wait(const char* what) { return commit_open_buffer(what); }
 
 		// A semaphore acquire read the pre-release word, and a label write to
 		// `address` is still recorded or in flight.  Commit the batch and wait for
@@ -356,6 +395,12 @@ namespace mtl
 		// an encoder across draws must compare its own pointer with this: a copy,
 		// upload, readback or re-entered slot closes the encoder behind its back.
 		MTL4::CommandEncoder* current_encoder() const { return m_encoder; }
+
+		// A monotonically increasing value bumped whenever the open encoder
+		// changes.  A recycled encoder pointer is not a fresh encoder, so state
+		// that a new encoder resets (visibility-result mode, for one) is keyed on
+		// this instead of the pointer.
+		u32 encoder_generation() const { return m_encoder_generation; }
 
 		// EXCISE-BEGIN encoder-provenance
 		// TODO(excise): level 1; the encoder state machine's transitions.  A fault
@@ -591,6 +636,13 @@ namespace mtl
 		bool copy_writes_overlap(const void* resource, u64 offset, u64 size) const;
 		void note_copy_write(const void* resource, u64 offset, u64 size);
 
+		// B-8: a write to a resource an earlier command in the same encoder read
+		// needs the edge too.  Reads are tracked separately and both sets are
+		// keyed on the root resource, so a stencil or format view matches its
+		// parent image.
+		bool copy_reads_overlap(const void* resource, u64 offset, u64 size) const;
+		void note_copy_read(const void* resource, u64 offset, u64 size);
+
 		// Emit the pending label writes into one compute encoder.  One queue barrier
 		// orders the whole batch after the work encoded ahead of it.
 		void flush_label_writes();
@@ -650,8 +702,6 @@ namespace mtl
 		MTL::ComputePipelineState* m_bswap16 = nullptr;
 		MTL::ComputePipelineState* m_bswap32 = nullptr;
 		MTL::ComputePipelineState* m_swap_16 = nullptr;
-		MTL::ComputePipelineState* m_permute_abgr4_to_host = nullptr;
-		MTL::ComputePipelineState* m_permute_abgr4_to_guest = nullptr;
 		MTL::Library* m_convert_library = nullptr;
 		MTL::ComputePipelineState* m_depth_to_pack = nullptr;
 		MTL::ComputePipelineState* m_pack_to_depth = nullptr;
@@ -773,6 +823,7 @@ namespace mtl
 		// See table_generation().
 		u32 m_table_generation = 0;
 		MTL4::CommandEncoder* m_encoder = nullptr;
+		u32 m_encoder_generation = 0;
 		MTL4::ComputeCommandEncoder* m_compute_encoder = nullptr;
 
 		// A-5: the segment's pass graph and the pass that will open next.  The
@@ -781,7 +832,8 @@ namespace mtl
 		pass_graph m_pass_graph;
 		const pass_graph::pass_use* m_pending_next_pass = nullptr;
 		MTL4::RenderCommandEncoder* m_pass_encoder = nullptr;
-		void apply_store_plan(MTL4::RenderCommandEncoder* encoder, const pass_graph::store_plan& plan);
+		void apply_store_plan(MTL4::RenderCommandEncoder* encoder, const pass_graph::store_plan& plan,
+			const pass_graph::pass_use& pass);
 		// A-5: read the attachment set back from a descriptor.  Internal passes
 		// (resolve, conversion, present) build their own descriptors, so this is
 		// what lets the graph record every render pass, not only the framebuffer's.
@@ -797,6 +849,9 @@ namespace mtl
 		std::array<copy_write, copy_write_capacity> m_copy_writes{};
 		usz m_copy_write_count = 0;
 		bool m_copy_writes_overflow = false;
+		std::array<copy_write, copy_write_capacity> m_copy_reads{};
+		usz m_copy_read_count = 0;
+		bool m_copy_reads_overflow = false;
 
 		// R7: the pass carries a debug group when the diagnostics overlay is on, so
 		// a GPU capture or the Xcode pass viewer names the RSX pass.

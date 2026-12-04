@@ -194,6 +194,8 @@ namespace mtl
 		m_depth_mirror = std::make_unique<texture>(m_resources);
 		m_depth_mirror->assign(m_resources->new_texture(descriptor, MTL::StorageModePrivate));
 		descriptor->release();
+		m_depth_mirror_serial = ~0ull;
+		m_depth_mirror_id = {};
 
 		return m_depth_mirror.get();
 	}
@@ -244,6 +246,14 @@ namespace mtl
 			return {};
 		}
 
+		// The mirror is only stale when something wrote the depth surface since
+		// the copy.  Several draws in one pass share one mirror; a new depth
+		// write bumps the serial and the next depth-bounds draw copies again.
+		if (m_depth_mirror_serial == write_serial && m_depth_mirror_id._impl)
+		{
+			return m_depth_mirror_id;
+		}
+
 		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute();
 		if (!encoder)
 		{
@@ -257,7 +267,9 @@ namespace mtl
 			MTL::Origin::Make(0, 0, 0), MTL::Size::Make(width(), height(), 1),
 			mirror->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
 
-		return mirror->resource_id();
+		m_depth_mirror_serial = write_serial;
+		m_depth_mirror_id = mirror->resource_id();
+		return m_depth_mirror_id;
 	}
 
 	void surface::memory_barrier(command_recorder& cmd, rsx::surface_access access_type)
@@ -805,7 +817,8 @@ namespace mtl
 			MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
 			depth->setTexture(target->value());
 			depth->setLoadAction(MTL::LoadActionClear);
-			depth->setStoreAction(MTL::StoreActionStore);
+			// B-4: the recorder chooses the action at the pass close.
+			depth->setStoreAction(MTL::StoreActionUnknown);
 			depth->setClearDepth(1.0);
 
 			if (rsx::is_depth_stencil_format(get_surface_depth_format()))
@@ -813,7 +826,7 @@ namespace mtl
 				MTL::RenderPassStencilAttachmentDescriptor* stencil = descriptor->stencilAttachment();
 				stencil->setTexture(target->value());
 				stencil->setLoadAction(MTL::LoadActionClear);
-				stencil->setStoreAction(MTL::StoreActionStore);
+				stencil->setStoreAction(MTL::StoreActionUnknown);
 				stencil->setClearStencil(0xFF);
 			}
 		}
@@ -822,7 +835,7 @@ namespace mtl
 			MTL::RenderPassColorAttachmentDescriptor* color = descriptor->colorAttachments()->object(0);
 			color->setTexture(target->value());
 			color->setLoadAction(MTL::LoadActionClear);
-			color->setStoreAction(MTL::StoreActionStore);
+			color->setStoreAction(MTL::StoreActionUnknown);
 			color->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
 		}
 

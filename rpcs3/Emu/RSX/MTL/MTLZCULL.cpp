@@ -42,6 +42,15 @@ namespace mtl
 			resources.make_persistent(m_visibility);
 		}
 
+		// P-2: one all-ones word, so a shader that always declares the predicate
+		// slot has a valid binding outside a conditional region.
+		m_predicate_default = resources.new_buffer(sizeof(u32), MTL::StorageModeShared);
+		if (m_predicate_default)
+		{
+			*static_cast<u32*>(m_predicate_default->contents()) = 0xFFFFFFFFu;
+			resources.make_persistent(m_predicate_default);
+		}
+
 		for (u32 index = 0; index < counter_capacity; ++index)
 		{
 			m_free[index] = index;
@@ -63,7 +72,13 @@ namespace mtl
 			m_resources->defer_release(m_visibility);
 		}
 
+		if (m_predicate_default && m_resources)
+		{
+			m_resources->defer_release(m_predicate_default);
+		}
+
 		m_visibility = nullptr;
+		m_predicate_default = nullptr;
 		m_resources = nullptr;
 		m_recorder = nullptr;
 		m_counters = {};
@@ -78,6 +93,49 @@ namespace mtl
 	MTL::Buffer* zcull::visibility_buffer(u32 /*slot*/) const
 	{
 		return m_visibility;
+	}
+
+	MTL::GPUAddress zcull::predicate_address(const rsx::reports::occlusion_query_info* query) const
+	{
+		if (!query || !m_visibility || query->slot_index >= counter_capacity)
+		{
+			return 0;
+		}
+
+		const query_counter& entry = m_counters[query->slot_index];
+		if (!entry.owned || entry.index >= counter_capacity)
+		{
+			return 0;
+		}
+
+		// The counter is a uint64_t; the predicate shader reads its low word, and
+		// the count never exceeds it in practice.
+		return m_visibility->gpuAddress() + static_cast<u64>(entry.index) * sizeof(u64);
+	}
+
+	MTL::GPUAddress zcull::predicate_default_address() const
+	{
+		return m_predicate_default ? m_predicate_default->gpuAddress() : 0;
+	}
+
+	bool zcull::open_query_pending() const
+	{
+		if (!m_recorder)
+		{
+			return false;
+		}
+
+		const u64 open_value = m_recorder->open_commit_value();
+
+		for (const query_counter& entry : m_counters)
+		{
+			if (entry.owned && entry.counted && entry.gated && entry.end_value == open_value)
+			{
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	void zcull::on_frame_complete()
@@ -134,8 +192,9 @@ namespace mtl
 		// The mode is encoder state and does not cross encoders.  Every pass opens a
 		// new render encoder, and Metal can give that encoder the address of one
 		// that ended, so a cache keyed on the pointer is unsound: it can suppress
-		// the mode for a whole pass whose draws then count nothing (Q2).  The draw
-		// path calls this once per pass, so the emit is not redundant.
+		// the mode for a whole pass whose draws then count nothing (Q2).  The
+		// recorder's encoder generation changes on every open and close, so a cache
+		// keyed on it can skip the per-draw re-emit without that risk.
 		//
 		// Boolean mode stops counting at the first passing fragment, which is all
 		// the guest needs when precise_zpass_count is off; the shared write path
@@ -144,6 +203,20 @@ namespace mtl
 		if (counting)
 		{
 			mode = g_cfg.video.precise_zpass_count ? MTL::VisibilityResultModeCounting : MTL::VisibilityResultModeBoolean;
+		}
+
+		if (m_recorder)
+		{
+			const u32 generation = m_recorder->encoder_generation();
+
+			if (generation == m_applied_generation && mode == m_applied_mode && offset == m_applied_offset)
+			{
+				return;
+			}
+
+			m_applied_generation = generation;
+			m_applied_mode = mode;
+			m_applied_offset = offset;
 		}
 
 		encoder->setVisibilityResultMode(mode, offset);

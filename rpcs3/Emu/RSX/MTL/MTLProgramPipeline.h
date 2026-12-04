@@ -397,6 +397,10 @@ namespace mtl
 		mutable std::mutex m_mutex;
 		std::condition_variable m_condition;
 		std::unordered_map<key, std::shared_ptr<job>, key_hash, key_equal> m_jobs;
+		// P-10: link workers publish completed jobs here, so advance() drains the
+		// completed set instead of walking every in-flight job.  Guarded by
+		// m_mutex; the RSX thread swaps it at the top of advance().
+		std::vector<std::shared_ptr<job>> m_ready;
 		std::unordered_map<key, u8, key_hash, key_equal> m_failures;
 
 		// P-6: the number of jobs in m_jobs, mirrored outside the lock.  advance()
