@@ -1583,8 +1583,12 @@ namespace mtl
 				// resource the composition reads.
 				if (m_present_resources)
 				{
-					m_present_gpu_value.store(m_present_resources->recorder.last_committed_value(),
-						std::memory_order_release);
+					const u64 present_value = m_present_resources->recorder.last_committed_value();
+					m_present_gpu_value.store(present_value, std::memory_order_release);
+					// EXCISE-BEGIN present-publish-note
+					// TODO(excise): level 2; the value the RSX queue will wait on next.
+					MTL_NOTE(2, "Metal 4: present published value %llu", static_cast<unsigned long long>(present_value));
+					// EXCISE-END present-publish-note
 
 					if (request->release_fence)
 					{

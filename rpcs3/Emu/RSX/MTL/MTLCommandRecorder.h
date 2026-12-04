@@ -443,6 +443,11 @@ namespace mtl
 		// survived the wait.
 		void dump_fault_witness_for_value(u64 value) const;
 		void dump_recent_submits(const char* why) const;
+		// A cross-queue timeout is reported by the recorder that waits, while the
+		// hung work belongs to another queue.  When one recorder sees the loss it
+		// dumps every other live recorder's pending submits and their encoded
+		// work, so a present-queue timeout still names the RSX commit and draw.
+		void dump_peer_witnesses(const char* why);
 		// Dump the RSX-side hang witness exactly once, from whichever wait or
 		// frame boundary noticed the loss first.
 		void dump_hang_witness(const char* why);
@@ -669,7 +674,10 @@ namespace mtl
 		// when `signaledValue` reaches its value (metal-cpp MTL4CommandQueue.hpp:142;
 		// KK signals the same way in kk_queue.c:230).
 		MTL::SharedEvent* m_completion_event = nullptr;
-		u64 m_completion_sequence = 0;
+		// The last completion value this recorder committed.  The RSX thread
+		// advances it, and the feedback/loss path reads it from another thread, so
+		// it is atomic like the submit ring beside it.
+		std::atomic<u64> m_completion_sequence{0};
 
 		// The last submits, kept so a lost device can name them.  A trace line per
 		// submit is capped per call site, so a long run silences exactly the

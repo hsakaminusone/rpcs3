@@ -42,6 +42,45 @@ namespace mtl
 	}
 #endif // MTL_DIAGNOSTICS
 
+	// EXCISE-BEGIN fault-witness-peers
+	// TODO(excise): level 2; the live recorders, so a loss reported by one queue
+	// can dump the work held by another.  Registration happens after a recorder's
+	// Metal objects exist and removal before they are released; a dump holds this
+	// lock, so it never touches a recorder that is shutting down.
+	namespace
+	{
+		std::mutex g_recorder_registry_lock;
+		command_recorder* g_recorder_registry[8]{};
+	}
+
+	static void register_recorder(command_recorder* recorder)
+	{
+		std::lock_guard lock(g_recorder_registry_lock);
+
+		for (command_recorder*& entry : g_recorder_registry)
+		{
+			if (!entry)
+			{
+				entry = recorder;
+				return;
+			}
+		}
+	}
+
+	static void unregister_recorder(command_recorder* recorder)
+	{
+		std::lock_guard lock(g_recorder_registry_lock);
+
+		for (command_recorder*& entry : g_recorder_registry)
+		{
+			if (entry == recorder)
+			{
+				entry = nullptr;
+			}
+		}
+	}
+	// EXCISE-END fault-witness-peers
+
 	bool command_recorder::init(device& dev, resource_manager& resources, MTL4::CommandQueue* queue)
 	{
 		m_device = dev.dev();
@@ -117,6 +156,10 @@ namespace mtl
 		build_swap_pipelines();
 		build_convert_pipelines();
 		build_resolve_pipelines();
+
+		// EXCISE-BEGIN fault-witness-peer-register
+		register_recorder(this);
+		// EXCISE-END fault-witness-peer-register
 		return true;
 	}
 
@@ -1962,6 +2005,48 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			m_debug_name, pending, static_cast<unsigned long long>(signaled));
 	}
 
+	void command_recorder::dump_peer_witnesses(const char* why)
+	{
+		if (!probe::at_least(2))
+		{
+			return;
+		}
+
+		std::lock_guard lock(g_recorder_registry_lock);
+
+		for (command_recorder* peer : g_recorder_registry)
+		{
+			if (!peer || peer == this)
+			{
+				continue;
+			}
+
+			// Only the peer's pending submits and their encoded work are printed.
+			// Its live frame cursor belongs to its own thread, so its
+			// `dump_hang_witness` (which names the open slot) is not called here.
+			rsx_log.error("Metal 4: peer %s recorder witness (reported by %s: %s)",
+				peer->m_debug_name, m_debug_name, why);
+
+			peer->dump_recent_submits(why);
+
+			const u64 signaled = peer->m_completion_event ? peer->m_completion_event->signaledValue() : 0;
+			const u32 cursor = peer->m_recent_submit_cursor.load(std::memory_order_acquire);
+
+			for (u32 i = 0; i < recent_submit_count; ++i)
+			{
+				const u64 value = peer->m_recent_submits[(cursor + i) % recent_submit_count].value.load(std::memory_order_acquire);
+
+				if (value && value > signaled)
+				{
+					peer->dump_fault_witness_for_value(value);
+				}
+			}
+
+			// The peer's own wait/boundary dump is now redundant.
+			peer->m_hang_dumped.store(true, std::memory_order_release);
+		}
+	}
+
 	void command_recorder::dump_hang_witness(const char* why)
 	{
 		if (!probe::at_least(2))
@@ -2238,6 +2323,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	bool command_recorder::shutdown()
 	{
+		// EXCISE-BEGIN fault-witness-peer-unregister
+		// Remove the recorder before any Metal object can be released: a peer that
+		// reports a loss while this one shuts down must not read the event below.
+		unregister_recorder(this);
+		// EXCISE-END fault-witness-peer-unregister
+
 		// Drain the ring before the objects go away (HLD-04 §2.4).  The wait is
 		// bounded: a commit whose signal never arrives must not hold the shutdown
 		// for ever, because the window close that owns this call would never return.
@@ -2598,8 +2689,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// The failing commit may belong to another recorder: the present queue
 		// reports a timeout while it waits on the RSX timeline, whose recorder is
 		// the one holding the scene draws.  Each recorder dumps its own witness when
-		// it first learns of the loss.
+		// it first learns of the loss, and the recorder that saw it dumps its peers.
 		dump_hang_witness(why);
+		dump_peer_witnesses(why);
 		// EXCISE-END fault-witness-hang
 
 		if (m_lost)

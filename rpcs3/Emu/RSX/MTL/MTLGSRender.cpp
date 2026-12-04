@@ -748,9 +748,14 @@ namespace mtl
 		// satisfied in the steady state.
 		if (m_present_resources)
 		{
+			const u64 present_value = m_present_gpu_value.load(std::memory_order_acquire);
+			// EXCISE-BEGIN frame-open-present-wait-note
+			// TODO(excise): level 2; the cross-queue value this frame waits on.
+			MTL_NOTE(2, "Metal 4: frame open waits for present value %llu", static_cast<unsigned long long>(present_value));
+			// EXCISE-END frame-open-present-wait-note
 			m_frame_resources->recorder.wait_for_event(
 				m_present_resources->recorder.completion_event(),
-				m_present_gpu_value.load(std::memory_order_acquire));
+				present_value);
 		}
 
 		// The ring's slot is only reusable after its previous frame has completed,
