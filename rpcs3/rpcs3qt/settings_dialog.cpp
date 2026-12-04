@@ -1516,7 +1516,6 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 	ui->metalMathMode->setEnabled(ui->disableMslFastMath->checkState() == Qt::Unchecked);
 	EnhanceCheckBox(emu_settings_type::MetalPipelineArchive, ui->metalPipelineArchive, tooltips.settings.metal_pipeline_archive);
 	EnhanceCheckBox(emu_settings_type::MetalDiagnostics, ui->metalDiagnostics, tooltips.settings.metal_diagnostics);
-	EnhanceCheckBox(emu_settings_type::MetalConservativeBarriers, ui->metalConservativeBarriers, tooltips.settings.metal_conservative_barriers);
 	m_emu_settings->EnhanceSpinBox(ui->metalFramesInFlight, emu_settings_type::MetalFramesInFlight);
 	SubscribeTooltip(ui->metalFramesInFlight, tooltips.settings.metal_frames_in_flight);
 	m_emu_settings->EnhanceSpinBox(ui->metalMemoryBudget, emu_settings_type::MetalMemoryBudget, {}, tr(" MB"));

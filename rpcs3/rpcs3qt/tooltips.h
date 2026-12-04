@@ -58,7 +58,6 @@ public:
 		const QString metal_invariance = tr("Keeps shared triangle edges at the same position across draws, preventing cracks and z-fighting between adjacent geometry.\nDisabling it may improve performance slightly but can introduce seams.");
 		const QString metal_math_mode = tr("Selects the floating-point mode of the generated Metal shaders.\nRelaxed + Guards keeps fast reciprocal and rsqrt paths while integer guards preserve the NaN behaviour.\nFast lets the compiler assume finite values, and Safe disables the fast-math substitutions outright.");
 		const QString metal_pipeline_archive = tr("Stores compiled Metal pipelines on disk so the next boot starts warm.\nDisabling it recompiles every pipeline each run.");
-		const QString metal_conservative_barriers = tr("Forces an ordering edge between every pair of copies in one compute encoder.\nThe default is the narrow form: an edge is emitted only when the two copies' writes overlap, while the consumer side stays ALL. Turn this on only to A/B a suspected ordering defect.");
 		const QString metal_diagnostics = tr("Shows the Metal diagnostics overlay and writes the once-per-second statistics line.");
 		const QString metal_capture_frame = tr("Starts a Metal GPU capture at this presented frame.\n0 disables the automatic capture; a capture can also be started with F12.");
 		const QString metal_memory_budget = tr("Caps the Metal backend's GPU memory budget in megabytes.\n0 uses the device's recommended maximum working set.");

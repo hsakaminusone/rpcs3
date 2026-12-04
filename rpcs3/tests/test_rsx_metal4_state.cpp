@@ -2687,7 +2687,6 @@ TEST(MTLContract, RasterStateFollowsDecodedFieldsNotRegisters)
 	ctx.register_state->registers[NV4097_SET_CULL_FACE] = static_cast<u32>(rsx::cull_face::back);
 	ctx.register_state->registers[NV4097_SET_FRONT_FACE] = static_cast<u32>(rsx::front_face::cw);
 	ctx.register_state->registers[NV4097_SET_LINE_SMOOTH_ENABLE] = 1;
-	ctx.register_state->registers[NV4097_SET_LINE_WIDTH] = 64;
 	ctx.register_state->registers[NV4097_SET_CLIP_MIN] = std::bit_cast<u32>(0.1f);
 	ctx.register_state->registers[NV4097_SET_CLIP_MAX] = std::bit_cast<u32>(0.2f);
 
@@ -2695,13 +2694,11 @@ TEST(MTLContract, RasterStateFollowsDecodedFieldsNotRegisters)
 	ctx.draw_state.raster.cull_face_mode = rsx::cull_face::front;
 	ctx.draw_state.raster.front_face_mode = rsx::front_face::ccw;
 	ctx.draw_state.raster.line_smooth_enabled = false;
-	ctx.draw_state.raster.line_width = 3.0f;
 	ctx.draw_state.viewport.z_clip_min = 0.25f;
 	ctx.draw_state.viewport.z_clip_max = 0.75f;
 
-	// The two fields the core does not decode keep coming from the register file.
+	// The field the core does not decode keeps coming from the register file.
 	ctx.register_state->registers[NV4097_SET_POINT_SIZE] = std::bit_cast<u32>(9.0f);
-	ctx.register_state->registers[NV4097_SET_USER_CLIP_PLANE_CONTROL] = 0x33;
 
 	const mtl::raster_state state = mtl::capture_raster_state(ctx);
 
@@ -2709,9 +2706,7 @@ TEST(MTLContract, RasterStateFollowsDecodedFieldsNotRegisters)
 	EXPECT_EQ(state.cull_face, rsx::cull_face::front);
 	EXPECT_EQ(state.front_face, rsx::front_face::ccw);
 	EXPECT_FALSE(state.line_smooth);
-	EXPECT_FLOAT_EQ(state.line_width, 3.0f);
 	EXPECT_FLOAT_EQ(state.point_size, 9.0f);
-	EXPECT_EQ(state.user_clip_control, 0x33u);
 
 	f64 znear = 0.0;
 	f64 zfar = 0.0;

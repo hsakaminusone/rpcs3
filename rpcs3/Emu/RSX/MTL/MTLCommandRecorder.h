@@ -8,6 +8,7 @@
 
 #include "MTLArgumentBinds.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
+#include "MTLPassGraph.h"
 
 #include <array>
 #include <atomic>
@@ -210,6 +211,9 @@ namespace mtl
 		// common case and costs one scan of the per-slot address lists.
 		bool sync_label(u32 address);
 
+		// A-5: the recorder reads the pass's attachment set back from the
+		// descriptor, so the graph has one source of truth and every render pass
+		// (framebuffer, resolve, conversion, present) is recorded the same way.
 		MTL4::RenderCommandEncoder* open_pass(const MTL4::RenderPassDescriptor* descriptor, MTL4::RenderEncoderOptions options = MTL4::RenderEncoderOptionNone);
 		MTL4::ComputeCommandEncoder* open_compute();
 
@@ -348,6 +352,75 @@ namespace mtl
 		void dump_encoder_events(const char* why) const;
 		// EXCISE-END encoder-provenance
 
+		// EXCISE-BEGIN fault-witness
+		// TODO(excise): level 2; the last draws and encoder opens, kept so a GPU
+		// fault can name the work the failing submit contained.  A Metal GPU fault
+		// is asynchronous: the feedback thread reports it long after the RSX thread
+		// encoded the command buffer, so the RSX thread's "last draw" is not the
+		// faulting draw.  Each entry carries the slot and the command-buffer index
+		// it was encoded into; the lost-device report dumps the entries of the
+		// failed slot, which is the only set that can contain the fault.
+		//
+		// The ring is bounded (one entry per draw, no allocation) and only written
+		// when the probe asked for it.  It is read on the feedback thread, so the
+		// dump takes the lock the writer holds for one entry.
+		struct fault_draw
+		{
+			u64 serial = 0;
+			u64 index_address = 0;
+			u64 pipeline_state = 0;
+			u64 submit_value = 0;
+			u32 slot = 0;
+			u32 buffer = 0;
+			u32 draw_id = 0;
+			u32 subdraw = 0;
+			u32 primitive = 0;
+			u32 flags = 0;
+			u32 index_type = 0;
+			u32 index_length = 0;
+			u32 index_count = 0;
+			u32 vertex_base = 0;
+			u32 vertex_count = 0;
+			u32 min_index = 0;
+			u32 max_index = 0;
+			u32 persistent_bytes = 0;
+			u32 volatile_bytes = 0;
+			u32 color0 = 0;
+			u32 depth = 0;
+			u32 width = 0;
+			u32 height = 0;
+			u32 vp_id = 0;
+			u32 fp_id = 0;
+			u32 pipeline_key = 0;
+			u32 interpreter = 0;
+			// The ring the index address names.  If the address is outside
+			// [base, base + capacity) the draw read past the buffer, which is a
+			// GPU fault with no shader involved.
+			u64 index_ring_base = 0;
+			u64 index_ring_capacity = 0;
+			u32 index_offset = 0;
+			u32 index_generation = 0;
+		};
+
+		// One encoder open or submit.  `kind` is 0 for a pass, 1 for a compute,
+		// 2 for a readback and 3 for a submit.
+		struct fault_command
+		{
+			u64 serial = 0;
+			u64 a = 0;
+			u64 b = 0;
+			u64 c = 0;
+			u64 d = 0;
+			u32 slot = 0;
+			u32 buffer = 0;
+			u32 kind = 0;
+		};
+
+		void note_fault_draw(const fault_draw& draw);
+		void note_fault_command(u32 kind, u64 a, u64 b, u64 c, u64 d);
+		void dump_fault_witness(u32 failed_slot) const;
+		// EXCISE-END fault-witness
+
 		// EXCISE-BEGIN encoder-watch
 		// TODO(excise): level 1; the encoder the draw is encoding into.  If the
 		// recorder closes it while the draw still holds it, that close *is* the
@@ -374,6 +447,9 @@ namespace mtl
 
 		// The open slot, so the per-frame rings size and reset with it.
 		u32 slot() const { return m_slot; }
+
+		// A-5: the segment's pass accounting, read by the diagnostics overlay.
+		const pass_graph& graph() const { return m_pass_graph; }
 
 		// The drawable this frame presents (C7).  The recorder waits for it before
 		// it encodes and signals it after the commit, so a present stays on the one
@@ -590,6 +666,25 @@ namespace mtl
 		static constexpr u32 recent_submit_count = 32;
 		recent_submit m_recent_submits[recent_submit_count]{};
 		std::atomic<u32> m_recent_submit_cursor{0};
+
+		// EXCISE-BEGIN fault-witness-state
+		// TODO(excise): level 2; see note_fault_draw()/note_fault_command().  The
+		// rings are written on the RSX thread and read on the feedback thread when
+		// a commit fails, so the dump takes the same lock the writer holds for one
+		// entry.  One entry per draw costs a struct copy; the ring is only written
+		// when the probe asked for it.
+		// The rings are per slot.  The failing commit is the most recent one on
+		// its slot, and the other slots keep encoding while the error is reported,
+		// so a shared ring would evict the failing slot's draws before the dump.
+		static constexpr u32 fault_draw_capacity = 128;
+		static constexpr u32 fault_command_capacity = 48;
+		fault_draw m_fault_draws[frame_slot_count][fault_draw_capacity]{};
+		fault_command m_fault_commands[frame_slot_count][fault_command_capacity]{};
+		u32 m_fault_draw_count[frame_slot_count]{};
+		u32 m_fault_command_count[frame_slot_count]{};
+		u64 m_fault_serial = 0;
+		mutable std::mutex m_fault_lock;
+		// EXCISE-END fault-witness-state
 		MTL::Buffer* m_label_staging = nullptr;
 		// The per-slot resolve-parameter regions (L32).  One buffer, one region per
 		// slot, so a block written for one frame slot is never rewritten while that
@@ -618,11 +713,21 @@ namespace mtl
 		MTL4::CommandEncoder* m_encoder = nullptr;
 		MTL4::ComputeCommandEncoder* m_compute_encoder = nullptr;
 
-		// R3: the encoder-end barrier is the correctness backstop.  The debug
-		// switch keeps the blanket ALL->ALL form for A/B runs; with it off, the
-		// producer side narrows to the stages the encoder actually wrote, which is
-		// still conservative on the consumer side.
-		bool m_conservative_barriers = true;
+		// A-5: the segment's pass graph and the pass that will open next.  The
+		// pointer is only valid for the duration of open_pass(); close_encoder()
+		// consumes it and resets it.
+		pass_graph m_pass_graph;
+		const pass_graph::pass_use* m_pending_next_pass = nullptr;
+		MTL4::RenderCommandEncoder* m_pass_encoder = nullptr;
+		void apply_store_plan(MTL4::RenderCommandEncoder* encoder, const pass_graph::store_plan& plan);
+		// A-5: read the attachment set back from a descriptor.  Internal passes
+		// (resolve, conversion, present) build their own descriptors, so this is
+		// what lets the graph record every render pass, not only the framebuffer's.
+		static pass_graph::pass_use describe_pass(const MTL4::RenderPassDescriptor* descriptor);
+
+		// R3: the encoder-end barrier is the correctness backstop.  The producer
+		// side is the stages this encoder wrote, and the consumer side stays
+		// StageAll; A-5 deleted the all-stages A/B switch.
 		MTL::Stages m_encoder_writes = MTL::StageAll;
 
 		// MR1: the copy write set of the open compute encoder (open_copy_encoder).

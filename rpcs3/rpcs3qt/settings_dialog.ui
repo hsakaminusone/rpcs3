@@ -2962,22 +2962,6 @@
                    </widget>
                   </item>
                   <item>
-                   <widget class="QGroupBox" name="metalBarriersGroup">
-                    <property name="title">
-                     <string>Metal Barriers</string>
-                    </property>
-                    <layout class="QVBoxLayout" name="metalBarriersGroup_layout">
-                     <item>
-                      <widget class="QCheckBox" name="metalConservativeBarriers">
-                       <property name="text">
-                        <string>Conservative Barriers</string>
-                       </property>
-                      </widget>
-                     </item>
-                    </layout>
-                   </widget>
-                  </item>
-                  <item>
                    <widget class="QGroupBox" name="metalFramesInFlightGroup">
                     <property name="title">
                      <string>Metal Frames In Flight</string>

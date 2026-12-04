@@ -31,9 +31,7 @@ namespace mtl
 		state.clip_min = ctx.draw_state.viewport.z_clip_min;
 		state.clip_max = ctx.draw_state.viewport.z_clip_max;
 		state.point_size = ctx.register_state->point_size();
-		state.line_width = raster.line_width;
 		state.line_smooth = raster.line_smooth_enabled;
-		state.user_clip_control = ctx.register_state->clip_planes_mask();
 
 		// The pattern is only decoded while stipple is enabled; copy it only then.
 		state.stipple_enabled = ctx.draw_state.stipple.enabled;
@@ -41,9 +39,6 @@ namespace mtl
 		{
 			std::memcpy(state.stipple_pattern.data(), ctx.draw_state.stipple.pattern.data(), sizeof(state.stipple_pattern));
 		}
-
-		state.point_sprite_enabled = ctx.register_state->point_sprite_enabled();
-		state.point_sprite_mask = ctx.register_state->point_sprite_control_mask();
 
 		return state;
 	}

@@ -1,5 +1,6 @@
 #include "MTLResourceManager.h"
 #include "MTLInstrumentation.h"
+#include "MTLStats.h"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -580,6 +581,7 @@ namespace mtl
 		{
 			if (address >= it->base && static_cast<u64>(address) + sizeof(u32) <= static_cast<u64>(it->base) + it->size)
 			{
+				it->last_used = ++m_guest_use_clock;
 				offset = address - it->base;
 				return it->buffer;
 			}
@@ -741,24 +743,27 @@ namespace mtl
 			}
 
 			m_residency.make_persistent(buffer);
-			m_guest_blocks.push_back({ base, length, buffer });
+			m_guest_blocks.push_back({ base, length, buffer, ++m_guest_use_clock });
 
 			// A guest can map a very large number of small blocks, and every one
 			// would stay resident for the session.  The window still resolves an
 			// evicted range (with the stale-page limitation R1 describes), so the
-			// oldest import is dropped instead of growing the set without bound.
-			// N52: the resident import set is bounded so a title that maps many
-			// small ranges does not grow it for the whole session.  The oldest is
-			// dropped; the window still resolves it, with the stale-page caveat R1
-			// documents.
-			constexpr usz max_guest_imports = 256;
+			// least recently used import is dropped instead of growing the set
+			// without bound.  L-29: use order, not insertion order, keeps the
+			// blocks the title reads every frame; the eviction is counted so a
+			// title that needs more than the cap is visible.
+			constexpr usz max_guest_imports = 1024;
 
 			while (m_guest_blocks.size() > max_guest_imports)
 			{
-				// Same lifetime rule as the replacement above: the evicted import may
-				// still be referenced by this frame's state (R1-window).
-				defer_release(m_guest_blocks.front().buffer);
-				m_guest_blocks.erase(m_guest_blocks.begin());
+				const auto victim = std::min_element(m_guest_blocks.begin(), m_guest_blocks.end(),
+					[](const guest_block& a, const guest_block& b) { return a.last_used < b.last_used; });
+
+				// Same lifetime rule as the replacement above: the evicted import
+				// may still be referenced by this frame's state (R1-window).
+				defer_release(victim->buffer);
+				m_guest_blocks.erase(victim);
+				stats::get().guest_import_evictions.fetch_add(1, std::memory_order_relaxed);
 			}
 
 			MTL_NOTE(3, "Metal 4: mapping import 0x%x-0x%x", base, base + length);
@@ -773,6 +778,7 @@ namespace mtl
 		{
 			if (address >= it->base && static_cast<u64>(address) + length <= static_cast<u64>(it->base) + it->size)
 			{
+				it->last_used = ++m_guest_use_clock;
 				offset = address - it->base;
 				return it->buffer;
 			}

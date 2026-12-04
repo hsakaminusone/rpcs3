@@ -1236,6 +1236,10 @@ namespace mtl
 		// its lock, when it composes.
 		if (g_cfg.video.debug_overlay)
 		{
+			// A-5: the segment's pass accounting.  A segment ends at a readback
+			// or a frame boundary, so this is the work since the last of either.
+			const mtl::pass_graph& graph = resources.recorder.graph();
+
 			rsx::overlays::set_debug_overlay_text(fmt::format(
 				"Internal Resolution:      %s\n"
 				"RSX Load:                 %3u%%\n"
@@ -1250,6 +1254,9 @@ namespace mtl
 				"draws skipped: %14llu\n"
 				"pass restarts: %14llu\n"
 				"interpreter draws: %10llu\n"
+				"guest import evictions: %6llu\n"
+				"pass graph: %u passes, %u copies\n"
+				"attach load/store/elided KB: %llu/%llu/%llu\n"
 				"Program cache lookup ellision: %u/%u",
 				info.stats.framebuffer_stats.to_string(RSX(m_ctx)->resolution_scaling_config, !m_config.supports_hw_msaa),
 				RSX(m_ctx)->get_load(), info.stats.draw_calls, info.stats.submit_count,
@@ -1262,6 +1269,11 @@ namespace mtl
 				static_cast<unsigned long long>(m_draws_skipped),
 				static_cast<unsigned long long>(mtl::stats::get().pass_restarts.load(std::memory_order_relaxed)),
 				static_cast<unsigned long long>(mtl::stats::get().interpreter_draws.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(mtl::stats::get().guest_import_evictions.load(std::memory_order_relaxed)),
+				graph.passes(), graph.copies(),
+				static_cast<unsigned long long>(graph.load_bytes() / 1024),
+				static_cast<unsigned long long>(graph.store_bytes() / 1024),
+				static_cast<unsigned long long>(graph.elided_store_bytes() / 1024),
 				info.stats.program_cache_lookups_ellided, info.stats.program_cache_lookups_total));
 		}
 
@@ -1346,6 +1358,22 @@ namespace mtl
 					static_cast<unsigned long long>(counters.surfaces_freed.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(m_device->dev()->currentAllocatedSize()));
 			}
+		}
+
+		// A-5: the segment's pass graph, on the same one-second clock.  The store
+		// bytes are what the tile traffic actually was; the elided bytes are what
+		// the next pass's clear made unnecessary.
+		if (g_cfg.video.metal_diagnostics && m_frame_resources)
+		{
+			const mtl::pass_graph& graph = m_frame_resources->recorder.graph();
+			rsx_log.notice("Metal 4 pass graph: passes %u, copies %u, load %llu B, store %llu B, "
+						   "elided %llu B (%u elisions), copy %llu B",
+				graph.passes(), graph.copies(),
+				static_cast<unsigned long long>(graph.load_bytes()),
+				static_cast<unsigned long long>(graph.store_bytes()),
+				static_cast<unsigned long long>(graph.elided_store_bytes()),
+				graph.elisions(),
+				static_cast<unsigned long long>(graph.copy_bytes()));
 		}
 
 		// EXCISE-BEGIN interpreter-refusal-breakdown

@@ -43,7 +43,7 @@
 #include "MTLFormats.h"
 #include "MTLFramebuffer.h"
 #include "MTLInstrumentation.h"
-#include "MTLPassPolicy.h"
+#include "MTLPassGraph.h"
 #include "MTLPassScheduler.h"
 #include "MTLPresent.h"
 #include "MTLPresenter.h"
@@ -238,10 +238,8 @@ namespace mtl
 			mix(std::bit_cast<u32>(state.clip_min));
 			mix(std::bit_cast<u32>(state.clip_max));
 			mix(std::bit_cast<u32>(state.point_size));
-			mix(std::bit_cast<u32>(state.line_width));
 			mix(state.line_smooth ? 1u : 0u);
 			mix(state.stipple_enabled ? 1u : 0u);
-			mix(state.user_clip_control);
 
 			for (u32 word : state.stipple_pattern)
 			{
@@ -2299,7 +2297,7 @@ u32 diagnostic_sampled_count = 0;
 			frame.encoder = nullptr;
 		}
 
-		draw_pass_policy policy;
+		pass_graph::batch_key policy;
 		policy.encoder_open = frame.encoder != nullptr;
 		policy.recorder_owns_encoder = policy.encoder_open;
 		policy.pass_key_matches = policy.encoder_open && frame.attachments.can_absorb();

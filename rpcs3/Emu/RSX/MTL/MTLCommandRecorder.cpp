@@ -58,10 +58,6 @@ namespace mtl
 		// the command buffer that names them is still being recorded.
 		m_resources->set_open_commit_value(1);
 
-		// R3's A/B switch.  The blanket barrier stays the default until the
-		// scheduler's edges are measured against it.
-		m_conservative_barriers = g_cfg.video.metal_conservative_barriers.get();
-
 		// N27: latch the rotation length once.  Reading the setting per commit
 		// would let a mid-session change map two frames onto one slot while the
 		// other slot's GPU work is still in flight.
@@ -1707,6 +1703,113 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	}
 	// EXCISE-END encoder-provenance-impl
 
+	// EXCISE-BEGIN fault-witness-impl
+	// TODO(excise): level 2; see note_fault_draw().  A GPU fault is delivered on
+	// the feedback thread after the failing commit has been submitted, so the
+	// RSX thread's "last draw" is unrelated work.  The witness is stamped with the
+	// slot and the command-buffer index at encode time; the dump prints only the
+	// entries the failed slot's commit could contain.
+	void command_recorder::note_fault_draw(const fault_draw& draw)
+	{
+		if (!probe::at_least(2))
+		{
+			return;
+		}
+
+		std::lock_guard lock(m_fault_lock);
+
+		fault_draw& entry = m_fault_draws[m_slot][m_fault_draw_count[m_slot] % fault_draw_capacity];
+		entry = draw;
+		entry.serial = ++m_fault_serial;
+		entry.slot = m_slot;
+
+		const frame_slot& slot = m_slots[m_slot];
+		entry.buffer = slot.buffer_index ? slot.buffer_index - 1 : 0;
+		entry.submit_value = m_completion_sequence + (slot.buffer_open ? 1 : 0);
+		++m_fault_draw_count[m_slot];
+	}
+
+	void command_recorder::note_fault_command(u32 kind, u64 a, u64 b, u64 c, u64 d)
+	{
+		if (!probe::at_least(2))
+		{
+			return;
+		}
+
+		std::lock_guard lock(m_fault_lock);
+
+		fault_command& entry = m_fault_commands[m_slot][m_fault_command_count[m_slot] % fault_command_capacity];
+		entry.serial = ++m_fault_serial;
+		entry.slot = m_slot;
+
+		const frame_slot& slot = m_slots[m_slot];
+		entry.buffer = slot.buffer_index ? slot.buffer_index - 1 : 0;
+		entry.kind = kind;
+		entry.a = a;
+		entry.b = b;
+		entry.c = c;
+		entry.d = d;
+		++m_fault_command_count[m_slot];
+	}
+
+	void command_recorder::dump_fault_witness(u32 failed_slot) const
+	{
+		if (!probe::at_least(2))
+		{
+			return;
+		}
+
+		std::lock_guard lock(m_fault_lock);
+
+		if (failed_slot >= frame_slot_count)
+		{
+			return;
+		}
+
+		const u32 draws = std::min<u32>(m_fault_draw_count[failed_slot], fault_draw_capacity);
+		const u32 commands = std::min<u32>(m_fault_command_count[failed_slot], fault_command_capacity);
+
+		rsx_log.error("Metal 4: fault witness for slot %u: %u draw(s), %u command(s) kept, serial %llu",
+			failed_slot, draws, commands, static_cast<unsigned long long>(m_fault_serial));
+
+		for (u32 i = 0; i < commands; ++i)
+		{
+			const fault_command& c = m_fault_commands[failed_slot][(m_fault_command_count[failed_slot] - commands + i) % fault_command_capacity];
+
+			rsx_log.error("  cmd %llu: slot %u buffer %u kind %u a 0x%llx b 0x%llx c 0x%llx d 0x%llx",
+				static_cast<unsigned long long>(c.serial), c.slot, c.buffer, c.kind,
+				static_cast<unsigned long long>(c.a), static_cast<unsigned long long>(c.b),
+				static_cast<unsigned long long>(c.c), static_cast<unsigned long long>(c.d));
+		}
+
+		for (u32 i = 0; i < draws; ++i)
+		{
+			const fault_draw& d = m_fault_draws[failed_slot][(m_fault_draw_count[failed_slot] - draws + i) % fault_draw_capacity];
+
+			const bool index_out_of_range = d.index_address < d.index_ring_base ||
+				d.index_address + d.index_length > d.index_ring_base + d.index_ring_capacity;
+
+			rsx_log.error("  draw %llu: slot %u buffer %u submit %llu id %u/%u prim %u flags 0x%x "
+				"idx 0x%llx len %u count %u type %u vtx %u+%u range [%u..%u] "
+				"pipeline %u/0x%llx vp %u fp %u interp %u "
+				"rt 0x%x z 0x%x %ux%u bytes %u/%u "
+				"ring [0x%llx..0x%llx) off %u gen %u%s",
+				static_cast<unsigned long long>(d.serial), d.slot, d.buffer,
+				static_cast<unsigned long long>(d.submit_value), d.draw_id, d.subdraw,
+				d.primitive, d.flags,
+				static_cast<unsigned long long>(d.index_address), d.index_length, d.index_count,
+				d.index_type, d.vertex_base, d.vertex_count, d.min_index, d.max_index,
+				d.pipeline_key, static_cast<unsigned long long>(d.pipeline_state),
+				d.vp_id, d.fp_id, d.interpreter,
+				d.color0, d.depth, d.width, d.height, d.persistent_bytes, d.volatile_bytes,
+				static_cast<unsigned long long>(d.index_ring_base),
+				static_cast<unsigned long long>(d.index_ring_base + d.index_ring_capacity),
+				d.index_offset, d.index_generation,
+				index_out_of_range ? " INDEX-OUT-OF-RANGE" : "");
+		}
+	}
+	// EXCISE-END fault-witness-impl
+
 	// EXCISE-BEGIN encoder-watch-impl
 	// TODO(excise): level 1; see watch_encoder().
 	void command_recorder::watch_encoder(MTL4::CommandEncoder* encoder, u64 draw)
@@ -2146,6 +2249,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// new frame: the surface reuse test needs the value the GPU has reached,
 		// not the one the slot is about to record (A-3).
 		const u64 signaled = m_completion_event ? m_completion_event->signaledValue() : 0;
+		// A-5: a frame boundary retires every resource, so the segment's store
+		// elisions do not carry across it.
+		m_pass_graph.begin_segment();
 		m_resources->on_commit_complete(signaled);
 		m_resources->on_frame_begin(m_slot);
 
@@ -2451,7 +2557,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// A label recorded after the last pass belongs to this commit, and the
 		// commit's value covers every chunk committed earlier in the frame.
-		commit_open_buffer("submit");
+		const u64 submitted = commit_open_buffer("submit");
+
+		// EXCISE-BEGIN fault-witness-submit
+		note_fault_command(3, submitted, static_cast<u64>(index), 0, 0);
+		// EXCISE-END fault-witness-submit
 
 #if MTL_DIAGNOSTICS
 		// TODO(excise): level 1; the commit stamp the feedback lag is measured from.
@@ -2495,12 +2605,19 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// EXCISE-BEGIN encoder-provenance-readback
 		note_encoder_event(encoder_event::readback, nullptr, __builtin_return_address(0));
 		// EXCISE-END encoder-provenance-readback
+		// EXCISE-BEGIN fault-witness-readback
+		note_fault_command(2, target, 0, 0, 0);
+		// EXCISE-END fault-witness-readback
 
 		if (!await_value(target, "read-back"))
 		{
 			mark_device_lost("a read-back commit did not complete");
 			return;
 		}
+
+		// A-5: the readback materialised the attachments, so the elisions of the
+		// segment that just ended cannot apply to the next one.
+		m_pass_graph.begin_segment();
 
 		// The completion proves every commit that referenced the slot's label
 		// staging region done, so the region can be reused and its addresses
@@ -2561,6 +2678,89 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_drawable = drawable;
 	}
 
+	pass_graph::pass_use command_recorder::describe_pass(const MTL4::RenderPassDescriptor* descriptor)
+	{
+		pass_graph::pass_use use{};
+
+		if (!descriptor)
+		{
+			return use;
+		}
+
+		// The render area is what a store writes and what a later clear covers.
+		// The texture may be larger, so the key carries the area, not the image.
+		const u32 width = static_cast<u32>(std::max<NS::UInteger>(descriptor->renderTargetWidth(), 1));
+		const u32 height = static_cast<u32>(std::max<NS::UInteger>(descriptor->renderTargetHeight(), 1));
+
+		MTL::RenderPassColorAttachmentDescriptorArray* colors = descriptor->colorAttachments();
+
+		for (u32 index = 0; colors && index < pass_graph::color_capacity; ++index)
+		{
+			MTL::RenderPassColorAttachmentDescriptor* attachment = colors->object(index);
+			MTL::Texture* texture = attachment ? attachment->texture() : nullptr;
+
+			if (!texture)
+			{
+				continue;
+			}
+
+			pass_graph::attachment_use& entry = use.color[use.color_count++];
+			entry.key.image = reinterpret_cast<u64>(texture);
+			entry.key.level = static_cast<u32>(attachment->level());
+			entry.key.slice = static_cast<u32>(attachment->slice());
+			entry.key.depth_plane = static_cast<u32>(attachment->depthPlane());
+			entry.key.width = width;
+			entry.key.height = height;
+			entry.loads = attachment->loadAction() == MTL::LoadActionLoad;
+			entry.stores = attachment->storeAction() != MTL::StoreActionDontCare;
+			entry.resolves = attachment->resolveTexture() != nullptr;
+			entry.bytes = static_cast<u64>(width) * height *
+				static_cast<u64>(std::max<NS::UInteger>(texture->sampleCount(), 1)) *
+				pass_graph::texel_size(static_cast<u64>(texture->pixelFormat()));
+		}
+
+		MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
+		MTL::Texture* depth_texture = depth ? depth->texture() : nullptr;
+
+		if (depth_texture)
+		{
+			use.has_depth = true;
+			use.depth.key.image = reinterpret_cast<u64>(depth_texture);
+			use.depth.key.level = static_cast<u32>(depth->level());
+			use.depth.key.slice = static_cast<u32>(depth->slice());
+			use.depth.key.depth_plane = static_cast<u32>(depth->depthPlane());
+			use.depth.key.width = width;
+			use.depth.key.height = height;
+			use.depth.loads = depth->loadAction() == MTL::LoadActionLoad;
+			use.depth.stores = depth->storeAction() != MTL::StoreActionDontCare;
+			use.depth.resolves = depth->resolveTexture() != nullptr;
+			use.depth.bytes = static_cast<u64>(width) * height *
+				static_cast<u64>(std::max<NS::UInteger>(depth_texture->sampleCount(), 1)) *
+				pass_graph::texel_size(static_cast<u64>(depth_texture->pixelFormat()));
+		}
+
+		MTL::RenderPassStencilAttachmentDescriptor* stencil = descriptor->stencilAttachment();
+		MTL::Texture* stencil_texture = stencil ? stencil->texture() : nullptr;
+
+		if (stencil_texture)
+		{
+			use.has_stencil = true;
+			use.stencil.key.image = reinterpret_cast<u64>(stencil_texture);
+			use.stencil.key.level = static_cast<u32>(stencil->level());
+			use.stencil.key.slice = static_cast<u32>(stencil->slice());
+			use.stencil.key.depth_plane = static_cast<u32>(stencil->depthPlane());
+			use.stencil.key.width = width;
+			use.stencil.key.height = height;
+			use.stencil.loads = stencil->loadAction() == MTL::LoadActionLoad;
+			use.stencil.stores = stencil->storeAction() != MTL::StoreActionDontCare;
+			use.stencil.resolves = stencil->resolveTexture() != nullptr;
+			use.stencil.bytes = static_cast<u64>(width) * height *
+				static_cast<u64>(std::max<NS::UInteger>(stencil_texture->sampleCount(), 1));
+		}
+
+		return use;
+	}
+
 	MTL4::RenderCommandEncoder* command_recorder::open_pass(const MTL4::RenderPassDescriptor* descriptor, MTL4::RenderEncoderOptions options)
 	{
 		// TODO(excise): level 1; block timer.
@@ -2569,7 +2769,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// The pass boundary is the natural place for a label batch: no open pass is
 		// split, and the writes are ordered before the pass's load actions.
 		flush_label_writes();
+
+		// A-5: describe the pass that is about to open.  The pass that closes at
+		// this boundary learns whether its attachments are overwritten without a
+		// read, so its store can be elided.  Reading the descriptor here, rather
+		// than accepting a caller-built set, is what makes internal resolve and
+		// conversion passes part of the same graph.
+		const pass_graph::pass_use next = describe_pass(descriptor);
+		m_pending_next_pass = &next;
 		close_encoder();
+		m_pending_next_pass = nullptr;
 
 		// A back-end release asked for its label at the next boundary instead of
 		// splitting the pass it arrived in (A2).  The pass is closed now, so this
@@ -2586,7 +2795,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		MTL4::RenderCommandEncoder* encoder = m_slots[m_slot].buffers[m_slots[m_slot].buffer_index - 1]->renderCommandEncoder(descriptor, options);
 		m_encoder = encoder;
+		m_pass_encoder = encoder;
 		stats::get().render_encoders.fetch_add(1, std::memory_order_relaxed);
+		// A-5: this pass is now the one the next boundary plans for.  A pass with
+		// no attachment (a resolve with a DontCare target, or a conversion) is
+		// still recorded, so the next boundary sees the exact command order.
+		if (encoder)
+		{
+			m_pass_graph.begin_pass(next);
+		}
 
 		if (g_cfg.video.metal_diagnostics)
 		{
@@ -2601,6 +2818,13 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// EXCISE-BEGIN encoder-provenance-open-pass
 		note_encoder_event(encoder_event::open_pass, encoder, __builtin_return_address(0));
 		// EXCISE-END encoder-provenance-open-pass
+		// EXCISE-BEGIN fault-witness-pass
+		note_fault_command(0,
+			next.color_count ? next.color[0].key.image : 0,
+			next.has_depth ? next.depth.key.image : 0,
+			(static_cast<u64>(next.color_count) << 32) | (next.has_depth ? 1u : 0u),
+			(static_cast<u64>(next.color[0].key.width) << 32) | next.color[0].key.height);
+		// EXCISE-END fault-witness-pass
 		return encoder;
 	}
 
@@ -2702,7 +2926,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			const bool write_hit = !target || copy_writes_overlap(target, offset, size);
 			const bool read_hit = read && copy_writes_overlap(read, 0, ~0ull);
 
-			if (m_conservative_barriers || write_hit || read_hit)
+			if (write_hit || read_hit)
 			{
 				m_compute_encoder->barrierAfterEncoderStages(
 					MTL::StageBlit | MTL::StageDispatch,
@@ -2716,6 +2940,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			}
 
 			note_copy_write(target, offset, size);
+			// A-5: a copy is a segment command the graph accounts for, so the
+			// overlay can compare the copy traffic with the attachment traffic.
+			m_pass_graph.note_copy(size == ~0ull ? 0 : size);
+			// EXCISE-BEGIN fault-witness-copy
+			note_fault_command(1, reinterpret_cast<u64>(target), offset, size, reinterpret_cast<u64>(read));
+			// EXCISE-END fault-witness-copy
 			return m_compute_encoder;
 		}
 
@@ -2736,10 +2966,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_copy_write_count = 0;
 		m_copy_writes_overflow = false;
 		note_copy_write(target, offset, size);
+		// A-5: account the copy in the open segment.
+		m_pass_graph.note_copy(size == ~0ull ? 0 : size);
 
 		// EXCISE-BEGIN encoder-provenance-open-compute
 		note_encoder_event(encoder_event::open_compute, encoder, __builtin_return_address(0));
 		// EXCISE-END encoder-provenance-open-compute
+		// EXCISE-BEGIN fault-witness-copy
+		note_fault_command(1, reinterpret_cast<u64>(target), offset, size, reinterpret_cast<u64>(read));
+		// EXCISE-END fault-witness-copy
 		return encoder;
 	}
 
@@ -3043,12 +3278,63 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_pending_count = 0;
 	}
 
-	void command_recorder::close_encoder()
+	// A-5: apply the store plan the graph chose for the pass that is closing.  A
+	// false entry is a demonstrated overwrite, so its tile never has to be
+	// written; every true entry keeps the descriptor's Store (and any resolve it
+	// carries).  Called before endEncoding(), the last point Metal 4 accepts a
+	// store action.
+	void command_recorder::apply_store_plan(MTL4::RenderCommandEncoder* encoder, const pass_graph::store_plan& plan)
 	{
-		// TODO(excise): level 1; block timer.
+		if (!encoder)
+		{
+			return;
+		}
+
+		for (u32 index = 0; index < pass_graph::color_capacity; ++index)
+		{
+			if (!plan.color_store[index])
+			{
+				encoder->setColorStoreAction(MTL::StoreActionDontCare, index);
+			}
+		}
+
+		if (!plan.depth_store)
+		{
+			encoder->setDepthStoreAction(MTL::StoreActionDontCare);
+		}
+
+		if (!plan.stencil_store)
+		{
+			encoder->setStencilStoreAction(MTL::StoreActionDontCare);
+		}
+	}
+
+	void command_recorder::close_encoder()
+	{		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/close encoder");
 		if (m_encoder)
 		{
+			// A-5: the pass about to end chooses its store actions here, while the
+			// encoder is still open.  `m_pending_next_pass` is the pass that asked
+			// for this boundary; null (a copy, readback, submit or frame end) keeps
+			// every store.  The graph only elides a store it can prove the next pass
+			// overwrites without reading.  The encoder is checked against the one
+			// the graph recorded, so a stale graph can never retarget a compute
+			// encoder.
+			if (m_pass_graph.pass_open())
+			{
+				if (m_encoder == static_cast<MTL4::CommandEncoder*>(m_pass_encoder))
+				{
+					const pass_graph::store_plan plan = m_pass_graph.plan_boundary(m_pending_next_pass);
+					apply_store_plan(m_pass_encoder, plan);
+				}
+
+				m_pass_graph.end_pass();
+			}
+
+			m_pass_encoder = nullptr;
+			m_pending_next_pass = nullptr;
+
 #if MTL_DEBUG_LOGS
 			// EXCISE-BEGIN encoder-provenance-close-encoder
 			note_encoder_event(encoder_event::close_encoder, m_encoder, __builtin_return_address(0));
@@ -3086,12 +3372,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// backend is obliged to reconstruct what it wrote.  StageAll includes the
 			// tile stage, so a stored attachment is ordered even when the producer was
 			// a render pass's tile flush (L202 question (a); KK does the same in
-			// end_encoder, kk_cmd_buffer.c:266).  With the conservative switch off the
-			// producer side narrows to the stages this encoder wrote; the consumer
-			// side stays StageAll, so no later encoder can observe stale data (R3).
-			const MTL::Stages producer_stages = m_conservative_barriers ? MTL::StageAll : m_encoder_writes;
+			// end_encoder, kk_cmd_buffer.c:266).  A-5 names the producer: only the
+			// stages this encoder actually wrote, while the consumer side stays
+			// StageAll, so no later encoder can observe stale data (R3).
 			emit_producer_barrier(m_encoder,
-				barrier_spec{ producer_stages, MTL::StageAll, MTL4::VisibilityOptionDevice, true });
+				barrier_spec{ m_encoder_writes, MTL::StageAll, MTL4::VisibilityOptionDevice, true });
 
 			if (m_debug_group_open)
 			{
@@ -3106,6 +3391,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_compute_encoder = nullptr;
 		m_copy_write_count = 0;
 		m_copy_writes_overflow = false;
+		m_pending_next_pass = nullptr;
+		m_pass_encoder = nullptr;
 	}
 
 	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer, const char* what)
@@ -3242,6 +3529,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			reason += (what && *what) ? what : "unnamed";
 			reason += " commit on slot " + std::to_string(index) + " reported a GPU error: ";
 			reason += message;
+
+			// The failed commit is the only place the fault can be, so its slot
+			// selects the draws and encoder opens the witness keeps.
+			// EXCISE-BEGIN fault-witness-dump
+			dump_fault_witness(index);
+			// EXCISE-END fault-witness-dump
 			mark_device_lost(reason.c_str());
 			return;
 		}
