@@ -5806,11 +5806,16 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				accurate_vnan,
 				accurate_nj_mode,
 				contains_symbol_resolver,
-				daz_and_ftz,
-				accurate_vest,
-				fp_stage_watch,
+					daz_and_ftz,
+					accurate_vest,
+					// EXCISE-BEGIN fp-stage-store-watch-enum
+					// The store hook itself is excised; leaving this member behind
+					// would make the release enum refer to a watch that no longer
+					// exists.
+					fp_stage_watch,
+					// EXCISE-END fp-stage-store-watch-enum
 
-				__bitset_enum_max
+					__bitset_enum_max
 			};
 
 			be_t<bs_t<ppu_settings>> settings{};

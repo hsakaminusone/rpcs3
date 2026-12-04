@@ -357,6 +357,10 @@ namespace mtl
 		// sleepy"), so the flush runs in place until the access is known.
 		const bool can_flush = RSX(m_ctx)->is_current_thread();
 
+		// EXCISE-BEGIN fault-thread-trace
+		// Both branches are diagnostics: the RSX-thread branch only traces and
+		// counts, so the whole if/else must go together or the else is left
+		// without its if.
 		if (can_flush)
 		{
 			// B-13: a fault on the RSX thread is not an error; it means a CPU read
@@ -366,7 +370,6 @@ namespace mtl
 			// TODO(excise): level 1; running total.
 			MTL_PERF_COUNT(1, "fault/on RSX thread", 1);
 		}
-		// EXCISE-BEGIN fault-guest-trace
 		else
 		{
 			// TODO(excise): level 3; per-event trace line.
@@ -374,7 +377,7 @@ namespace mtl
 			// TODO(excise): level 1; running total.
 			MTL_PERF_COUNT(1, "fault/on guest thread", 1);
 		}
-		// EXCISE-END fault-guest-trace
+		// EXCISE-END fault-thread-trace
 
 		const rsx::invalidation_cause cause = is_writing
 			? (can_flush ? rsx::invalidation_cause::write : rsx::invalidation_cause::deferred_write)
