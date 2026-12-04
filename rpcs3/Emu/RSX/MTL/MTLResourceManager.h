@@ -296,10 +296,16 @@ namespace mtl
 			u32 base = 0;
 			u32 size = 0;
 			MTL::Buffer* buffer = nullptr;
+			// L-29: the use stamp for the LRU eviction when the import cap is
+			// reached.  Insertion order is not use order: a long-lived mesh block
+			// can be read every frame while a one-shot block inserted later is
+			// already dead.
+			u64 last_used = 0;
 		};
 		std::mutex m_mapping_lock;
 		std::vector<std::pair<u32, u32>> m_pending_mappings;
 		std::vector<guest_block> m_guest_blocks;
+		u64 m_guest_use_clock = 0;
 		void process_pending_mappings();
 		// (length, options) -> heapBufferSizeAndAlign, which is a driver call on the
 		// allocation path but depends only on these two values.

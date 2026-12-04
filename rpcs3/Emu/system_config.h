@@ -186,11 +186,9 @@ struct cfg_root : cfg::node
 		// Safe, so an existing configuration keeps its meaning (C1).
 		cfg::_enum<metal_math_mode> metal_math_mode{ this, "Metal Shader Math Mode", metal_math_mode::relaxed };
 		cfg::_bool metal_pipeline_archive{ this, "Metal Pipeline Archive", true };
-		// MR1's narrow form removes the intra-encoder edge between two copies
-		// whose writes are disjoint.  The review asks for the narrow form to be
-		// the default once a validation sweep has run (P-9), and the sweep has:
-		// the switch now only forces the old all-copies edge for an A/B run.
-		cfg::_bool metal_conservative_barriers{this, "Conservative Metal Barriers", false};
+		// MR1's narrow form is the only form.  A-5 deletes the A/B switch: the
+		// producer side of every edge is named, so a missed narrow edge would be a
+		// bug the overlap set cannot express, not a mode worth shipping.
 		cfg::_bool metal_diagnostics{ this, "Metal Diagnostics Overlay", false, true };
 
 		cfg::uint<0, 1000000> metal_capture_frame{ this, "Metal GPU Capture Frame", 0, true };

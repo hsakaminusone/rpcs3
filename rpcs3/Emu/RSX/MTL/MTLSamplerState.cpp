@@ -266,9 +266,14 @@ namespace mtl
 			resolved_format_ex ? *resolved_format_ex : texture.format_ex();
 		const u32 format = texture.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
 		const bool gamma_in_shader = format_ex.hw_SRGB_possible() && !guest_format_has_srgb_host(format);
-		state.force_nearest = state.depth_compare ||
-		                      (format_ex.texel_remap_control & rsx::texture_control_bits::SEXT_MASK) != 0 ||
-		                      gamma_in_shader;
+		// L-1: a comparison sampler is not forced to nearest.  The hardware
+		// compares each tap and filters the comparison results, which is the
+		// PCF the guest asks for with a linear filter; Vulkan leaves the guest
+		// filter in place for the same reason.  Only a value the shader decodes
+		// after the fetch must not be filtered first.
+		state.force_nearest =
+			(format_ex.texel_remap_control & rsx::texture_control_bits::SEXT_MASK) != 0 ||
+			gamma_in_shader;
 
 		// L-27: `force_nearest` also switches the mip filter to nearest, so the
 		// bias must be quantised for that filter and not for the guest's, or a

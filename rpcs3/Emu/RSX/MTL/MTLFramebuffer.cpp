@@ -5,6 +5,8 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+#include "MTLPassGraph.h"
+
 #include "MTLSurface.h"
 
 // metal-cpp is already reached through the header above, so the RSX headers that
@@ -13,6 +15,7 @@
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
 
+#include <algorithm>
 #include <tuple>
 
 namespace mtl
@@ -371,9 +374,11 @@ namespace mtl
 			depth->setStoreAction(MTL::StoreActionDontCare);
 		}
 
+		// A-5: the recorder reads the attachment set back from this descriptor, so
+		// the framebuffer does not build a parallel description that could drift
+		// from what the pass actually does.
 		MTL4::RenderCommandEncoder* encoder = cmd.open_pass(descriptor);
 		descriptor->release();
-
 		// The pass is now the one a later draw may share.  Capture its inputs after
 		// the open: the recorder closed the previous encoder inside open_pass, and a
 		// draw that finds this key unchanged can encode into this pass without a

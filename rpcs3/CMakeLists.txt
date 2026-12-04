@@ -210,12 +210,12 @@ if(BUILD_RPCS3_TESTS)
             tests/test_pair.cpp
             tests/test_rsx_cfg.cpp
             tests/test_rsx_fp_asm.cpp
-            tests/test_rsx_metal4_dials.cpp
             tests/test_rsx_metal4_format_roundtrip.cpp
             tests/test_rsx_metal4_fsr.cpp
             tests/test_rsx_metal4_interpreter.cpp
             tests/test_rsx_metal4_mapping.cpp
-            tests/test_rsx_metal4_pass_policy.cpp
+            tests/test_rsx_metal4_pass_graph.cpp
+            tests/test_rsx_metal4_pass_batch.cpp
             tests/test_rsx_metal4_scheduler.cpp
             tests/test_rsx_metal4_state.cpp
             tests/test_rsx_metal4_surface_writeback.cpp
@@ -241,12 +241,6 @@ if(BUILD_RPCS3_TESTS)
         PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/..
-    )
-
-    # The dial tests read the curated state space, which lives with the design docs.
-    target_compile_definitions(rpcs3_test
-        PRIVATE
-            RPCS3_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     )
 
     include(GoogleTest)

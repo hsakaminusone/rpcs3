@@ -35,6 +35,10 @@ namespace mtl
 		std::atomic<u64> memory_pressure_events{0};
 		std::atomic<u64> section_evictions{0};
 		std::atomic<u64> surfaces_freed{0};
+		// L-29: guest mapping imports dropped by the LRU cap.  A non-zero value
+		// means a title mapped more concurrent ranges than the cap, and the reads
+		// that fall back to the window may see the stale-page limitation.
+		std::atomic<u64> guest_import_evictions{0};
 
 		static stats& get()
 		{
@@ -47,7 +51,7 @@ namespace mtl
 			for (std::atomic<u64>* counter : {&render_encoders, &compute_encoders, &commits, &gpu_waits,
 					 &wait_microseconds, &pass_restarts, &draws_skipped, &ring_drops, &draws_skipped_compiling,
 					 &interpreter_draws, &interpreter_refusals, &latched_failures, &upload_bytes, &readback_bytes,
-					 &memory_pressure_events, &section_evictions, &surfaces_freed})
+					 &memory_pressure_events, &section_evictions, &surfaces_freed, &guest_import_evictions})
 			{
 				counter->store(0, std::memory_order_relaxed);
 			}

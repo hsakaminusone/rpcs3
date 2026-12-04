@@ -43,22 +43,17 @@ namespace mtl
 		f32 clip_min = 0.0f;
 		f32 clip_max = 1.0f;
 
-		// Captured for the dial harness only (REVIEW-FINDINGS.md E13): no path in the
-		// backend consumes these, because the real consumer reads the register file at
-		// the point of use — point size reaches the shader through
-		// `vertex_context::point_size` (MTLGSRender.cpp:1007, MTLConstants.h:23).  They
-		// stay so the harness can assert the decode; pruning them is a harness
-		// decision, recorded in the E13 entry.
+		// Captured for the state contract test and the pipeline hash; the real
+		// consumer reads the register file at the point of use — point size
+		// reaches the shader through `vertex_context::point_size`
+		// (MTLGSRender.cpp:1007, MTLConstants.h:23).
 		f32 point_size = 1.0f;
 		// D4: Metal has no line width, and neither does MoltenVK on Apple GPUs, so
-		// every line is one pixel here.  That is parity, not a missing feature, and
-		// the field is captured only so the dial harness can assert the decode.  A
+		// every line is one pixel here.  That is parity, not a missing feature.  A
 		// title that needs a wider line would have to expand each segment to two
 		// triangles offset by the screen-space normal; that is not implemented and
 		// no title has needed it yet.
-		f32 line_width = 1.0f;
 		bool line_smooth = false;
-		u32 user_clip_control = 0;
 
 		// Fragment program state (LLD-raster §2.6, §2.7).
 		bool stipple_enabled = false;
@@ -72,11 +67,6 @@ namespace mtl
 		// point of use, not from here (MTLGSRender.cpp:1013).
 		static constexpr u32 stipple_word_count = 32;
 		std::array<u32, stipple_word_count> stipple_pattern{};
-
-		// Captured for the dial harness only (E13), as with the vertex-env fields
-		// above.
-		bool point_sprite_enabled = false;
-		u16 point_sprite_mask = 0;
 	};
 
 	raster_state capture_raster_state(const rsx::context& ctx);

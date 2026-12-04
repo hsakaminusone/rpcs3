@@ -16,7 +16,6 @@
 #include "MTLFill.h"
 #include "MTLFormats.h"
 #include "MTLFramebuffer.h"
-#include "MTLPassPolicy.h"
 #include "MTLPassScheduler.h"
 #include "MTLPresent.h"
 #include "MTLPresenter.h"

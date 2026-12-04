@@ -115,7 +115,6 @@ enum class emu_settings_type
 	MetalInvariance,
 	MetalMathMode,
 	MetalPipelineArchive,
-	MetalConservativeBarriers,
 	MetalDiagnostics,
 	MetalCaptureFrame,
 	MetalMemoryBudget,

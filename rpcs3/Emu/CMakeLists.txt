@@ -721,6 +721,7 @@ if(TARGET 3rdparty_metal)
         RSX/MTL/MTLBarrier.cpp
         RSX/MTL/MTLFormats.cpp
         RSX/MTL/MTLPassScheduler.cpp
+        RSX/MTL/MTLPassGraph.cpp
         RSX/MTL/MTLPipeline.cpp
         RSX/MTL/MTLSurface.cpp
         RSX/MTL/MTLSurfaceCache.cpp

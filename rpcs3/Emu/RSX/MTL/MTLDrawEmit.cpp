@@ -43,7 +43,6 @@
 #include "MTLFormats.h"
 #include "MTLFramebuffer.h"
 #include "MTLInstrumentation.h"
-#include "MTLPassPolicy.h"
 #include "MTLPassScheduler.h"
 #include "MTLPresent.h"
 #include "MTLPresenter.h"
@@ -3222,6 +3221,46 @@ namespace mtl
 		}
 		MTL_PROBE_HISTOGRAM(2, "draw metal primitive", static_cast<u32>(primitive), "metal primitive type");
 		// EXCISE-END draw-form-probes
+
+		// EXCISE-BEGIN fault-witness-draw
+		// TODO(excise): level 2; the draw as the command buffer captured it.  The
+		// GPU fault arrives asynchronously on the feedback thread, so this is the
+		// only record of what the failing slot was asked to execute.  It is taken
+		// after the state bind and before the draw is encoded.
+		if (probe::at_least(2))
+		{
+			command_recorder::fault_draw witness;
+			witness.index_address = index_address + input.index_offset;
+			witness.pipeline_state = reinterpret_cast<u64>(frame.current_pipeline_state);
+			witness.draw_id = diagnostic_global_draw_id;
+			witness.subdraw = sub_index;
+			witness.primitive = static_cast<u32>(draw_call.primitive);
+			witness.flags = (input.has_index_buffer ? 1u : 0u) | (input.index_rebase ? 2u : 0u) |
+				(frame.interpreter_active ? 4u : 0u);
+			witness.index_type = static_cast<u32>(input.index_type);
+			witness.index_length = input.index_length;
+			witness.index_count = input.vertex_draw_count;
+			witness.vertex_base = vertex_base;
+			witness.vertex_count = vertex_count;
+			witness.min_index = input.min_index;
+			witness.max_index = input.max_index;
+			witness.persistent_bytes = static_cast<u32>(required.first);
+			witness.volatile_bytes = static_cast<u32>(required.second);
+			witness.color0 = m_ctx->fb.layout.color_addresses[0];
+			witness.depth = m_ctx->fb.layout.zeta_address;
+			witness.width = m_ctx->fb.layout.width;
+			witness.height = m_ctx->fb.layout.height;
+			witness.vp_id = frame.current_vp_id;
+			witness.fp_id = frame.current_fp_id;
+			witness.pipeline_key = frame.current_pipeline_key;
+			witness.interpreter = frame.interpreter_active ? 1u : 0u;
+			witness.index_ring_base = frame.constants.index_ring().address();
+			witness.index_ring_capacity = frame.constants.index_ring().capacity();
+			witness.index_offset = input.index_offset;
+			witness.index_generation = frame.constants.index_ring().generation();
+			frame.recorder.note_fault_draw(witness);
+		}
+		// EXCISE-END fault-witness-draw
 
 		if (input.has_index_buffer)
 		{
