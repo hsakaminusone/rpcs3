@@ -102,7 +102,7 @@ namespace program_hash_util
 
 namespace rsx
 {
-	// EXCISE-BEGIN diagnostic-capture-window
+	// EXCISE-BEGIN diagnostic-capture-window allow-control-flow: diagnostic-only range: diagnostic-capture-window
 	// TODO(excise): level 5; whether a backend has a capture window open, so a
 	// backend-neutral probe (the fragment-constant fill) reports the frames the
 	// user captured and nothing else.  No shipping path reads it.

@@ -2986,18 +2986,6 @@
                    </widget>
                   </item>
                   <item>
-                   <widget class="QGroupBox" name="metalDepthBiasGroup">
-                    <property name="title">
-                     <string>Metal Depth Bias Scale</string>
-                    </property>
-                    <layout class="QVBoxLayout" name="metalDepthBiasGroup_layout">
-                     <item>
-                      <widget class="QDoubleSpinBox" name="metalDepthBiasScale"/>
-                     </item>
-                    </layout>
-                   </widget>
-                  </item>
-                  <item>
                    <widget class="QGroupBox" name="metalDiagnosticsGroup">
                     <property name="title">
                      <string>Metal Diagnostics</string>

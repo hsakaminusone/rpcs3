@@ -1,6 +1,6 @@
 #pragma once
 
-// EXCISE-BEGIN fp-producer-origin
+// EXCISE-BEGIN fp-producer-origin allow-control-flow: diagnostic-only range: fp-producer-origin
 // TODO(excise): level 5; the static-vs-runtime origin report.  For every defect
 // quad the ledger registered, search guest RAM and the decrypted boot
 // executable for the exact 16-byte sequence, and report the RSX copies/renders

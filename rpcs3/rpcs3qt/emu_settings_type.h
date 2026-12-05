@@ -118,7 +118,6 @@ enum class emu_settings_type
 	MetalDiagnostics,
 	MetalCaptureFrame,
 	MetalMemoryBudget,
-	MetalDepthBiasScale,
 	MetalFramesInFlight,
 	OutputScalingMode,
 	ForceHwMSAAResolve,

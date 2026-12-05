@@ -730,226 +730,16 @@ namespace rsx
 #else
 		write_fragment_constants_to_buffer_fallback(buffer, rsx_prog, offsets_cache, sanitize);
 #endif
-
-		// EXCISE-BEGIN fp-literal-fixsrc
-		// TODO(excise): level 5; the fill-side provenance join.  The fill reads
-		// its literals from the program image in guest memory and get_data() is
-		// a host pointer into that image, so vm::get_addr recovers the exact EA
-		// of every quad.  One line per (program, image address) makes a delivered
-		// word joinable to the store that produced it by address instead of by
-		// matching a value that changes every frame.  Bounded to 512 images.
-		static const char* const src_path = std::getenv("RSX_FP_LITERAL_FIX_LOG");
-
-		if (src_path)
-		{
-			struct src_entry
-			{
-				u32 offset;
-				u32 ea;
-			};
-
-			static src_entry s_src_seen[512] = {};
-			static u32 s_src_count = 0;
-
-			const u8* image = static_cast<const u8*>(rsx_prog.get_data());
-			const u32 image_ea = image ? static_cast<u32>(vm::get_addr(image)) : 0;
-			bool known = !image_ea;
-
-			for (u32 i = 0; i < s_src_count && !known; ++i)
-			{
-				known = s_src_seen[i].offset == rsx_prog.offset && s_src_seen[i].ea == image_ea;
-			}
-
-			if (!known && s_src_count < 512)
-			{
-				s_src_seen[s_src_count++] = { rsx_prog.offset, image_ea };
-
-				if (std::FILE* out = std::fopen(src_path, "a"))
-				{
-					std::fprintf(out, "fixsrc fp %u ea %08x len %u quads %u\n",
-						rsx_prog.offset, image_ea, rsx_prog.ucode_length,
-						static_cast<u32>(offsets_cache.size()));
-					std::fclose(out);
-				}
-			}
-		}
-		// EXCISE-END fp-literal-fixsrc
-
-		// EXCISE-BEGIN fp-literal-reverse-variant
-		// TODO(excise): level 5; the functional oracle for the trailing literal
-		// block.  A lane whose value as the fill produced it is not a plausible
-		// float, but whose 32-bit byte reversal is, is replaced by the reversal.
-		// The test is the diagnosis: the authored lanes of the same quad (2 and
-		// 1) are plausible and are never touched, so a correct image cannot come
-		// from damaging them.  No shipping path reads the environment variable.
-		unsigned s_reversed = 0;
-
-		static const char* const mode = std::getenv("RSX_FP_LITERAL_FIX");
-
-		if (mode)
-		{
-			const bool reverse = std::strcmp(mode, "bswap32") == 0;
-			const bool halves = std::strcmp(mode, "halves") == 0;
-			// TODO(excise): level 5; the unconditional form, for the strobe
-			// oracle.  The gated form above only replaces a lane whose delivered
-			// value is not a plausible float, and `|v| > 1e6` misses the tiny
-			// values (sub-1e-6) that produce most black presents.  This form
-			// corrects the two animated lanes (0 and 2) of the trailing pair
-			// whatever their magnitude, and leaves the authored lanes (1 and 3)
-			// alone, so a lit world cannot come from damaging a correct lane.
-			const bool forced_all = std::strcmp(mode, "bswap32-all") == 0;
-			// TODO(excise): level 5; `bswap32-any` is the same functional oracle
-			// with the trailing-pair restriction removed.  A lane is reversed
-			// when it is not plausible but its byte reversal is, and its quad
-			// carries at least one plausible lane (proof the quad otherwise
-			// arrived in the fill's own `T` convention).  This reaches a stray
-			// word in a non-trailing quad - the candidate for the residual
-			// ground flicker (H7) that `bswap32-all` cannot see.
-			const bool forced_any = std::strcmp(mode, "bswap32-any") == 0;
-			const bool forced_reverse = forced_all || forced_any;
-
-			const auto plausible_lane = [](f32 v) -> bool
-			{
-				return std::isfinite(v) && (v == 0.0f || (std::abs(v) >= 1.0e-6f && std::abs(v) <= 1.0e6f));
-			};
-
-			if ((reverse || halves || forced_reverse) && offsets_cache.size() >= 2)
-			{
-				// `bswap32-all` only visits the trailing pair; `bswap32-any`
-				// visits every constant quad.
-				const usz first = forced_any ? 0 : offsets_cache.size() - 2;
-
-				for (usz i = first; i < offsets_cache.size(); ++i)
-				{
-					// TODO(excise): level 5; the world-shape guard.  The two
-					// trailing quads of every image in this family are
-					// `[W, 2.0, W, 1.0]`; the authored lanes 1 and 3 are the
-					// signature, so a program that merely happens to be long
-					// is never rewritten.  Read from the image and decode with
-					// the fill's own convention, so this does not depend on a
-					// non-temporal store being visible through a later load.
-					if (forced_all)
-					{
-						const u8* guard_data = static_cast<const u8*>(rsx_prog.get_data());
-
-						if (!guard_data || offsets_cache[i] + 16 > rsx_prog.ucode_length)
-						{
-							continue;
-						}
-
-						u32 guard_words[4] = {};
-						std::memcpy(guard_words, guard_data + offsets_cache[i], 16);
-
-						const auto as_t = [](u32 w) -> f32
-						{
-							return std::bit_cast<f32>(((w & 0x00ff00ffu) << 8) | ((w & 0xff00ff00u) >> 8));
-						};
-
-						if (as_t(guard_words[1]) != 2.0f || as_t(guard_words[3]) != 1.0f)
-						{
-							continue;
-						}
-					}
-
-					// TODO(excise): level 5; the `bswap32-any` quad guard.
-					// Reverse nothing in a quad whose lanes are all implausible
-					// under `T`: with no plausible lane there is no evidence the
-					// quad arrived in `T` at all, and a fully half-swapped quad
-					// (the census's `c2`) is a different defect.  Counting on the
-					// buffer, not the image, keeps the test independent of the
-					// patcher's store visibility.
-					u32 quad_plausible = 0;
-
-					if (forced_any)
-					{
-						for (unsigned lane = 0; lane < 4; ++lane)
-						{
-							quad_plausible += plausible_lane(buffer[i * 4 + lane]) ? 1u : 0u;
-						}
-
-						if (quad_plausible == 0)
-						{
-							continue;
-						}
-					}
-
-					for (unsigned lane = 0; lane < 4; ++lane)
-					{
-						if (forced_all && lane != 0 && lane != 2)
-						{
-							continue;
-						}
-
-						f32& slot = buffer[i * 4 + lane];
-						const u32 raw = std::bit_cast<u32>(slot);
-						const u32 alt = (halves && !forced_reverse)
-							? ((raw << 16) | (raw >> 16))
-							: std::byteswap(raw);
-						const f32 candidate = std::bit_cast<f32>(alt);
-
-						// TODO(excise): level 5; the plausibility gate.  `broken`
-						// now covers both failure classes seen on the strobe:
-						// positive/negative huge (>1e6) and tiny (<1e-6, the
-						// majority of black presents).  A value already inside
-						// the gameplay band is left alone, which is why the five
-						// accidental in-band fills are not corrupted.
-						const bool broken = !plausible_lane(slot);
-						const bool sane = plausible_lane(candidate);
-						const bool forced = forced_reverse && alt != raw && sane && broken;
-
-						if (!forced && (!broken || !sane || alt == raw))
-						{
-							continue;
-						}
-
-						// EXCISE-BEGIN fp-producer-ledger
-						// TODO(excise): level 5; register the lane the fill found
-						// out of band.  `quad_ea` is the guest image address, so
-						// the ledger seeds the quad and the origin report can
-						// search for it.
-						{
-							const u8* image = static_cast<const u8*>(rsx_prog.get_data());
-							const u32 quad_ea = image ? static_cast<u32>(vm::get_addr(image)) + offsets_cache[i] : 0;
-							const u32 guest_word = ((raw & 0x00ff00ffu) << 8) | ((raw & 0xff00ff00u) >> 8);
-							rsx::producer_ledger::note_defect(quad_ea + lane * 4, guest_word, "fill");
-						}
-						// EXCISE-END fp-producer-ledger
-
-						static const char* const path = std::getenv("RSX_FP_LITERAL_FIX_LOG");
-
-						if (path)
-						{
-							if (std::FILE* out = std::fopen(path, "a"))
-							{
-								const u8* image = static_cast<const u8*>(rsx_prog.get_data());
-								const u32 quad_ea = image ? static_cast<u32>(vm::get_addr(image)) + offsets_cache[i] : 0;
-								const u32 guest_word = ((raw & 0x00ff00ffu) << 8) | ((raw & 0xff00ff00u) >> 8);
-								std::fprintf(out, "fix fp off %u ea %08x quad %u lane %u %08x %08x g %08x %g -> %g\n",
-									rsx_prog.offset, quad_ea, static_cast<u32>(i), lane, raw, alt, guest_word,
-									static_cast<f64>(slot), static_cast<f64>(candidate));
-								std::fclose(out);
-							}
-						}
-
-						slot = candidate;
-						++s_reversed;
-					}
-				}
-			}
-		}
-		// EXCISE-END fp-literal-reverse-variant
-
-		// EXCISE-BEGIN fp-literal-stray
+		// EXCISE-BEGIN fp-literal-stray allow-control-flow: diagnostic-only range: fp-literal-stray
 		// TODO(excise): level 5; the per-lane stray census.  `bswap32-all` proved
 		// the trailing-pair literal is family-wide (F24); this asks whether the
-		// *same* byte reversal lurks in any other constant quad, which the oracle
-		// never visits and `literal watch` never reads.  A lane is a candidate
+		// *same* byte reversal lurks in any other constant quad, which the
+		// narrow correction never visits and `literal watch` never reads.  A lane is a candidate
 		// when it is implausible as the fill produced it but plausible under
 		// `bswap32`, and its quad has at least one plausible lane (so the quad
 		// otherwise arrived in the fill's `T` convention) and is not wholly
 		// implausible.  Deduplicated by fp+quad+lane+alt and capped, so a run
-		// logs each distinct stray once.  Independent of RSX_FP_LITERAL_FIX: it
-		// reads the buffer before the oracle (below) would change it.
+		// logs each distinct stray once.
 		static const char* const stray_path = std::getenv("RSX_FP_STRAY_LOG");
 
 		if (stray_path)
@@ -1046,7 +836,7 @@ namespace rsx
 		}
 		// EXCISE-END fp-literal-stray
 
-		// EXCISE-BEGIN fp-literal-fill
+		// EXCISE-BEGIN fp-literal-fill allow-control-flow: diagnostic-only range: fp-literal-fill
 		// TODO(excise): level 5; the fill itself, backend-agnostic, so the same
 		// draw can be compared across Metal, Vulkan and OpenGL.  It reports where
 		// the offsets came from, which image they were read from (hash), and the
@@ -1106,11 +896,11 @@ namespace rsx
 				// EXCISE-END fp-literal-fill-fifo
 
 				char line[1024];
-				usz used = std::snprintf(line, sizeof(line), "fill fp off %u len %u hash %016llx count %u sanitize %u img %llx fifo %u put %llx fix %u",
+				usz used = std::snprintf(line, sizeof(line), "fill fp off %u len %u hash %016llx count %u sanitize %u img %llx fifo %u put %llx",
 					rsx_prog.offset, length, static_cast<unsigned long long>(hash),
 					static_cast<u32>(offsets_cache.size()), sanitize ? 1u : 0u,
 					static_cast<unsigned long long>(reinterpret_cast<u64>(image)),
-					fifo_pos, static_cast<unsigned long long>(fifo_put), s_reversed);
+					fifo_pos, static_cast<unsigned long long>(fifo_put));
 
 				const usz first = offsets_cache.size() > 4 ? offsets_cache.size() - 4 : 0;
 

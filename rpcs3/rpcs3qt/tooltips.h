@@ -61,7 +61,6 @@ public:
 		const QString metal_diagnostics = tr("Shows the Metal diagnostics overlay and writes the once-per-second statistics line.");
 		const QString metal_capture_frame = tr("Starts a Metal GPU capture at this presented frame.\n0 disables the automatic capture; a capture can also be started with F12.");
 		const QString metal_memory_budget = tr("Caps the Metal backend's GPU memory budget in megabytes.\n0 uses the device's recommended maximum working set.");
-		const QString metal_depth_bias_scale = tr("Scales the guest depth bias and slope before it is applied to the Metal rasteriser.\n1.0 keeps the guest values unchanged.");
 		const QString metal_frames_in_flight = tr("Number of frames the Metal backend keeps in flight.\nTwo lowers latency, three gives the GPU more run-ahead.");
 		const QString vulkan_apple_driver          = tr("Selects which Vulkan driver is used on Apple Silicon.\nMoltenVK is used by default on all systems.\nKosmicKrisp can be selected on Apple Silicon running macOS 26 or newer.\nIf the selected driver is unavailable, RPCS3 falls back to the other one.");
 		const QString anti_cheat_savestates        = tr("When this mode is on, emulation exits when saving and the savestate file is concealed after its load, preventing reuse by RPCS3.\nThis mode is like hibernation of emulation: if you don't want to be able to cheat using savestates when playing the game, consider using this mode.\nDo note that the savestate file is not gone completely, just ignored by RPCS3. You can manually relaunch it if needed.");

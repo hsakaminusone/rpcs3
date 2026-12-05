@@ -24,6 +24,8 @@ namespace mtl
 		m_interpreter_instructions = {};
 		m_interpreter_textures = {};
 		m_interpreter_has_textures = {};
+		m_interpreter_depth = {};
+		m_interpreter_has_depth = {};
 	}
 
 	bool argument_binder::bind(MTL4::ArgumentTable* table, bool vertex_stage, const argument_binds& binds, bool bind_textures)
@@ -197,6 +199,24 @@ namespace mtl
 			}
 
 			m_interpreter_has_textures[stage] = true;
+
+			// The samplerless depth input is written here because `bind` skips the
+			// unit range (and with it this slot) for the interpreter.  A shader that
+			// declares it reads it for the depth-bounds test; a shader that does not
+			// is unaffected by a null or stale entry, but it is still cleared so a
+			// later draw cannot inherit this draw's mirror.
+			const bool first_depth = !m_interpreter_has_depth[stage];
+			const texture_bind& depth = binds.fragment_depth_input;
+			texture_bind& previous_depth = m_interpreter_depth[stage];
+
+			if (first_depth || depth.texture._impl != previous_depth.texture._impl)
+			{
+				table->setTexture(depth.texture, fragment_depth_input_slot);
+				changed = true;
+			}
+
+			previous_depth = depth;
+			m_interpreter_has_depth[stage] = true;
 		}
 
 		return changed;

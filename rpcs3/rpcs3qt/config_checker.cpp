@@ -172,7 +172,7 @@ bool config_checker::check_config(cfg_mode mode, QString content_or_serial, QStr
 		{
 			if (mode == cfg_mode::database_config)
 			{
-				gui_log.notice("config_checker: Applying database config: %s", custom_config_path);
+				gui_log.notice("config_checker: Applying database config");
 
 				if (!config->from_string(m_db_config))
 				{

@@ -32,6 +32,41 @@
 
 namespace mtl
 {
+	// H-7: the identity of an interpreter instruction block.  The block is copied
+	// from live guest ucode and reused for the rest of the frame, so the key must
+	// name every field the shader body reads from the block header.  The fields
+	// are compared directly instead of being XOR-folded into one word, because a
+	// folded key can cancel two distinct programs whose fields share bits.
+	struct interpreter_block_key
+	{
+		u64 ucode_hash = 0;
+		u32 ucode_length = 0;
+		u32 param0 = 0;
+		u32 param1 = 0;
+		u32 param2 = 0;
+		u32 param3 = 0;
+
+		bool operator==(const interpreter_block_key& other) const
+		{
+			return ucode_hash == other.ucode_hash && ucode_length == other.ucode_length &&
+				param0 == other.param0 && param1 == other.param1 &&
+				param2 == other.param2 && param3 == other.param3;
+		}
+	};
+
+	struct interpreter_block_key_hash
+	{
+		usz operator()(const interpreter_block_key& key) const
+		{
+			u64 h = key.ucode_hash ^ (static_cast<u64>(key.ucode_length) * 0x9e3779b97f4a7c15ull);
+			h ^= static_cast<u64>(key.param0) * 0xbf58476d1ce4e5b9ull;
+			h ^= static_cast<u64>(key.param1) * 0x94d049bb133111ebull;
+			h ^= static_cast<u64>(key.param2) * 0xd6e8feb86659fd93ull;
+			h ^= static_cast<u64>(key.param3) * 0xa0761d6478bd642full;
+			return static_cast<usz>(h ^ (h >> 32));
+		}
+	};
+
 	// The backend objects of one renderer instance.  They are built in
 	// on_init_thread and torn down in on_exit, in reverse order.
 	// R6: the present thread's backend objects.  The output path encodes the
@@ -209,16 +244,16 @@ namespace mtl
 		u32 interpreter_texture_count = 0;
 		MTL::GPUAddress interpreter_vertex_instructions = 0;
 		MTL::GPUAddress interpreter_fragment_instructions = 0;
-		u64 interpreter_vertex_key = 0;
-		u64 interpreter_fragment_key = 0;
+		interpreter_block_key interpreter_vertex_key;
+		interpreter_block_key interpreter_fragment_key;
 		MTL::GPUAddress interpreter_vertex_address = 0;
 		MTL::GPUAddress interpreter_fragment_address = 0;
 		argument_binder interpreter_binder;
 
 		// The instruction blocks already uploaded in this frame, by program key.
 		// The ring is per slot and reset at begin_frame, so the map is per frame.
-		std::unordered_map<u64, MTL::GPUAddress> interpreter_vertex_blocks;
-		std::unordered_map<u64, MTL::GPUAddress> interpreter_fragment_blocks;
+		std::unordered_map<interpreter_block_key, MTL::GPUAddress, interpreter_block_key_hash> interpreter_vertex_blocks;
+		std::unordered_map<interpreter_block_key, MTL::GPUAddress, interpreter_block_key_hash> interpreter_fragment_blocks;
 
 		// The resolved texture units of the open clause.  The unit resolution runs
 		// once per clause in end() and the subdraws only re-bind it, because a

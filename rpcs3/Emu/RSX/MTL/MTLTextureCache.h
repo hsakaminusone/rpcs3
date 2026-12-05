@@ -289,10 +289,30 @@ namespace mtl
 			}
 			// EXCISE-END surface-diag
 
-			if (!is_locked() && !m_staging && vram_texture == nullptr && !managed_texture)
+			if (!is_locked() && !m_staging && vram_texture == nullptr && !managed_texture &&
+				!m_readback_cmd && m_readback_encode == readback_encode::none)
 			{
 				return;
 			}
+
+			// P-3: a deferred read-back may still be in flight into m_staging or
+			// m_readback_plane, and the section is being discarded.  Drop the
+			// transform and release both buffers; their handles defer the actual
+			// release until the ring is idle, so the copy still has valid memory.
+			// Clearing the encode is essential: the section object is reused
+			// (texture_cache.h:1985-2005, texture_cache.h:1398), and a stale
+			// encode would later run apply_deferred_encode() against the staging
+			// this destroy just freed.
+			if (m_readback_cmd || m_readback_encode != readback_encode::none)
+			{
+				m_readback_cmd = nullptr;
+				m_readback_value = 0;
+				m_readback_encode = readback_encode::none;
+				m_readback_plane.reset();
+				m_readback_plane_capacity = 0;
+			}
+
+			m_deferred_swap_element = 0;
 
 			m_staging.reset();
 			managed_texture.reset();

@@ -837,8 +837,8 @@ namespace mtl
 		m_frame_resources->binder_generation = m_frame_resources->recorder.table_generation();
 		m_frame_resources->interpreter.begin_frame();
 		m_frame_resources->interpreter_active = false;
-		m_frame_resources->interpreter_vertex_key = 0;
-		m_frame_resources->interpreter_fragment_key = 0;
+		m_frame_resources->interpreter_vertex_key = {};
+		m_frame_resources->interpreter_fragment_key = {};
 		m_frame_resources->interpreter_vertex_address = 0;
 		m_frame_resources->interpreter_fragment_address = 0;
 		m_frame_resources->interpreter_vertex_blocks.clear();

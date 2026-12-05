@@ -2,6 +2,7 @@
 
 #include "Emu/RSX/MTL/MTLBarrier.h"
 #include "Emu/RSX/MTL/MTLPassScheduler.h"
+#include "Emu/RSX/MTL/MTLTimeline.h"
 
 // The Metal 4 pass scheduler: the hazard optimiser.
 //
@@ -2403,6 +2404,150 @@ TEST(MTLSchedulerDegenerate, InterleavedWritesAndReadsAcrossRangesNoPhantoms)
 	scheduler.note_read(resource(0x1000), range(0x10000u, 0x1000u), kF);
 
 	expect_eq_queued(scheduler, 1u);
+}
+
+// =============================================================================
+// The completion timeline
+//
+// The policy is pure: the event and the clock are injected, so every path the
+// recorder takes -- already signalled, lost, timed out, or woken by a commit --
+// is exercised without a device.
+// =============================================================================
+
+TEST(MTLTimeline, WaitReturnsAtOnceWhenTheValueIsAlreadySignalled)
+{
+	u64 signaled = 10;
+	u32 waits = 0;
+
+	const mtl::wait_backend backend
+	{
+		[&] { return signaled; },
+		[&](u64, u64) { ++waits; },
+		[] { return false; },
+		[] { return std::chrono::steady_clock::time_point{}; },
+	};
+
+	EXPECT_EQ(mtl::wait_for_value(backend, 10, 10), mtl::wait_status::signaled);
+	EXPECT_EQ(waits, 0u);
+}
+
+TEST(MTLTimeline, WaitStopsAsSoonAsTheDeviceIsLost)
+{
+	u64 signaled = 0;
+	u32 waits = 0;
+
+	const mtl::wait_backend backend
+	{
+		[&] { return signaled; },
+		[&](u64, u64) { ++waits; },
+		[] { return true; },
+		[] { return std::chrono::steady_clock::time_point{}; },
+	};
+
+	EXPECT_EQ(mtl::wait_for_value(backend, 5, 10), mtl::wait_status::lost);
+	EXPECT_EQ(waits, 0u);
+}
+
+TEST(MTLTimeline, WaitTimesOutAtTheBoundedDeadline)
+{
+	u64 signaled = 0;
+	u32 waits = 0;
+	auto now = std::chrono::steady_clock::time_point{};
+
+	const mtl::wait_backend backend
+	{
+		[&] { return signaled; },
+		[&](u64, u64 timeout_ms) { ++waits; now += std::chrono::milliseconds(timeout_ms); },
+		[] { return false; },
+		[&] { return now; },
+	};
+
+	EXPECT_EQ(mtl::wait_for_value(backend, 5, 1), mtl::wait_status::timeout);
+	EXPECT_GT(waits, 0u);
+}
+
+TEST(MTLTimeline, WaitReturnsWhenTheCommitSignalsDuringTheWait)
+{
+	u64 signaled = 0;
+	u32 waits = 0;
+
+	const mtl::wait_backend backend
+	{
+		[&] { return signaled; },
+		[&](u64 target, u64) { ++waits; signaled = target; },
+		[] { return false; },
+		[] { return std::chrono::steady_clock::time_point{}; },
+	};
+
+	EXPECT_EQ(mtl::wait_for_value(backend, 7, 10), mtl::wait_status::signaled);
+	EXPECT_EQ(waits, 1u);
+}
+
+TEST(MTLTimeline, DependencyAlreadyReachedRunsInline)
+{
+	mtl::dependency_timeline timeline;
+	timeline.advance(8);
+
+	u32 runs = 0;
+	timeline.request(8, [&] { ++runs; });
+
+	EXPECT_EQ(runs, 1u);
+	EXPECT_FALSE(timeline.pending());
+}
+
+TEST(MTLTimeline, DependencyRunsWhenTheTimelineReachesIt)
+{
+	mtl::dependency_timeline timeline;
+	std::vector<u64> order;
+
+	timeline.request(3, [&] { order.push_back(3); });
+	timeline.request(5, [&] { order.push_back(5); });
+	EXPECT_TRUE(timeline.pending());
+	EXPECT_EQ(timeline.next_value(), 3u);
+
+	timeline.advance(3);
+	EXPECT_EQ(order, std::vector<u64>{3});
+	EXPECT_EQ(timeline.next_value(), 5u);
+
+	timeline.advance(5);
+	EXPECT_EQ(order, (std::vector<u64>{3, 5}));
+	EXPECT_FALSE(timeline.pending());
+}
+
+TEST(MTLTimeline, CommitIsNeededOnlyBeyondTheOpenValue)
+{
+	mtl::dependency_timeline timeline;
+	timeline.request(4);
+
+	// The open commit will signal 4, so it makes the dependency reachable.
+	EXPECT_FALSE(timeline.commit_needed(4));
+	// The open commit signals 3, so the dependency needs one more.
+	EXPECT_TRUE(timeline.commit_needed(3));
+}
+
+TEST(MTLTimeline, ClearDropsDependenciesWithoutRunningThem)
+{
+	mtl::dependency_timeline timeline;
+	u32 runs = 0;
+
+	timeline.request(9, [&] { ++runs; });
+	timeline.clear();
+
+	EXPECT_FALSE(timeline.pending());
+	EXPECT_EQ(runs, 0u);
+
+	// A stale advance after the clear must not resurrect anything.
+	timeline.advance(9);
+	EXPECT_EQ(runs, 0u);
+}
+
+TEST(MTLTimeline, StaleAdvanceDoesNotMoveTheTimelineBackwards)
+{
+	mtl::dependency_timeline timeline;
+	timeline.advance(6);
+	timeline.advance(2);
+
+	EXPECT_EQ(timeline.signaled(), 6u);
 }
 
 #endif // RSX_ENABLE_METAL4

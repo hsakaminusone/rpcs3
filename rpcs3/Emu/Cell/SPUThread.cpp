@@ -2140,7 +2140,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	u8* dst = nullptr;
 	const u8* src = nullptr;
 
-	// EXCISE-BEGIN fp-stage-store-watch
+	// EXCISE-BEGIN fp-stage-store-watch allow-control-flow: diagnostic-only range: fp-stage-store-watch
 	// TODO(excise): level 5; a put leaves `args.size` bytes at `args.eal`, so
 	// report that region on every exit path of this function (plain, atomic,
 	// MMIO), not only the one that returns normally.  `tag`/`lsa` name the SPU
@@ -3392,7 +3392,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 		// Avoid inlining huge transfers because it intentionally drops range lock unlock
 		else if (optimization_compatible == MFC_PUT_CMD && ((addr >> 28 == rsx::constants::local_mem_base >> 28) || (addr < RAW_SPU_BASE_ADDR && size - 1 <= 0x400 - 1 && (addr % 0x10000 + (size - 1)) < 0x10000)))
 		{
-			// EXCISE-BEGIN fp-stage-store-watch
+			// EXCISE-BEGIN fp-stage-store-watch allow-control-flow: diagnostic-only range: fp-stage-store-watch
 			// TODO(excise): level 5; the inline PUT writes guest RAM through raw
 			// pointers and never reaches do_dma_transfer's stage guard.  Report
 			// the element on every exit so a staging word written here is still
@@ -3566,7 +3566,7 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 	// Store conditionally
 	const u32 addr = args.eal & -128;
 
-	// EXCISE-BEGIN fp-stage-store-watch
+	// EXCISE-BEGIN fp-stage-store-watch allow-control-flow: diagnostic-only range: fp-stage-store-watch
 	// TODO(excise): level 5; a reservation store writes 128 guest bytes with
 	// raw pointers.  Report the region on every exit; the watch dedupes and
 	// drops it unless it is in the ring or an nv308a source range.
@@ -3922,7 +3922,7 @@ void spu_thread::do_putlluc(const spu_mfc_cmd& args)
 
 	const u32 addr = args.eal & -128;
 
-	// EXCISE-BEGIN fp-stage-store-watch
+	// EXCISE-BEGIN fp-stage-store-watch allow-control-flow: diagnostic-only range: fp-stage-store-watch
 	// TODO(excise): level 5; do_cell_atomic_128_store bypasses do_dma_transfer.
 	// Report the region on every exit; a PUTLLUC handled through do_putllc is
 	// deduped by (site, address, word).

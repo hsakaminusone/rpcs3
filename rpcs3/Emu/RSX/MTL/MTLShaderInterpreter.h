@@ -76,15 +76,28 @@ namespace mtl
 	// What the shader source is keyed by.  The options are the shared
 	// program_common::interpreter::compiler_option bits; output_count trims the
 	// ocol declarations (R7).
+	// Metal-only fragment controls the shared body performs itself because the
+	// pipeline has no field for them (MTLFragmentProgram.cpp has the compiled
+	// path's copy of the same work).  They are not part of the shared compiler
+	// options because every option bit there is enumerated into variants by
+	// ShaderInterpreter.cpp; these are per-draw controls keyed beside the options.
+	enum interpreter_fragment_control : u32
+	{
+		interpreter_depth_bounds = (1u << 0),
+		interpreter_sample_mask = (1u << 1),
+	};
+
 	struct interpreter_fragment_key
 	{
 		u64 options = 0;
 		u32 output_count = 1;
+		u32 controls = 0;
 		interpreter_texture_mapping mapping;
 
 		bool operator==(const interpreter_fragment_key& other) const
 		{
-			return options == other.options && output_count == other.output_count && mapping == other.mapping;
+			return options == other.options && output_count == other.output_count &&
+				controls == other.controls && mapping == other.mapping;
 		}
 	};
 
@@ -101,12 +114,13 @@ namespace mtl
 		u64 vertex_options = 0;
 		u64 fragment_options = 0;
 		u32 output_count = 1;
+		u32 controls = 0;
 		interpreter_texture_mapping mapping;
 
 		bool operator==(const interpreter_request& other) const
 		{
 			return vertex_options == other.vertex_options && fragment_options == other.fragment_options &&
-				output_count == other.output_count && mapping == other.mapping;
+				output_count == other.output_count && controls == other.controls && mapping == other.mapping;
 		}
 	};
 

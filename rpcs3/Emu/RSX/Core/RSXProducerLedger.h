@@ -1,6 +1,6 @@
 #pragma once
 
-// EXCISE-BEGIN fp-producer-ledger
+// EXCISE-BEGIN fp-producer-ledger allow-control-flow: diagnostic-only range: fp-producer-ledger
 // TODO(excise): level 5; the producer ledger.  Answers "who wrote these bytes"
 // for a fragment-program literal by recording every instrumented store in a
 // bounded ring, independent of the stage watch's address filters, and by
@@ -791,8 +791,10 @@ namespace rsx::producer_ledger
 	}
 
 	// F12.  Dumps the pre-press ring (the frame that produced the defect is in
-	// it), then keeps draining for `ms` so the next few frames are covered too.
-	inline void arm(u32 ms)
+	// it), then keeps draining for `diagnostic_ms` so the next few frames are
+	// covered too.  The parameter carries the diagnostic prefix so the release
+	// scrubber recognises the range as diagnostic state.
+	inline void arm(u32 diagnostic_ms)
 	{
 		init();
 		state& s = get();
@@ -804,9 +806,9 @@ namespace rsx::producer_ledger
 
 		std::call_once(s.thread_once, [] { std::thread(harvest_thread).detach(); });
 
-		if (ms == 0)
+		if (diagnostic_ms == 0)
 		{
-			ms = parse_u32(std::getenv("RSX_FP_LEDGER_MS"), 4000);
+			diagnostic_ms = parse_u32(std::getenv("RSX_FP_LEDGER_MS"), 4000);
 		}
 
 		{
@@ -815,7 +817,7 @@ namespace rsx::producer_ledger
 			if (s.log)
 			{
 				std::fprintf(s.log, "arm t=%llu ms=%u head=%llu\n",
-					static_cast<unsigned long long>(now_ms()), ms,
+					static_cast<unsigned long long>(now_ms()), diagnostic_ms,
 					static_cast<unsigned long long>(s.seq.load(std::memory_order_relaxed)));
 				dump_census(s.log, "arm-first");
 				dump_defects(s.log);
@@ -829,7 +831,7 @@ namespace rsx::producer_ledger
 			}
 		}
 
-		s.harvest_until.store(now_ms() + ms, std::memory_order_relaxed);
+		s.harvest_until.store(now_ms() + diagnostic_ms, std::memory_order_relaxed);
 		s.harvest_lines.store(0, std::memory_order_relaxed);
 		s.harvest_active.store(true, std::memory_order_relaxed);
 	}

@@ -692,7 +692,35 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
 
 ---
 
-## 13. References
+## 13. Implementation status (this branch)
+
+- **§7.2 synchronization model — the CPU-visible wait and the label dependency
+  now have one home.** `MTLTimeline.h` holds the single bounded completion wait
+  (`wait_for_value`, with the shared event and the clock injected) and a
+  `(value, callback)` dependency queue. `command_recorder::await_value` no
+  longer owns a spin/deadline loop, and the deferred-label flag is a dependency
+  on the value the boundary commit will signal. The policy is exercised by
+  `test_rsx_metal4_scheduler.cpp` without a device.
+- **Interpreter depth-bounds and sample-mask parity.** The compiled and
+  interpreted fragment paths share the Metal-only `MTL_DEPTH_BOUNDS` /
+  `MTL_SAMPLE_MASK` controls; the draw binds the samplerless depth mirror at
+  `fragment_depth_input_slot`. Unit tests cover the emitted defines and the MSL
+  translation.
+- **Release scrub.** The three NEEDS-REVIEW ranges were the producer-ledger
+  flags and the per-commit heaviest-draw field, all diagnostic state; the
+  scrubber's allowlist now names them (selftest green, `check` clean).
+- **Config audit.** The dead per-game Metal keys (`Conservative Metal Barriers`,
+  `Metal Depth Bias Scale`, `Metal Interpreter Mode`, `Metal Present Thread`)
+  were removed from the live BLUS30443 config; the config-checker log no longer
+  dereferences an unset path; and the settings dialog no longer references the
+  removed Metal group boxes.
+- **Still open (§7.1, §7.3–§7.8).** The draw-pipeline split, the device-loss
+  state machine, per-entry resource fences, bindless argument buffers and the
+  comment-hygiene pass remain the incremental, high-risk work described in §7.
+
+---
+
+## 14. References
 
 **Apple**
 - [Understanding the Metal 4 core API](https://developer.apple.com/documentation/metal/understanding-the-metal-4-core-api)

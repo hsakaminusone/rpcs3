@@ -227,6 +227,12 @@ namespace mtl
 		std::array<MTL::GPUAddress, 2> m_interpreter_instructions{};
 		std::array<std::array<texture_bind, 16>, 2> m_interpreter_textures{};
 		std::array<bool, 2> m_interpreter_has_textures{};
+		// The samplerless depth input at fragment_depth_input_slot.  The regular
+		// binder writes it only when it binds the unit range, which the interpreter
+		// suppresses (its compact arrays own that range), so the interpreter keeps
+		// its own record.
+		std::array<texture_bind, 2> m_interpreter_depth{};
+		std::array<bool, 2> m_interpreter_has_depth{};
 	};
 }
 

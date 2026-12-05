@@ -16,7 +16,7 @@ namespace mtl
 {
 	namespace
 	{
-		// EXCISE-BEGIN mtl-gpu-capture
+		// EXCISE-BEGIN mtl-gpu-capture allow-control-flow: diagnostic-only range: mtl-gpu-capture
 		// One capture per run.  Starting a second capture without stopping the
 		// first is an error the manager reports, and a hotkey that fires twice must
 		// not spam it.

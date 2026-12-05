@@ -1073,22 +1073,27 @@ void main()
 #endif
 
 #ifdef MTL_RASTERISER_STATE
-	// Metal has no depth-bounds or sample-mask pipeline state, so the draw appends
-	// both beside the stipple pattern (MTLConstants.h).  The captured bounds are
-	// [0, 1] whenever the guest bounds test is off, so the compare always passes
-	// then and no enable flag is needed.
+	// Metal has no depth-bounds or sample-mask pipeline field, so the draw appends
+	// both beside the stipple pattern (MTLConstants.h).  Only the test this draw
+	// needs is emitted: a `discard` or a [[sample_mask]] write disables
+	// hidden-surface removal and early-Z on Apple's TBDR GPUs, so an interpreter
+	// draw with neither must not carry either.
 	{
 		uvec4 mtl_rasteriser_state = stipple_pattern[_fs_stipple_pattern_array_offset + MTL_RASTERISER_STATE_BLOCK];
-		float mtl_rasteriser_depth = gl_FragCoord.z;
-#ifdef WITH_DEPTH_EXPORT
-		mtl_rasteriser_depth = regs32[1].z;
-#endif
+#ifdef MTL_DEPTH_BOUNDS
+		// M-12: compare the depth stored at this fragment's coordinates, not the
+		// fragment's own depth.  The draw copies the surface to the samplerless
+		// mirror this shader reads (frame.depth_input).
+		const float mtl_rasteriser_depth = texelFetch(frag_depth, ivec2(gl_FragCoord.xy), 0).r;
 		if (mtl_rasteriser_depth < uintBitsToFloat(mtl_rasteriser_state.x) ||
 			mtl_rasteriser_depth > uintBitsToFloat(mtl_rasteriser_state.y))
 		{
 			discard;
 		}
+#endif
+#ifdef MTL_SAMPLE_MASK
 		gl_SampleMask[0] = int(mtl_rasteriser_state.z);
+#endif
 	}
 #endif
 

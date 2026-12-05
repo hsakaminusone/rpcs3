@@ -9,6 +9,7 @@
 #include "MTLArgumentBinds.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
 #include "MTLPassGraph.h"
+#include "MTLTimeline.h"
 
 #include <array>
 #include <atomic>
@@ -240,11 +241,19 @@ namespace mtl
 		// `label_commit_due` against its deadline for a parked FIFO.
 		void request_label_commit()
 		{
-			m_label_commit_due = true;
+			// A release is a dependency on the value the open commit will
+			// signal.  The boundary commit clears the queue, exactly as the old
+			// boolean was cleared; the queue is what the local-task deadline
+			// and the acquire path ask.  Idempotent: several releases before a
+			// commit share the one dependency.
+			if (!m_label_dependencies.pending())
+			{
+				m_label_dependencies.request(open_commit_value());
+			}
 		}
 		bool label_commit_due() const
 		{
-			return m_label_commit_due;
+			return m_label_dependencies.pending();
 		}
 
 		// Submit the frame's recorded work so the pending label writes become
@@ -402,7 +411,7 @@ namespace mtl
 		// this instead of the pointer.
 		u32 encoder_generation() const { return m_encoder_generation; }
 
-		// EXCISE-BEGIN encoder-provenance
+		// EXCISE-BEGIN encoder-provenance allow-control-flow: diagnostic-only range: encoder-provenance
 		// TODO(excise): level 1; the encoder state machine's transitions.  A fault
 		// inside the driver on setArgumentTable is an encoder that was already
 		// ended, so a caller compares the stamp it captured with this one and, on a
@@ -501,7 +510,7 @@ namespace mtl
 		void set_debug_name(const char* name) { m_debug_name = name; }
 		// EXCISE-END fault-witness
 
-		// EXCISE-BEGIN encoder-watch
+		// EXCISE-BEGIN encoder-watch allow-control-flow: diagnostic-only range: encoder-watch
 		// TODO(excise): level 1; the encoder the draw is encoding into.  If the
 		// recorder closes it while the draw still holds it, that close *is* the
 		// defect, so the trap takes the stack at the close rather than inferring it
@@ -811,8 +820,9 @@ namespace mtl
 		std::array<u32, label_staging_capacity> m_pending_labels{};
 		u32 m_pending_count = 0;
 		// A back-end release asked for the labels to be committed at the next pass
-		// boundary instead of splitting the open pass (A2).
-		bool m_label_commit_due = false;
+		// boundary instead of splitting the open pass (A2).  The dependency is
+		// the value that commit will signal; the boundary commit clears it.
+		dependency_timeline m_label_dependencies;
 		// EXCISE-BEGIN label-verify
 		// TODO(excise): level 2; the last GPU label write, verified after feedback.
 		u32 m_diag_label_address = 0;

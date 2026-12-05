@@ -82,15 +82,6 @@
  *                           (`fill-world`).  Each nv308a record carries the FIFO
  *                           cursor/PUT, the span address, both byte-order
  *                           readings, and a guest-memory comparison (`same=`).
- *   RSX_FP_LITERAL_FIX      the functional oracle.  `bswap32` reverses any lane
- *                           whose delivered value is implausible; `halves`
- *                           swaps the 16-bit halves; `bswap32-all` restricts to
- *                           lanes 0/2 of the two trailing quads of a
- *                           `[W,2,W,1]` image and reverses both the huge and
- *                           the tiny values, leaving the authored lanes and any
- *                           already-plausible value untouched.
- *   RSX_FP_LITERAL_FIX_LOG  one line per corrected lane.
- *
  * With the level at 5 a per-address upload/sample census is kept for the whole
  * run and printed when a capture window closes (the Metal 4: census lines, plus
  * the Metal 4: census never-uploaded lines for allocations sampled with zero

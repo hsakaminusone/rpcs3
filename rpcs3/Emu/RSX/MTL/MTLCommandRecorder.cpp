@@ -42,7 +42,7 @@ namespace mtl
 	}
 #endif // MTL_DIAGNOSTICS
 
-	// EXCISE-BEGIN fault-witness-peers
+	// EXCISE-BEGIN fault-witness-peers allow-control-flow: diagnostic-only range: fault-witness-peers
 	// TODO(excise): level 2; the live recorders, so a loss reported by one queue
 	// can dump the work held by another.  Registration happens after a recorder's
 	// Metal objects exist and removal before they are released; a dump holds this
@@ -1680,7 +1680,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return true;
 	}
 
-	// EXCISE-BEGIN encoder-provenance-impl
+	// EXCISE-BEGIN encoder-provenance-impl allow-control-flow: diagnostic-only range: encoder-provenance-impl
 	// TODO(excise): level 1; see encoder_stamp().
 	const char* command_recorder::encoder_event_name(encoder_event event)
 	{
@@ -1737,7 +1737,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	}
 	// EXCISE-END encoder-provenance-impl
 
-	// EXCISE-BEGIN fault-witness-impl
+	// EXCISE-BEGIN fault-witness-impl allow-control-flow: diagnostic-only range: fault-witness-impl
 	// TODO(excise): level 2; see note_fault_draw().  A GPU fault is delivered on
 	// the feedback thread after the failing commit has been submitted, so the
 	// RSX thread's "last draw" is unrelated work.  The witness is stamped with the
@@ -2074,7 +2074,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	}
 	// EXCISE-END fault-witness-impl
 
-	// EXCISE-BEGIN encoder-watch-impl
+	// EXCISE-BEGIN encoder-watch-impl allow-control-flow: diagnostic-only range: encoder-watch-impl
 	// TODO(excise): level 1; see watch_encoder().
 	void command_recorder::watch_encoder(MTL4::CommandEncoder* encoder, u64 draw)
 	{
@@ -2238,54 +2238,47 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		// The wait is bounded, because a signal that never arrives must not stop
-		// the RSX thread (VKPresent.cpp:250 bounds the same wait with
-		// FRAME_PRESENT_TIMEOUT).  A commit finishes in microseconds to
-		// milliseconds, so a short pause spin covers the common case and lets the
-		// thread sleep only when the GPU is genuinely behind.  The clock is read
-		// on the sleep path only, so the spin costs nothing but the event read.
+		// the RSX thread.  The policy -- loss check, deadline, and the sliced
+		// event wait -- is the shared timeline's, so there is one place to
+		// reason about it and the same rules serve every caller.
 		// R7: the only place the RSX thread waits on the GPU, so the wait count and
 		// the time spent here are the submission cost a profile should show.
 		stats& counters = stats::get();
 		counters.gpu_waits.fetch_add(1, std::memory_order_relaxed);
 		const auto wait_start = std::chrono::steady_clock::now();
-		const auto deadline = wait_start + std::chrono::seconds(std::max<u32>(timeout_seconds, 1u));
-		u32 spins = 0;
 
-		while (m_completion_event->signaledValue() < value)
+		const wait_backend backend
 		{
-			if (++spins < 256)
-			{
-				utils::pause();
-				continue;
-			}
+			[this] { return static_cast<u64>(m_completion_event->signaledValue()); },
+			[this](u64 target, u64 timeout_ms) { m_completion_event->waitUntilSignaledValue(target, timeout_ms); },
+			[this] { return m_lost && m_lost->load(std::memory_order_acquire); },
+			[] { return std::chrono::steady_clock::now(); },
+		};
 
+		switch (wait_for_value(backend, value, timeout_seconds))
+		{
+		case wait_status::signaled:
+			break;
+		case wait_status::lost:
 			// The present queue or the driver can declare the loss while this
 			// recorder is the one holding the scene work.  A dead timeline will
 			// never signal, so stop the doomed wait.  This is production behaviour,
 			// not diagnostics: a release build must not wait the full timeout for a
 			// value that can never arrive.
-			if (m_lost && m_lost->load(std::memory_order_acquire))
-			{
-				rsx_log.error("Metal 4: %s wait stopped at value %llu (event %llu): the device is lost",
-					what, static_cast<unsigned long long>(value),
-					static_cast<unsigned long long>(m_completion_event->signaledValue()));
-				// EXCISE-BEGIN fault-witness-wait-dump
-				dump_hang_witness(what);
-				// EXCISE-END fault-witness-wait-dump
-				return false;
-			}
-
-			if (std::chrono::steady_clock::now() >= deadline)
-			{
-				rsx_log.error("Metal 4: %s waited %u s for completion value %llu, the event is at %llu",
-					what, std::max<u32>(timeout_seconds, 1u), value, m_completion_event->signaledValue());
-				// EXCISE-BEGIN fault-witness-wait-timeout
-				dump_hang_witness(what);
-				// EXCISE-END fault-witness-wait-timeout
-				return false;
-			}
-
-			std::this_thread::sleep_for(std::chrono::microseconds(50));
+			rsx_log.error("Metal 4: %s wait stopped at value %llu (event %llu): the device is lost",
+				what, static_cast<unsigned long long>(value),
+				static_cast<unsigned long long>(m_completion_event->signaledValue()));
+			// EXCISE-BEGIN fault-witness-wait-dump
+			dump_hang_witness(what);
+			// EXCISE-END fault-witness-wait-dump
+			return false;
+		case wait_status::timeout:
+			rsx_log.error("Metal 4: %s waited %u s for completion value %llu, the event is at %llu",
+				what, std::max<u32>(timeout_seconds, 1u), value, m_completion_event->signaledValue());
+			// EXCISE-BEGIN fault-witness-wait-timeout
+			dump_hang_witness(what);
+			// EXCISE-END fault-witness-wait-timeout
+			return false;
 		}
 
 		counters.wait_microseconds.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2711,7 +2704,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 	}
 
-	// EXCISE-BEGIN submit-watchdog-impl
+	// EXCISE-BEGIN submit-watchdog-impl allow-control-flow: diagnostic-only range: submit-watchdog-impl
 	void command_recorder::check_submit_watchdog()
 	{
 		// M-17: a diagnostic may not change the path it measures, so this is a
@@ -2888,7 +2881,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		frame_slot& slot = m_slots[m_slot];
 
 		// Whatever the caller deferred is carried by this commit.
-		m_label_commit_due = false;
+		m_label_dependencies.clear();
 
 		// A label recorded after the last pass belongs to this commit, and a copy
 		// opened for it must be closed before the buffer ends.
@@ -3166,7 +3159,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// A back-end release asked for its label at the next boundary instead of
 		// splitting the pass it arrived in (A2).  The pass is closed now, so this
 		// commit costs nothing extra.
-		if (m_label_commit_due)
+		if (m_label_dependencies.pending())
 		{
 			commit_open_buffer("label boundary");
 		}

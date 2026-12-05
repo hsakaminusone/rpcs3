@@ -1522,22 +1522,13 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 	SubscribeTooltip(ui->metalMemoryBudget, tooltips.settings.metal_memory_budget);
 	m_emu_settings->EnhanceSpinBox(ui->metalCaptureFrame, emu_settings_type::MetalCaptureFrame);
 	SubscribeTooltip(ui->metalCaptureFrame, tooltips.settings.metal_capture_frame);
-	m_emu_settings->EnhanceDoubleSpinBox(ui->metalDepthBiasScale, emu_settings_type::MetalDepthBiasScale);
-	// The useful range of a depth-bias multiplier is fine-grained; a 1.0 step over
-	// 0-16 could not express the default value's neighbours (R3-27).
-	ui->metalDepthBiasScale->setSingleStep(0.05);
-	SubscribeTooltip(ui->metalDepthBiasScale, tooltips.settings.metal_depth_bias_scale);
 #ifndef __APPLE__
 	ui->disableMslFastMath->setVisible(false);
 	ui->metalInvariance->setVisible(false);
 	ui->metalMathModeGroup->setVisible(false);
-	ui->metalInterpreterGroup->setVisible(false);
 	ui->metalPipelineGroup->setVisible(false);
-	ui->metalBarriersGroup->setVisible(false);
-	ui->metalPresentGroup->setVisible(false);
 	ui->metalFramesInFlightGroup->setVisible(false);
 	ui->metalMemoryBudgetGroup->setVisible(false);
-	ui->metalDepthBiasGroup->setVisible(false);
 	ui->metalDiagnosticsGroup->setVisible(false);
 	ui->metalCaptureGroup->setVisible(false);
 #endif
