@@ -743,15 +743,16 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
 - **B-13 remains a live-capture item, not a code gap.** The per-frame
   RSX-thread fault has no static reader; the log is at `trace`, and finding the
   access needs one bounded run with the surface/texture lookup trace.
-- **§7.1 draw-pipeline split — the resolve stage is extracted.** `MTLDrawStages.h`
-  turns the clause's primitive and range shape into the host topology, the encode
-  mode (`single` / `instanced` / per-subrange) and the clamped host index count.
-  `emit_geometry` now encodes from that plan instead of deciding inline, so the
-  visitor and the draw share one flat-rotation rule. The stage touches no device,
-  recorder or ring, and `test_rsx_metal4_draw_stages.cpp` pins it with 12 tests.
-  The remaining stages (upload/stage, bind, encode) still live in the existing
-  pre-pass, binder and encode, and the long functions in §7.1's list are still to
-  be cut down.
+- **§7.1 draw-pipeline split — the resolve and staging decisions are pure.**
+  `MTLDrawStages.h` turns the clause's primitive and range shape into the host
+  topology, the encode mode (`single` / `instanced` / per-subrange), the clamped
+  host index count and the vertex upload window (`[min, max]` plus the guest base
+  rule). `emit_geometry` now encodes from that plan and stages from that window
+  instead of deciding inline, so the visitor and the draw share one flat-rotation
+  rule. The stage touches no device, recorder or ring, and
+  `test_rsx_metal4_draw_stages.cpp` pins it with 16 tests. The remaining stages
+  (ring upload, bind, encode) still live in the existing pre-pass, binder and
+  encode, and the long functions in §7.1's list are still to be cut down.
 - **§7.3 device-loss lifecycle — the state machine is explicit.** `MTLDeviceLifecycle.h`
   records `running → lost → draining → replaced` with edge-triggered loss
   reporting, a single drain owner, and replacement only after a drain that

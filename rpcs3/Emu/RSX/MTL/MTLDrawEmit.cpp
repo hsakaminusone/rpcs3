@@ -1227,17 +1227,14 @@ namespace mtl
 		}
 
 		// The vertex upload.  The stream rings are bound once per frame, so only
-		// the ring offsets travel per draw (HLD-05 §3.5).
-		const u32 vertex_count = (input.max_index - input.min_index) + 1;
-		u32 vertex_base = input.min_index;
-
-		// A converted strip already baked the base into every index, so its
-		// minimum is the guest vertex the upload starts at; adding the base
-		// again would move the window off the data (R3-17).
-		if (input.index_rebase && !input.converted_to_list)
-		{
-			vertex_base = rsx::get_index_from_base(vertex_base, m_ctx->register_state->vertex_data_base_index());
-		}
+		// the ring offsets travel per draw (HLD-05 §3.5).  The window is the
+		// resolve stage's pure decision (MTLDrawStages.h); the ring allocation
+		// below is the only device-facing part.
+		const draw::window window = draw::stage_window({
+			input.min_index, input.max_index, input.index_rebase, input.converted_to_list,
+			m_ctx->register_state->vertex_data_base_index() });
+		const u32 vertex_count = window.count;
+		const u32 vertex_base = window.base;
 
 		const std::pair<u32, u32> required = RSX(m_ctx)->GRAPH_frontend().calculate_memory_requirements(
 			frame.vertex_layout, vertex_base, vertex_count);

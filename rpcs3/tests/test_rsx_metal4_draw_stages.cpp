@@ -11,8 +11,9 @@
 // The draw path's resolve stage (review VI section 7.1).
 //
 // These tests pin the decisions that used to sit inline in emit_geometry: the
-// host topology, the encode mode, and the subrange clamp.  They are pure, so no
-// MTL::Device is opened and the file is compiled only on the Metal 4 backend.
+// host topology, the encode mode, the subrange clamp and the vertex upload
+// window.  They are pure, so no MTL::Device is opened and the file is compiled
+// only on the Metal 4 backend.
 
 namespace
 {
@@ -124,6 +125,61 @@ TEST(MTLDrawStages, ClampHandlesALineLoopExpansion)
 {
 	// A line loop of four indices expands to five host indices.
 	EXPECT_EQ(mtl::draw::clamped_index_count(rsx::primitive_type::line_loop, 4, 64, 0, 4), 5u);
+}
+
+TEST(MTLDrawStages, WindowCoversTheGuestIndexSpan)
+{
+	// The upload covers [min, max], not the subrange length.
+	mtl::draw::window_input in;
+	in.min_index = 5;
+	in.max_index = 9;
+
+	const mtl::draw::window window = mtl::draw::stage_window(in);
+	EXPECT_EQ(window.base, 5u);
+	EXPECT_EQ(window.count, 5u);
+}
+
+TEST(MTLDrawStages, WindowAddsTheVertexBaseForARebasedDraw)
+{
+	mtl::draw::window_input in;
+	in.min_index = 5;
+	in.max_index = 9;
+	in.index_rebase = true;
+	in.vertex_data_base_index = 100;
+
+	const mtl::draw::window window = mtl::draw::stage_window(in);
+	EXPECT_EQ(window.base, 105u);
+	EXPECT_EQ(window.count, 5u);
+}
+
+TEST(MTLDrawStages, ConvertedStripKeepsItsBakedBase)
+{
+	// R3-17: a converted strip already baked the base into every index, so the
+	// window must not add it again.
+	mtl::draw::window_input in;
+	in.min_index = 5;
+	in.max_index = 9;
+	in.index_rebase = true;
+	in.converted_to_list = true;
+	in.vertex_data_base_index = 100;
+
+	const mtl::draw::window window = mtl::draw::stage_window(in);
+	EXPECT_EQ(window.base, 5u);
+	EXPECT_EQ(window.count, 5u);
+}
+
+TEST(MTLDrawStages, WindowWrapsAtTheGuestIndexMask)
+{
+	// The RSX adds and masks the base; the window keeps that wrap.
+	mtl::draw::window_input in;
+	in.min_index = 0x000FFFFFu;
+	in.max_index = 0x000FFFFFu;
+	in.index_rebase = true;
+	in.vertex_data_base_index = 2;
+
+	const mtl::draw::window window = mtl::draw::stage_window(in);
+	EXPECT_EQ(window.base, 1u);
+	EXPECT_EQ(window.count, 1u);
 }
 
 #endif // RSX_ENABLE_METAL4
