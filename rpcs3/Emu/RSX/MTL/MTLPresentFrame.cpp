@@ -74,7 +74,7 @@ namespace mtl
 	// compose would sample, so it moves with the flip.
 	namespace
 	{
-		// EXCISE-BEGIN freeze-present
+		// EXCISE-BEGIN freeze-present allow-control-flow: diagnostic-only range: freeze-present
 		// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-present[=<frames>].  A capture
 		// window latches the present source into a private texture and the compose and
 		// upscaler then draw that copy for the next <frames> presents (default 120, two

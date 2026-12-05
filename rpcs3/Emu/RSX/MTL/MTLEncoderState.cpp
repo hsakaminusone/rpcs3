@@ -4,7 +4,6 @@
 
 #include "Emu/RSX/Core/RSXContext.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
-#include "Emu/system_config.h"
 
 #include <tuple>
 
@@ -64,11 +63,6 @@ namespace mtl
 
 		state.depth_stencil = capture_depth_stencil_state(ctx.draw_state.depth_stencil);
 
-		// N47/M-13: the fixed-point z24s8 guest format has a constant bias unit,
-		// while the backend stores it as Depth32Float_Stencil8 whose bias unit is
-		// an ulp.  That is the format the compat scale exists for.
-		state.depth_bias_guest_fixed = ctx.fb.layout.depth_format == rsx::surface_depth_format2::z24s8_uint;
-
 		return state;
 	}
 
@@ -80,7 +74,6 @@ namespace mtl
 			a.depth_clip_mode == b.depth_clip_mode &&
 			a.depth_bias == b.depth_bias &&
 			a.depth_slope_scale == b.depth_slope_scale &&
-			a.depth_bias_guest_fixed == b.depth_bias_guest_fixed &&
 			a.depth_bounds_min == b.depth_bounds_min &&
 			a.depth_bounds_max == b.depth_bounds_max &&
 			a.stencil_front == b.stencil_front &&
@@ -142,21 +135,18 @@ namespace mtl
 		// (VKPipelineCompiler.cpp:118-125).  The captured bounds stay in the state,
 		// unread until that epilogue lands.
 
-		// The RSX has no depth-bias clamp term (LLD-raster §3.4).  A depth-stencil
-		// target is stored as Depth32Float, whose bias unit is one ulp at the
-		// primitive's maximum depth rather than D24's constant step, so a title that
-		// z-fights can scale the guest factor here (D3).
-		//
-		// N47/M-13: only the constant term has a different unit, and only on the
-		// fixed-point guest target.  Scaling the slope factor as well, or scaling
-		// for a target the setting does not describe, changed offsets on every
-		// format (GLDraw.cpp:263-279, VKDraw.cpp:222-236).
+		// The RSX has no depth-bias clamp term (LLD-raster §3.4).  The guest
+		// constant is expressed in units of R = 2^24 - 1, one D24 step.  Metal's
+		// r is one ulp of the Depth32Float attachment at the primitive's maximum
+		// depth; for the near-one depth a polygon spans that is 2^-24, so the two
+		// units agree and the guest value is passed through.  The slope term is
+		// already the same dimensionless factor in both APIs.  (VK and GL have to
+		// halve the constant because D24 gives R = 2^23 - 1 on their drivers;
+		// Depth32Float does not.)
 		if (full || state.depth_bias != previous->depth_bias ||
-			state.depth_slope_scale != previous->depth_slope_scale ||
-			state.depth_bias_guest_fixed != previous->depth_bias_guest_fixed)
+			state.depth_slope_scale != previous->depth_slope_scale)
 		{
-			const f32 bias_scale = state.depth_bias_guest_fixed ? g_cfg.video.metal_depth_bias_scale.get() : 1.0f;
-			encoder->setDepthBias(state.depth_bias * bias_scale, state.depth_slope_scale, 0.0f);
+			encoder->setDepthBias(state.depth_bias, state.depth_slope_scale, 0.0f);
 		}
 
 		if (full || state.stencil_front != previous->stencil_front || state.stencil_back != previous->stencil_back)

@@ -551,7 +551,7 @@ namespace mtl
 		vec4_block* alloc_instancing_constants(u32 vec4_count) { return m_sets[m_slot].instancing_constants.alloc(vec4_count); }
 		s32* alloc_instancing_lookup(u32 count) { return m_sets[m_slot].instancing_lookup.alloc(count); }
 
-		// EXCISE-BEGIN constants-ring-data
+		// EXCISE-BEGIN constants-ring-data allow-control-flow: diagnostic-only range: constants-ring-data
 		// TODO(excise): whole-unit; level 5; the block a draw's offset names, so the per-draw
 		// record can hash the constants the shader actually read.
 		const vec4_block* transform_constants_data() const { return static_cast<const vec4_block*>(m_sets[m_slot].transform_constants.data()); }

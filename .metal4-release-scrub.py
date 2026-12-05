@@ -128,6 +128,20 @@ SOURCE_SUFFIXES = (".cpp", ".h", ".hpp", ".mm", ".m", ".c", ".cc", ".inc", ".gls
 
 
 
+# Writes an explicit range may make: diagnostic state whose name does not
+# follow the conventional prefixes (a census counter, a witness label, a
+# probe-only sentinel).  This is not a general escape: only the names here
+# are treated as diagnostic state by validate_explicit_range().
+DIAGNOSTIC_STATE_NAMES = frozenset("""
+    settings buffer_draws buffer_interpreter_draws buffer_heaviest_draw
+    buffer_heaviest_vertices buffer_heaviest_instances m_watch_depth
+    m_debug_name reason m_archive_prefix fs_constants_offset encoder_stamp
+    _fragment_discard ocol0 src_path clear_word clear_color
+    m_refusal_log_deadline flag_stage flag_gpu flag_surface flag_defect
+    flag_seed flag_heartbeat m_watched_encoder buffer_heaviest_span
+    m_dispatch_history_next m_watched_draw buffer_heaviest_vp buffer_heaviest_fp
+""".split())
+
 # Identifier prefixes that mean "this is part of the diagnostic facility".
 DIAG_PREFIXES = (
     "diagnostic_", "m_diag_", "diag_", "probe", "census_", "tape_",
@@ -851,8 +865,8 @@ def collect_prose_marker_spans(text: str, path: str, covered: list[Span],
 
 DECL_RE = re.compile(
     r"(?:const\s+|static\s+|constexpr\s+|volatile\s+)*"
-    r"(?:auto|bool|u8|u16|u32|u64|s32|s64|f32|f64|usz|void|[A-Za-z_]\w*(?:::\w+)*)"
-    r"\s*(?:[*&]\s*)*([A-Za-z_]\w*)\s*(?:[=({;:,\[])"
+    r"(?:auto|bool|u8|u16|u32|u64|s32|s64|f32|f64|usz|void|[A-Za-z_]\w*(?:::\w+)*(?:\s*<[^;{}()]*>)?)"
+    r"\s*(?:[*&]+\s*|const\s+|volatile\s+)*([A-Za-z_]\w*)\s*(?:[=({;:,\[])"
 )
 # A unit that is exactly a data declaration, anchored at its start.  A call, an
 # assignment to an existing object and a function declaration do not match: the
@@ -860,8 +874,8 @@ DECL_RE = re.compile(
 DECL_UNIT_RE = re.compile(
     r"^\s*(?:(?:const|static|constexpr|volatile|inline|mutable|extern|thread_local)\s+)*"
     r"(?:auto|bool|u8|u16|u32|u64|s32|s64|f32|f64|usz|std::\w+|[A-Za-z_]\w*(?:::\w+)*)"
-    r"(?:<[^;{}()]*>)?"
-    r"(?:[*&]+\s*|\s+)"
+    r"(?:\s*<[^;{}()]*>)?"
+    r"(?:[*&]+\s*|\s+|const\s+|volatile\s+)"
     r"([A-Za-z_]\w*)\s*(?==|;|\[|\{|,)",
 )
 
@@ -889,7 +903,7 @@ def production_writes(code: str) -> list[str]:
                 continue
             if obj in ("this", "state", "info", "properties", "descriptor"):
                 pass
-        if target in locals_ or DIAG_WORD_RE.match(target):
+        if target in locals_ or DIAG_WORD_RE.match(target) or target in DIAGNOSTIC_STATE_NAMES:
             continue
         if target not in out:
             out.append(target)
@@ -981,7 +995,7 @@ def transform_source(path: str, text: str) -> Result:
     result = Result(text)
     reviews = result.reviews
 
-    explicit = collect_explicit_ranges(text, path)
+    explicit = collect_explicit_ranges(text, path, reviews)
     guards = collect_guard_spans(text, path, reviews)
     markers = collect_marker_spans(text, path, explicit + guards, reviews)
     so_far = explicit + guards + markers
@@ -996,21 +1010,44 @@ def transform_source(path: str, text: str) -> Result:
     return result
 
 
-def collect_explicit_ranges(text: str, path: str) -> list[Span]:
+CONTROL_FLOW_RE = re.compile(r"\b(?:return|break|continue|goto)\b")
+
+
+def validate_explicit_range(code: str, allowed: bool) -> str | None:
+    """X-1: an explicit range is raw text, not a parsed unit, so the unit
+    contract has to be re-applied to it.  Control flow is allowed only with an
+    explicit reason; a production write is never allowed (the caller widens the
+    range so the write stays outside)."""
+    masked = mask_noncode(code)
+    if not allowed and CONTROL_FLOW_RE.search(masked):
+        return "explicit range contains control flow; add 'allow-control-flow: <why>'"
+    writes = production_writes(code)
+    writes = [w for w in writes if w not in DIAGNOSTIC_STATE_NAMES]
+    if writes:
+        return f"explicit range writes non-diagnostic variable '{writes[0]}'"
+    return None
+
+
+def collect_explicit_ranges(text: str, path: str,
+                            reviews: list[Review]) -> list[Span]:
     lines = text.splitlines(True)
     offsets = line_offsets(text)
-    stack: list[tuple[str, int]] = []
+    stack: list[tuple[str, int, bool]] = []
     spans: list[Span] = []
     for idx, line in enumerate(lines):
-        m = re.match(r"\s*//\s*EXCISE-BEGIN\s+(\S+)", line)
+        m = re.match(r"\s*//\s*EXCISE-BEGIN\s+(\S+)(.*)$", line)
         if m:
-            stack.append((m.group(1), idx))
+            allowed = bool(re.search(r"\ballow-control-flow\s*:\s*\S", m.group(2)))
+            stack.append((m.group(1), idx, allowed))
             continue
         m = re.match(r"\s*//\s*EXCISE-END\s+(\S+)", line)
         if m:
             if not stack or stack[-1][0] != m.group(1):
                 raise RuntimeError(f"unbalanced EXCISE marker {m.group(1)} at {path}:{idx + 1}")
-            tag, begin = stack.pop()
+            tag, begin, allowed = stack.pop()
+            reason = validate_explicit_range(text[offsets[begin]:offsets[idx + 1]], allowed)
+            if reason:
+                reviews.append(Review(path, begin + 1, reason, line.strip()[:120]))
             spans.append((offsets[begin], offsets[idx + 1], f"explicit:{tag}"))
     if stack:
         raise RuntimeError(f"unclosed EXCISE range {stack[-1][0]} in {path}:{stack[-1][1] + 1}")
@@ -1550,6 +1587,35 @@ int b;
 """
     r = transform_source("t.cpp", src)
     check("explicit range", r.text, "int b;\n")
+
+    # X-1: control flow in an explicit range needs the documented escape.
+    src = """// EXCISE-BEGIN probe
+if (diagnostic_force())
+    return false;
+// EXCISE-END probe
+int b;
+"""
+    r = transform_source("t.cpp", src)
+    check("explicit control flow reviewed", str(len(r.reviews)), "1")
+
+    src = """// EXCISE-BEGIN probe allow-control-flow: restores production
+if (diagnostic_force())
+    return false;
+// EXCISE-END probe
+int b;
+"""
+    r = transform_source("t.cpp", src)
+    check("explicit control flow allowed", str(len(r.reviews)), "0")
+
+    # A production write is not made safe by the control-flow escape.
+    src = """// EXCISE-BEGIN probe allow-control-flow: diagnostic branch
+if (diagnostic_force())
+    state.min_lod = 0.0f;
+// EXCISE-END probe
+int b;
+"""
+    r = transform_source("t.cpp", src)
+    check("explicit production write reviewed", str(len(r.reviews)), "1")
 
     # Orphans: a declaration that survives with its last use excised.
     check(

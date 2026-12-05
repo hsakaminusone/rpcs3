@@ -33,13 +33,6 @@ namespace mtl
 		f32 depth_bias = 0.0f;
 		f32 depth_slope_scale = 0.0f;
 
-		// N47/M-13: the bias unit differs only for a fixed-point guest target
-		// stored on the float Depth32Float the backend allocates.  A guest float
-		// target already has that unit, so only the fixed-point format scales the
-		// constant term by the compat setting (GLDraw.cpp:263-279,
-		// VKDraw.cpp:222-236).
-		bool depth_bias_guest_fixed = false;
-
 		// NV4097_SET_DEPTH_BOUNDS (MTLDepthStencil.h).  Dynamic encoder state, like
 		// the clip mode.
 		f32 depth_bounds_min = 0.0f;

@@ -783,7 +783,7 @@ namespace mtl
 	}
 
 	#if MTL_DEBUG_LOGS
-	// EXCISE-BEGIN literal-provenance
+	// EXCISE-BEGIN literal-provenance allow-control-flow: diagnostic-only range: literal-provenance
 	// TODO(excise): level 5; MTL_PROBE_VARIANT=literal-provenance.  The fill and the
 	// draw are two different moments, and the dark-world work could not say which
 	// of them moved.  One record per compiled fragment id is taken at the fill and
@@ -975,7 +975,7 @@ namespace mtl
 			words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
 	}
 	// EXCISE-END literal-provenance
-	// EXCISE-BEGIN freeze-fc
+	// EXCISE-BEGIN freeze-fc allow-control-flow: diagnostic-only range: freeze-fc
 	// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-fc.  The first fill of a
 	// compiled program is kept and replayed into every later fill of the same id,
 	// so the guest's per-frame patch of the ucode tail cannot reach the shader.
@@ -1053,7 +1053,7 @@ namespace mtl
 		}
 	}
 	// EXCISE-END freeze-fc
-	// EXCISE-BEGIN freeze-fs-offset
+	// EXCISE-BEGIN freeze-fs-offset allow-control-flow: diagnostic-only range: freeze-fs-offset
 	// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-fs-offset[=<n>].  Every draw
 	// reads the fragment-constant block at the same index instead of the one its
 	// fill selected.  If the strobe stops, the offset the draw reads is the defect
@@ -1774,7 +1774,7 @@ namespace mtl
 			m_ctx->draw_state.dirty.clear(rsx::draw_state_t::group::fragment_constants);
 
 #if MTL_DEBUG_LOGS
-			// EXCISE-BEGIN fp-literal-watch
+			// EXCISE-BEGIN fp-literal-watch allow-control-flow: diagnostic-only range: fp-literal-watch
 			// TODO(excise): level 5; every constant quad the shader will read, at
 			// every draw, for the programs whose literal is not uniform (the family
 			// that renders the world).  `bswap32-all` proved the trailing pair is
@@ -1892,7 +1892,7 @@ namespace mtl
 #endif
 
 #if MTL_DEBUG_LOGS
-			// EXCISE-BEGIN fp-ucode-image
+			// EXCISE-BEGIN fp-ucode-image allow-control-flow: diagnostic-only range: fp-ucode-image
 			// TODO(excise): level 5; the image the offset map came from against the
 			// image this draw reads.  The fill above hands the *live* RSX program to
 			// the shared writer, so a literal the guest has rewritten since the
@@ -2008,83 +2008,6 @@ namespace mtl
 #endif
 
 			params->fs_constants_offset = frame.constants.fragment_constants_index();
-
-			// EXCISE-BEGIN epilogue-scale-variant
-			// TODO(excise): level 5; MTL_PROBE_VARIANT=epilogue-scale|epilogue-halves.
-			// Every program that renders the world ends on the same two instructions
-			// (fp-62: `r0 = h0 * fc[67].xxxx`, `r0 / fc[68].yyyy`, then clamp to
-			// [0, 1]).  The .y of both slots is the baked literal 0x00400000, i.e.
-			// exactly 2.0, so the divide is a fixed /2, and the multiply is the
-			// identity whenever .x is 2 as well.  The .x of the first slot is a
-			// *runtime patch*: only the .x and .z lanes of the two tail quads change
-			// from frame to frame, and the baked .y/.w survive untouched.
-			//
-			// Two arms, both unconditional (the earlier one only fired on a denormal,
-			// which the black window happens to show but the bright half of the
-			// flicker does not):
-			//   epilogue-scale  - set .x to the .y the literal already carries, so the
-			//                     pair is the identity.  If the world renders correctly
-			//                     and *stably*, the collapse point is this multiply and
-			//                     nothing before it is wrong.
-			//   epilogue-halves - decode the raw word with its 16-bit halves swapped
-			//                     instead of byte-swapped within the halves.  The
-			//                     patched words read 0xXXXX400d (steady low half, ramping
-			//                     high half) and that pairing lands in a narrow, plausible
-			//                     1.5..2.8 band where the fill's own decode lands on
-			//                     denormals and 1e38.  If the world renders correctly with
-			//                     this arm, the defect is the byte order of the patch,
-			//                     not a missing or mis-sized value.
-			// Off by default.  The witness line prints the raw guest word with both
-			// decodes, so the run answers the question from the log as well as on
-			// screen.  Bounded.
-			if (fragment_constant_count >= 2 && frame.compiled_fragment)
-			{
-				vec4_block& scale = constants[fragment_constant_count - 2];
-				const bool scale_arm = probe::variant("epilogue-scale");
-				const bool halves_arm = probe::variant("epilogue-halves");
-
-				if (scale_arm || halves_arm)
-				{
-					const u32 offset = frame.compiled_fragment->constant_offsets[fragment_constant_count - 2];
-					const u8* image = static_cast<const u8*>(m_ctx->program.fragment_program.get_data());
-					const u32 length = m_ctx->program.fragment_program.ucode_length;
-
-					u32 words[4] = {};
-
-					if (image && offset + 16 <= length)
-					{
-						std::memcpy(words, image + offset, 16);
-					}
-
-					static u32 s_last_words[4] = {};
-					static unsigned s_lines = 0;
-
-					if (s_lines < 512 && std::memcmp(s_last_words, words, sizeof(words)))
-					{
-						std::memcpy(s_last_words, words, sizeof(words));
-						++s_lines;
-
-						MTL_NOTE_WITNESS(5, "Metal 4: epilogue scale fp %u offset %u word %08x, ring %.9g, halves %.9g, y %.9g (arm %s)",
-							frame.compiled_fragment->id, offset, words[0],
-							static_cast<f64>(scale.v[0]),
-							static_cast<f64>(std::bit_cast<f32>((words[0] << 16) | (words[0] >> 16))),
-							static_cast<f64>(scale.v[1]),
-							scale_arm ? "scale" : "halves");
-					}
-
-					if (scale_arm)
-					{
-						scale.v[0] = scale.v[1];
-						scale.v[2] = scale.v[1];
-					}
-					else
-					{
-						scale.v[0] = std::bit_cast<f32>((words[0] << 16) | (words[0] >> 16));
-						scale.v[2] = std::bit_cast<f32>((words[2] << 16) | (words[2] >> 16));
-					}
-				}
-			}
-			// EXCISE-END epilogue-scale-variant
 
 #if MTL_DEBUG_LOGS
 			// TODO(excise): level 5; the fragment constants of a bounded prefix.
@@ -2385,7 +2308,7 @@ namespace mtl
 			record.width = m_ctx->fb.layout.width;
 			record.height = m_ctx->fb.layout.height;
 
-			// EXCISE-BEGIN fp-producer-ledger
+			// EXCISE-BEGIN fp-producer-ledger allow-control-flow: diagnostic-only range: fp-producer-ledger
 			// TODO(excise): level 5; an RSX render target whose memory covers a
 			// tracked defect quad is a GPU producer.  Recorded once per distinct
 			// target address per thread, so the cost is a compare per draw.

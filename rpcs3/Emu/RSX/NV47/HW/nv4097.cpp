@@ -301,7 +301,7 @@ namespace rsx
 			const auto current = REGS(ctx)->decode<NV4097_SET_SURFACE_FORMAT>(arg);
 			const auto previous = REGS(ctx)->decode<NV4097_SET_SURFACE_FORMAT>(REGS(ctx)->latch);
 
-			// EXCISE-BEGIN surface-format-probe-aa
+			// EXCISE-BEGIN surface-format-probe-aa allow-control-flow: diagnostic-only range: surface-format-probe-aa
 			// TODO(excise): temporary; enabled by RSX_SURFACE_DIAG.  An antialias
 			// field outside the four GCM patterns is not a value the RSX register
 			// can be read back through: surface_antialias() dereferences the same

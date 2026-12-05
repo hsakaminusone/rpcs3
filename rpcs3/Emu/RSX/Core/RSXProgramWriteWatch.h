@@ -26,7 +26,7 @@
 #include "Emu/Memory/vm.h"
 // EXCISE-END fp-stage-store-watch-include
 
-// EXCISE-BEGIN fp-literal-write-watch
+// EXCISE-BEGIN fp-literal-write-watch allow-control-flow: diagnostic-only range: fp-literal-write-watch
 // TODO(excise): level 5; attributes a change in a fragment program's trailing
 // literal block to the copy that made it.  A watch entry is created for every
 // prefetched program (bounded to 16) and holds a shadow of its last 384 bytes,
@@ -48,7 +48,7 @@ namespace rsx
 		static constexpr unsigned max_reports_per_entry = 8;
 		static constexpr unsigned dedupe_slots = 128;
 
-		// EXCISE-BEGIN fp-literal-write-ring
+		// EXCISE-BEGIN fp-literal-write-ring allow-control-flow: diagnostic-only range: fp-literal-write-ring
 		// TODO(excise): level 5; dump the ring for an arbitrary host-pointer range.
 		// Called from the fragment-constant fill when a world-family image with a
 		// reversed literal is observed, so the writes that produced it are captured
@@ -241,7 +241,7 @@ namespace rsx
 		}
 
 	private:
-		// EXCISE-BEGIN fp-literal-write-ring
+		// EXCISE-BEGIN fp-literal-write-ring allow-control-flow: diagnostic-only range: fp-literal-write-ring
 		// TODO(excise): level 5; global ring of all instrumented blit writes.
 		static write_record* ring()
 		{
@@ -480,7 +480,7 @@ namespace rsx
 }
 // EXCISE-END fp-literal-write-watch
 
-// EXCISE-BEGIN fp-stage-store-watch
+// EXCISE-BEGIN fp-stage-store-watch allow-control-flow: diagnostic-only range: fp-stage-store-watch
 // TODO(excise): level 5; the phase-3 producer watch.  Names the code that wrote
 // a byte-reversed staging word, by hooking every layer that can store into the
 // RSX command ring: guest PPU stores (LLVM and interpreter/HLE through

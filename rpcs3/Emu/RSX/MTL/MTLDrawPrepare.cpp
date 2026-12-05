@@ -112,7 +112,7 @@ namespace mtl
 
 	namespace
 	{
-		// EXCISE-BEGIN only-draw-probe
+		// EXCISE-BEGIN only-draw-probe allow-control-flow: diagnostic-only range: only-draw-probe
 		// TODO(excise): level 5; MTL_PROBE_ONLY_DRAW=<n> or <lo>-<hi>.  Every other
 		// draw is counted and dropped before it reaches the encoder, so the target
 		// after the run holds exactly the named draws' contribution.  The draw id is
@@ -151,7 +151,7 @@ namespace mtl
 			return range;
 		}
 		// EXCISE-END only-draw-probe
-		// EXCISE-BEGIN skip-fragment-program
+		// EXCISE-BEGIN skip-fragment-program allow-control-flow: diagnostic-only range: skip-fragment-program
 		// TODO(excise): level 5; MTL_PROBE_SKIP_FP=<id>[,<id>...].  The named
 		// fragment programs are not encoded: every surface after them keeps the
 		// previous pass's output, so the flip still presents a whole image and the
@@ -2046,12 +2046,13 @@ u32 diagnostic_sampled_count = 0;
 			// (VKShaderInterpreter.cpp:2255-2293).
 			byte_ring& ring = frame.constants.instruction_ring();
 
-			const u64 vertex_key = static_cast<u64>(m_ctx->program.vp_metadata.ucode_hash) ^
-				(static_cast<u64>(m_ctx->program.vertex_program.base_address) << 32) ^
-				(static_cast<u64>(m_ctx->program.vertex_program.entry) << 16) ^
-				static_cast<u64>(m_ctx->program.vertex_program.output_mask) ^
-				(static_cast<u64>(m_ctx->program.vp_metadata.ucode_length) << 48) ^
-				static_cast<u64>(m_ctx->register_state->two_side_light_en());
+			interpreter_block_key vertex_key;
+			vertex_key.ucode_hash = m_ctx->program.vp_metadata.ucode_hash;
+			vertex_key.ucode_length = m_ctx->program.vp_metadata.ucode_length;
+			vertex_key.param0 = m_ctx->program.vertex_program.base_address;
+			vertex_key.param1 = m_ctx->program.vertex_program.entry;
+			vertex_key.param2 = m_ctx->program.vertex_program.output_mask;
+			vertex_key.param3 = m_ctx->register_state->two_side_light_en() ? 1u : 0u;
 
 			// QW6/P-8: the block a program resolves to is stable within a frame,
 			// so a repeated draw skips the hashed lookup.  The latch is reset at
@@ -2105,11 +2106,12 @@ u32 diagnostic_sampled_count = 0;
 				}
 			}
 
-			const u64 fragment_key = static_cast<u64>(m_ctx->program.fp_metadata.ucode_hash) ^
-				(static_cast<u64>(m_ctx->register_state->shader_control()) << 32) ^
-				(static_cast<u64>(m_ctx->program.fragment_program.texture_state.texture_dimensions) << 48) ^
-				(static_cast<u64>(m_ctx->program.fp_metadata.program_ucode_length) << 24) ^
-				(static_cast<u64>(resident) << 40);
+			interpreter_block_key fragment_key;
+			fragment_key.ucode_hash = m_ctx->program.fp_metadata.ucode_hash;
+			fragment_key.ucode_length = m_ctx->program.fp_metadata.program_ucode_length;
+			fragment_key.param0 = m_ctx->register_state->shader_control();
+			fragment_key.param1 = m_ctx->program.fragment_program.texture_state.texture_dimensions;
+			fragment_key.param2 = resident;
 
 			if (frame.interpreter_fragment_key == fragment_key && frame.interpreter_fragment_address)
 			{
@@ -2454,7 +2456,7 @@ u32 diagnostic_sampled_count = 0;
 		frame.last_scissor = scissor;
 
 #if MTL_DEBUG_LOGS
-		// EXCISE-BEGIN skip-fragment-program
+		// EXCISE-BEGIN skip-fragment-program allow-control-flow: diagnostic-only range: skip-fragment-program
 		// TODO(excise): level 5; see diagnostic_skip_fragment_program.  Dropped
 		// after the encoder state is applied and before the draw record is built, so
 		// the manifest of the frame describes only the draws that were encoded.

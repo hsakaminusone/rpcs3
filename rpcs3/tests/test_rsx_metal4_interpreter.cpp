@@ -35,6 +35,81 @@ namespace
 	}
 }
 
+TEST(MTLInterpreter, FragmentSourceWithoutRasteriserControlsOmitsThem)
+{
+	// A discard or a [[sample_mask]] write disables hidden-surface removal and
+	// early-Z, so an ordinary interpreter draw must not emit either.
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	// The shared body is text, so its #ifdef arms are always present; what must
+	// be absent is the define that selects them.
+	EXPECT_EQ(glsl.find("#define MTL_RASTERISER_STATE"), std::string::npos);
+	EXPECT_EQ(glsl.find("#define MTL_DEPTH_BOUNDS"), std::string::npos);
+	EXPECT_EQ(glsl.find("#define MTL_SAMPLE_MASK"), std::string::npos);
+}
+
+TEST(MTLInterpreter, DepthBoundsReadsTheStoredDepth)
+{
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.controls = mtl::interpreter_depth_bounds;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	// M-12: the test compares the depth stored at the fragment coordinates, which
+	// is the samplerless mirror the draw binds at fragment_depth_input_slot.
+	EXPECT_NE(glsl.find("#define MTL_RASTERISER_STATE"), std::string::npos);
+	EXPECT_NE(glsl.find("#define MTL_DEPTH_BOUNDS"), std::string::npos);
+	EXPECT_EQ(glsl.find("#define MTL_SAMPLE_MASK"), std::string::npos);
+	EXPECT_NE(glsl.find("texelFetch(frag_depth"), std::string::npos);
+
+	const std::string msl = compile_to_msl(glsl, false);
+	EXPECT_NE(msl.find("frag_depth"), std::string::npos);
+}
+
+TEST(MTLInterpreter, SampleMaskWritesTheGuestMask)
+{
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.controls = mtl::interpreter_sample_mask;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	EXPECT_NE(glsl.find("#define MTL_RASTERISER_STATE"), std::string::npos);
+	EXPECT_NE(glsl.find("#define MTL_SAMPLE_MASK"), std::string::npos);
+	// The sample mask does not need the depth mirror.
+	EXPECT_EQ(glsl.find("#define MTL_DEPTH_BOUNDS"), std::string::npos);
+
+	const std::string msl = compile_to_msl(glsl, false);
+	EXPECT_NE(msl.find("sample_mask"), std::string::npos);
+}
+
+TEST(MTLInterpreter, DepthBoundsAndSampleMaskShareTheStateBlock)
+{
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.controls = mtl::interpreter_depth_bounds | mtl::interpreter_sample_mask;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	EXPECT_NE(glsl.find("#define MTL_DEPTH_BOUNDS"), std::string::npos);
+	EXPECT_NE(glsl.find("#define MTL_SAMPLE_MASK"), std::string::npos);
+	EXPECT_NE(glsl.find("gl_SampleMask[0]"), std::string::npos);
+
+	compile_to_msl(glsl, false);
+}
+
 TEST(MTLInterpreter, SingleTypeMappingCanonicalises)
 {
 	const mtl::interpreter_texture_mapping mapping = mtl::interpreter_texture_mapping::from_mask(0x0003, 0x5);

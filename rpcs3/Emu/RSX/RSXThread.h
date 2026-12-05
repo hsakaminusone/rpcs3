@@ -176,7 +176,7 @@ namespace rsx
 		void note_invalid_surface_format(u32 reg, u32 arg, u32 latch) const;
 		// EXCISE-END surface-format-probe
 
-		// EXCISE-BEGIN thread-label-accessors
+		// EXCISE-BEGIN thread-label-accessors allow-control-flow: diagnostic-only range: thread-label-accessors
 		// TODO(excise): whole-unit; level 1; the label write is recorded so that a desync
 		// capture can compare it with the address of the FIFO command stream.
 		void note_label_release(u32 address, u32 value)
@@ -189,7 +189,7 @@ namespace rsx
 		u32 last_label_value() const { return m_last_label_value; }
 		// EXCISE-END thread-label-accessors
 
-		// EXCISE-BEGIN thread-dispatch-accessors
+		// EXCISE-BEGIN thread-dispatch-accessors allow-control-flow: diagnostic-only range: thread-dispatch-accessors
 		const dispatch_entry* dispatch_history() const { return m_dispatch_history; }
 		u32 dispatch_history_count() const { return m_dispatch_history_count; }
 

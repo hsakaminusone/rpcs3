@@ -835,7 +835,7 @@ struct vdec_context_reaper
 	static constexpr auto thread_name = "HLE Video Decoder Reaper"sv;
 };
 
-// EXCISE-BEGIN rca-video-probe
+// EXCISE-BEGIN rca-video-probe allow-control-flow: diagnostic-only range: rca-video-probe
 // TODO(excise): level 1; the RR7 freeze RCA.  Default off.  RSX_VIDEO_TRACE=1
 // unlocks the video trace sites that already exist (cellVdec, cellDmux,
 // cellDmuxPamf, cellPamf, sys_interrupt); RSX_VIDEO_HEARTBEAT=1 adds the 1 Hz

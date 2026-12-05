@@ -119,7 +119,6 @@ const std::map<emu_settings_type, cfg_location> settings_location =
 	{ emu_settings_type::MetalDiagnostics,           get_cfg_location(local_cfg.video.metal_diagnostics) },
 	{ emu_settings_type::MetalCaptureFrame,          get_cfg_location(local_cfg.video.metal_capture_frame) },
 	{ emu_settings_type::MetalMemoryBudget,          get_cfg_location(local_cfg.video.metal_memory_budget_mb) },
-	{ emu_settings_type::MetalDepthBiasScale,        get_cfg_location(local_cfg.video.metal_depth_bias_scale) },
 	{ emu_settings_type::MetalFramesInFlight,        get_cfg_location(local_cfg.video.metal_frames_in_flight) },
 	{ emu_settings_type::OutputScalingMode,          get_cfg_location(local_cfg.video.output_scaling) },
 	{ emu_settings_type::ForceHwMSAAResolve,         get_cfg_location(local_cfg.video.force_hw_MSAA_resolve) },
