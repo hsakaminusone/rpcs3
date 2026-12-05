@@ -27,6 +27,7 @@
 #include "MTLDiagnosticState.h"
 #include "MTLFlushQueue.h"
 #include "MTLWindowDiagnostics.h"
+#include "MTLDrawStages.h"
 #include "MTLDrawSubmission.h"
 #include "MTLFrameCapture.h"
 #include "MTLFrameResources.h"
@@ -3153,17 +3154,13 @@ namespace mtl
 
 		m_ctx->stats.setup_time += m_profiler.duration();
 
-		// D5: a converted strip is drawn as its list topology.
-		const rsx::primitive_type draw_primitive = !input.converted_to_list ? draw_call.primitive :
-			(draw_call.primitive == rsx::primitive_type::line_strip
-				? rsx::primitive_type::lines : rsx::primitive_type::triangles);
-		const MTL::PrimitiveType primitive = get_primitive_type(draw_primitive, flat);
-
-		// A flat draw is always unrolled to a list, so a guest draw barrier no
-		// longer needs to split it: the visitor expanded each subrange's groups
-		// and joined them into one contiguous list (draw_command_visitor).
-		const bool single_draw = draw_call.is_single_draw() ||
-			(flat && rotates_flat(draw_call.primitive)) || input.converted_to_list;
+		// 7.1 resolve stage: the host topology and the encode mode are a pure
+		// decision, so they live beside the flat-rotation predicate and are
+		// unit-tested without a device (MTLDrawStages.h).
+		const draw::plan draw_plan = draw::resolve({
+			draw_call.primitive, input.converted_to_list, flat,
+			draw_call.is_single_draw(), draw_call.is_trivial_instanced_draw, draw_call.pass_count() });
+		const MTL::PrimitiveType primitive = get_primitive_type(draw_plan.primitive, flat);
 
 		// A ZCULL query that started or ended between draws takes effect on the
 		// encoder that carries the following draws (MTLZCULL.h).
@@ -3242,12 +3239,12 @@ namespace mtl
 			const MTL::GPUAddress index_buffer_address = index_address + input.index_offset;
 			const u32 type_size = ::get_index_type_size(input.index_type);
 
-			if (draw_call.is_trivial_instanced_draw)
+			if (draw_plan.mode == draw::encode_mode::instanced)
 			{
 				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
-					index_buffer_address, input.index_length, draw_call.pass_count(), 0, 0);
+					index_buffer_address, input.index_length, draw_plan.instance_count, 0, 0);
 			}
-			else if (single_draw)
+			else if (draw_plan.mode == draw::encode_mode::single)
 			{
 				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
 					index_buffer_address, input.index_length, 1, 0, 0);
@@ -3263,20 +3260,11 @@ namespace mtl
 				{
 					const u32 byte_offset = index_offset * type_size;
 
-					// Metal 4 has no separate index-buffer offset: the address is the
-					// buffer base and the seventh argument is baseVertex.  Advance the
-					// address and shrink the declared length instead (VKDraw.cpp:1242).
-					if (byte_offset >= input.index_length)
-					{
-						break;
-					}
-
 					// The subrange comes from the guest, so it can name more indices
-					// than the index buffer still holds.  Apple's GPU is not robust to
-					// an out-of-bounds 16-bit index read (KosmicKrisp WA13), so clamp
-					// the draw to the bytes that remain (C31).
-					const u32 remaining = (input.index_length - byte_offset) / type_size;
-					const u32 count = std::min(::get_index_count(draw_call.primitive, range.count), remaining);
+					// than the index buffer still holds.  The resolve stage clamps it
+					// to the bytes that remain (C31).
+					const u32 count = draw::clamped_index_count(
+						draw_call.primitive, range.count, input.index_length, byte_offset, type_size);
 
 					if (!count)
 					{
@@ -3289,11 +3277,11 @@ namespace mtl
 				}
 			}
 		}
-		else if (draw_call.is_trivial_instanced_draw)
+		else if (draw_plan.mode == draw::encode_mode::instanced)
 		{
-			encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, draw_call.pass_count(), 0);
+			encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, draw_plan.instance_count, 0);
 		}
-		else if (single_draw)
+		else if (draw_plan.mode == draw::encode_mode::single)
 		{
 			encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, 1, 0);
 		}

@@ -15,6 +15,7 @@
 #ifdef RSX_ENABLE_METAL4
 
 #include "Metal/Metal.hpp"
+#include "MTLDeviceLifecycle.h"
 
 namespace rsx
 {
@@ -111,6 +112,13 @@ namespace mtl
 		}
 		const std::atomic<bool>& lost_flag() const { return m_lost; }
 
+		// The explicit loss lifecycle (review VI section 7.3).  `lost_flag` stays
+		// the hot single-word query every subsystem already uses; this records the
+		// teardown stages beside it so the CPU-only path is asserted rather than
+		// inferred from which branch of on_shutdown ran.
+		device_lifecycle& lifecycle() { return m_lifecycle; }
+		const device_lifecycle& lifecycle() const { return m_lifecycle; }
+
 		// Write the captured pipelines to the archive of this device and OS
 		// (HLD-07 §4.2).  Safe to call once, at teardown; a no-op when the
 		// on-disk shader cache is off or nothing was captured.
@@ -143,6 +151,14 @@ namespace mtl
 		bool init();
 		bool open_pipeline_archive();
 		bool import_guest_window();
+
+		// Mark the device unusable and record it once.  Every loss site goes
+		// through here so `lost_flag` and the lifecycle cannot disagree.
+		void note_lost() noexcept
+		{
+			m_lifecycle.note_loss();
+			m_lost.store(true, std::memory_order_release);
+		}
 
 		// One compiler and the serializer it records into.  A rotation retires a
 		// generation only when no job can still use it (C29).
@@ -209,6 +225,7 @@ namespace mtl
 		MTL4::CompilerTaskOptions* m_task_options = nullptr;
 		features m_features{};
 		guest_window m_window{};
+		device_lifecycle m_lifecycle;
 		std::atomic<bool> m_lost{false};
 		NS::Object* m_removal_observer = nullptr;
 	};

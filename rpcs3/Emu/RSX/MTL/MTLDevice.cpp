@@ -290,7 +290,7 @@ namespace mtl
 		// loop.  The handler must not touch any cache or release a compiler object.
 		NS::ObserverFunction removal_handler = [this](NS::Notification*)
 		{
-			m_lost.store(true, std::memory_order_release);
+			note_lost();
 		};
 		m_removal_observer = NS::NotificationCenter::defaultCenter()->addObserver(
 			MTL::DeviceWasRemovedNotification, nullptr, nullptr, removal_handler);
@@ -301,7 +301,7 @@ namespace mtl
 			// L-15: init reports failure; it does not abort the process.  The
 			// renderer's on_init translates this into a normal backend failure.
 			rsx_log.error("Metal 4: MTL4 command queue creation failed");
-			m_lost.store(true, std::memory_order_release);
+			note_lost();
 			return false;
 		}
 
@@ -410,7 +410,7 @@ namespace mtl
 		if (!generation.compiler)
 		{
 			rsx_log.error("Metal 4: MTL4 compiler creation failed");
-			m_lost.store(true, std::memory_order_release);
+			note_lost();
 			return false;
 		}
 
@@ -898,7 +898,7 @@ namespace mtl
 		if (!m_window.buffer)
 		{
 			rsx_log.error("Metal 4: guest memory import failed (%llu bytes)", guest_address_space);
-			m_lost.store(true, std::memory_order_release);
+			note_lost();
 			return false;
 		}
 
