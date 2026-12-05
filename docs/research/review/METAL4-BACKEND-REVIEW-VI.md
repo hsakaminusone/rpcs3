@@ -828,3 +828,160 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
 **Prior art**
 - Dolphin Metal and ubershaders: [Jul–Aug 2022](https://dolphin-emu.org/blog/2022/09/13/dolphin-progress-report-july-and-august-2022/), [Sep–Nov 2022](https://dolphin-emu.org/blog/2022/12/21/dolphin-progress-report-september-october-november-2022/)
 - Display link stops when occluded: [sokol PR #1444](https://github.com/floooh/sokol/pull/1444)
+
+---
+
+## 15. Live investigation — present-queue wait timeout (2026-12-05)
+
+This section records the first capture that resolves the Demon's Souls
+"permanent stall" far enough to name the queue and the exact commit. It is an
+investigation log, not a closure: the wait target completed, yet the present
+queue still timed out, and the remaining distinction is between the event wait
+and the drawable wait queued behind it.
+
+### 15.1 Capture
+
+- Build: `RPCS3 v0.0.44-20803-0aad4a9d Alpha | metal4-dev | local_build`
+  (same commit as the pre-instrumentation stall, so no commit changed between
+  the reproducing and non-reproducing runs).
+- Run: `build/probe/run-20261205-205154-rca3`.
+- Probe log: `build/probe/run-20261205-205154-rca3/probe.log`.
+- Full witness: `~/Library/Caches/rpcs3/RPCS3.log`, rows 37349–37490.
+- Failure time: `0:04:32.402416` on the present recorder, slot 1.
+- Error: `MTL4CommandQueueErrorDomain error 1` (timeout).
+- The failed commit's reason string:
+
+  ```
+  commit 2060 waited for 2122, waited event issue/commit/now 2121/2121/2123
+  (still ahead at commit), gpu started at 11290.530381, finished
+  ```
+
+  The `now 2123` is the value read by the first reporter. The later submit
+  history, dumped after the peer walk, read `2124`. Both are after the target.
+
+### 15.2 The exact work on both sides
+
+Present recorder, from its submit history:
+
+```
+submit 2058 (submit) done: wait 2120 issue/commit/now 2120/2120/2124 gpu 11290.421..11290.422
+submit 2059 (submit) done: wait 2121 issue/commit/now 2121/2121/2124 gpu 11290.456..11290.457
+submit 2060 (submit) FAILED: wait 2122 issue/commit/now 2121/2121/2124 gpu 11290.530..11290.530
+submit 2061 (submit) done: wait 2123 issue/commit/now 2122/2122/2124 gpu 0.000..0.000
+submit 2062 (submit) done: wait 2124 issue/commit/now 2123/2123/2124 gpu 0.000..0.000
+```
+
+RSX recorder, the waited commit and its neighbours:
+
+```
+submit 2120 (submit) done: draws 346, gpu 11290.400..11290.421
+submit 2121 (submit) done: draws 346, gpu 11290.437..11290.456
+submit 2122 (submit) done: draws 346, gpu 11290.528..11290.562
+submit 2123 (submit) done: draws 346, gpu 11290.580..11290.605
+submit 2124 (submit) done: draws 338, gpu 11290.623..11290.646
+```
+
+RSX 2122 carries 346 draws, the heaviest 16,668 vertices, span 9847, and its
+retained draw list starts at draw 58770. It completed normally.
+
+The ordering is exact for the two commits before the failure:
+
+- Present 2058 starts at `11290.421`, the same timestamp as RSX 2120's end.
+- Present 2059 starts at `11290.456`, the same timestamp as RSX 2121's end.
+- Present 2060 is recorded as starting at `11290.530`, while RSX 2122 runs
+  `11290.528..11290.562`. It starts 2 ms after RSX 2122 starts and 32 ms before
+  the event it waits on is signalled.
+
+`GPUEndTime` on the failed commit is equal to `GPUStartTime` at the printed
+precision (`11290.530381`). The reason's `finished` suffix is only the
+`gpu_end > gpu_start` epsilon test; it is not evidence that the present work
+completed. A failed commit's GPU timestamps must not be read as a successful
+execution interval.
+
+### 15.3 What this rules out
+
+- **Not missing draw evidence.** The new pre-commit submit publication and the
+  1024-entry per-slot draw ring retained RSX 2122 and its 346 draws.
+- **Not a readback wait.** The present commit is the one that failed. RSX 2122
+  completed and was signalled; its readback neighbours are done.
+- **Not an off-by-one at the wait target.** The reason read 2121 at issue and at
+  commit, so 2122 was genuinely ahead when the wait was queued. The event had
+  reached 2124 by the peer dump.
+- **Not a constant API misuse.** Present 2058 and 2059 waited on 2120 and 2121
+  and were ordered exactly at the RSX end timestamps.
+- **Not the earlier 128-slot witness truncation.** The failed commit is present
+  in the history as `FAILED` with its own wait value.
+
+### 15.4 Isolated Metal 4 reproduction attempt
+
+A minimal two-queue program was compiled against the installed Metal 4 headers
+and metal-cpp, with an `Apple A18 Pro` device:
+
+- Queue A: eight 1 GiB `copyFromBuffer` commands, then `signalEvent(event, 1)`.
+- Queue B: `wait(event, 1)`, then a 4 KiB copy and commit.
+
+Result, in the normal order where the producer signals before the consumer is
+committed:
+
+```
+A gpu 12755.558472 .. 12755.989352
+B gpu 12755.989436 .. 12755.989438
+```
+
+The same test with queue B's wait and commit submitted **before** queue A's
+`signalEvent` was enqueued:
+
+```
+A gpu 13380.214288 .. 13380.941972
+B gpu 13380.942054 .. 13380.942057
+```
+
+Both ordered B after A's end. The SDK header states that `waitForEvent`
+"schedules an operation to wait for a GPU event of a specific value before
+continuing to execute any future GPU work". The isolated API therefore behaves
+as specified, including with a late-queued signal. The failure is specific to
+the emulator's present-queue sequence, not a blanket Metal 4 wait defect.
+
+### 15.5 Remaining suspects
+
+The present queue has **two** waits queued before the failing commit, in this
+order (`MTLPresentFrame.cpp:1786`, then `present_acquire` ->
+`command_recorder::set_present_drawable` -> `m_queue->wait(drawable)` at
+`MTLCommandRecorder.cpp:3082`):
+
+1. the RSX completion event wait for 2122;
+2. the drawable wait for the acquired drawable.
+
+The event wait's target completed at `11290.562`, but the commit's recorded GPU
+start is `11290.530`, so either the event wait did not order the commit or the
+commit's timestamps describe work before the drawable wait. The next diagnostic
+must record whether the failing commit also carried a drawable wait and, if so,
+which of the two waits the queue timed out on. Removing or reordering the
+drawable wait without that record would conflate the two.
+
+Other facts to preserve for that test:
+
+- The present recorder commits 2058–2062 and the RSX recorder commits 2120–2124
+  are on separate queues. No "present queue creation failed" line appears, so
+  the fallback to the RSX queue was not taken.
+- The present thread published three values in flight (2058, 2059, 2060), then
+  2061 and 2062 after the failure. The queue did not stop after 2060; the loss
+  is a single commit timeout, not an immediate queue death.
+- The drawable used by present flip 2122 is `0x78c47f80e0`, acquired at probe
+  t=74.117 after the same drawable was shown at t=74.066, so the drawable pool
+  was cycling normally at the point of failure.
+- The cross-queue waits were introduced by `c0e7ac9b4` (2026-12-01, "close the
+  final review of lifetime and ordering findings"). `5f7602880` (2026-12-05,
+  01:01) changed readback synchronization and present snapshots, but the failed
+  commit's own reason points at the F-6/N40 event wait, not the readback path.
+- The stall is not deterministic across builds of the same commit: a run with
+  the diagnostic build reached 4:32 before the failure, and two shorter runs
+  ended at 2:00–2:30 without it. Treat it as a race, not a simple regression
+  from a single commit.
+
+### 15.6 Artefacts
+
+The probe program is currently at `build/probe/mtl4_wait_test.mm` (build tree,
+not tracked). The raw capture is the run directory above; the full witness is
+in the RPCS3 log rows named in §15.1. The diagnostic fields and dump paths are
+in `MTLCommandRecorder.{h,cpp}` in the same commit as this section.
