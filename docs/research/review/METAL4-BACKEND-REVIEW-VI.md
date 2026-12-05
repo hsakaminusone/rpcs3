@@ -95,11 +95,17 @@ Legend:
 
 | Group | Status |
 |---|---|
-| **F (High)** | F-1 ✔, F-2 ✔, F-3 ✔\* (B-3), F-4 ✔\* (B-11), F-5 ✔ (CI is a token check only, X-6), F-6 ✔ but gated globally (B-5) |
-| **M** | Fixed: 2\*, 3, 4, 5, 6, 8, 10, 11, 12\*, 13, 15, 16, 17, 19. Partial: M-1 (no-op under B-5), M-7 (heap reuse needs an exact size), M-14 (idle window not continuous; flush is synchronous), M-18 (8 KB copy per multi-subdraw clause), M-20 (Metal still blocks on first use) |
-| **L** | Most fixed. Open: L-2, L-3 (vertex textures still refused), L-5 (wide lines), L-7 (672 comment lines with internal IDs, 277 `file:line` citations; see X-3), L-8, L-10. L-34 is a regression (B-1) |
-| **P** | Fixed: P-1, 3, 4, 5, 6, 7, 8, 12, 13, 14. Partial: P-2, P-9. **Worse:** P-10 (per-draw depth copy, P-6). Open: P-15, P-16 (three write-barrier loops now) |
-| **A** | A-1 done (but see P-4). A-9 done with issues (B-6, B-7). Partial: A-2, A-3, A-5, A-6, A-7. Open: A-4 (bindless), A-8 (zero-copy vertex streams) |
+| **F (High)** | F-1 ✔, F-2 ✔, F-3 ✔ (B-3 fixed), F-4 ✔ (B-11 fixed), F-5 ✔ (CI is a token check only, X-6), F-6 ✔ (B-5 fixed; only snapshots take the present gate, by design) |
+| **M** | All fixed: 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 15, 16, 17, 19, plus M-1 (`surface_cache::trim`), M-7 (empty-heap reuse + timeline GC), M-14 (continuous idle window + background flush worker), M-18 (lazy transform-constant capture), M-20 (interpreter variants compile in `rpcs3_test`) |
+| **L** | Most fixed; L-2 ✔ (sampled-attachment `AUDIT`), L-34 reverted (B-1). Open: L-3 (vertex textures, deferred), L-5 (wide lines, documented one-pixel parity), L-7 (comment hygiene, §7.8), L-8 (GPU sample tests), L-10 (`RSXFIFO` guard, shared code) |
+| **P** | All fixed: P-1–P-8, P-10 (ready queue), P-12–P-16 (P-15 `gpu_reference` is a no-op, P-16 is end_draw + one after bind). P-9 is dev-only diagnostics; its hot-path `getenv`s are `static const` |
+| **A** | A-1 done (but see P-4). A-9 done (B-6, B-7 fixed). Partial: A-2 (draw split, §7.1), A-3, A-5, A-6, A-7. Open: A-4 (bindless), A-8 (zero-copy vertex streams) |
+
+**Correctness and memory are closed.** The F, M and P rows were re-audited against
+the tree at `fd6aec71f`; the fixes are in `ce7582f6e`, `fd6aec71f` and the
+preceding working tree. The one finding that still needs a live capture is
+**B-13** (the RSX-thread self-fault): its log is demoted to `trace`, but the
+faulting reader cannot be found statically.
 
 A-2 made the problem it was meant to fix worse: `emit_geometry` grew from 1,971 to **2,257** lines and `end_draw` from 1,574 to **1,686**.
 
@@ -714,9 +720,42 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
   were removed from the live BLUS30443 config; the config-checker log no longer
   dereferences an unset path; and the settings dialog no longer references the
   removed Metal group boxes.
-- **Still open (§7.1, §7.3–§7.8).** The draw-pipeline split, the device-loss
-  state machine, per-entry resource fences, bindless argument buffers and the
-  comment-hygiene pass remain the incremental, high-risk work described in §7.
+- **Correctness and memory findings are closed.** The lifetime and reclamation
+  work is in the tree: B-5 stamps only snapshots with the present gate and keeps
+  a three-entry snapshot ring; B-6 gives each output tier its own temporary-image
+  teardown; B-14 flushes retired archive generations on a worker after a
+  continuous idle window; M-1 trims invalidated surfaces; M-7 reuses empty heaps
+  and retires them on the timeline; M-18 captures transform constants only when
+  they change; P-2 binds the conditional-render predicate in the vertex stage;
+  P-10 publishes completed link jobs through a ready queue; P-15 makes
+  `gpu_reference` a no-op and initialises only the attachment a clear does not
+  define; P-16 keeps the `end_draw` barrier loop plus the one after bind. The
+  review's status table above was updated to match.
+- **B-13 remains a live-capture item, not a code gap.** The per-frame
+  RSX-thread fault has no static reader; the log is at `trace`, and finding the
+  access needs one bounded run with the surface/texture lookup trace.
+- **§7.1 draw-pipeline split — the resolve stage is extracted.** `MTLDrawStages.h`
+  turns the clause's primitive and range shape into the host topology, the encode
+  mode (`single` / `instanced` / per-subrange) and the clamped host index count.
+  `emit_geometry` now encodes from that plan instead of deciding inline, so the
+  visitor and the draw share one flat-rotation rule. The stage touches no device,
+  recorder or ring, and `test_rsx_metal4_draw_stages.cpp` pins it with 12 tests.
+  The remaining stages (upload/stage, bind, encode) still live in the existing
+  pre-pass, binder and encode, and the long functions in §7.1's list are still to
+  be cut down.
+- **§7.3 device-loss lifecycle — the state machine is explicit.** `MTLDeviceLifecycle.h`
+  records `running → lost → draining → replaced` with edge-triggered loss
+  reporting, a single drain owner, and replacement only after a drain that
+  started. `device::note_lost`, `command_recorder::mark_device_lost` and
+  `MTLGSRender::release_cpu_state_on_loss` drive it at the existing points, so
+  behaviour is unchanged while the CPU-only teardown stage is named and asserted.
+  `test_rsx_metal4_device_lifecycle.cpp` covers the transition table and the
+  concurrent-loss edge (10 tests).
+- **Still open (§7.1 remainder, §7.4–§7.8).** The rest of the draw-pipeline split
+  and the long functions listed in §7.1, per-entry resource fences that remove
+  the global external fence, the declared-then-compiled render graph, interpreter
+  shadow/MSAA parity, bindless argument buffers and the comment-hygiene pass
+  remain the incremental, high-risk work described in §7.
 
 ---
 

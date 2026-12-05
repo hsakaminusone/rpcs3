@@ -731,6 +731,14 @@ namespace mtl
 
 	void MTLGSRender::release_cpu_state_on_loss()
 	{
+		// §7.3: this is the CPU-only teardown stage of the loss lifecycle.  The
+		// transition is what lets every subsystem assert that no GPU call below
+		// may use the device; the work itself is the same as before.
+		if (m_device)
+		{
+			m_device->lifecycle().begin_drain();
+		}
+
 		// The guest pages a texture section locked are still write-protected on
 		// the CPU.  The next guest write would fault into a renderer that no
 		// longer knows the section, which takes the emulator down.  Unlock them
@@ -760,6 +768,11 @@ namespace mtl
 			}
 		}
 
+		// The CPU state is released; the renderer is now replaceable.
+		if (m_device)
+		{
+			m_device->lifecycle().note_replaced();
+		}
 	}
 
 	void MTLGSRender::note_draw_dropped(const char* ring)

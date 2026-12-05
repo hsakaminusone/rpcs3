@@ -89,6 +89,7 @@ namespace mtl
 		m_task_options = dev.pipeline_task_options();
 		m_resources = &resources;
 		m_lost = &dev.lost_flag();
+		m_lifecycle = &dev.lifecycle();
 		m_feedback = std::make_shared<feedback_owner>();
 		m_feedback->recorder = this;
 
@@ -2497,6 +2498,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_compiler = nullptr;
 		m_resources = nullptr;
 		m_lost = nullptr;
+		m_lifecycle = nullptr;
 		return idle;
 	}
 
@@ -2701,6 +2703,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (m_lost)
 		{
 			m_lost->store(true, std::memory_order_release);
+		}
+
+		// 7.3: record the same loss in the device's lifecycle.  The state machine
+		// is edge-triggered, so the first reporter owns the single transition and
+		// later reporters (the present queue, a peer recorder) are no-ops.
+		if (m_lifecycle)
+		{
+			m_lifecycle->note_loss();
 		}
 	}
 

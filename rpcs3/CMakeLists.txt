@@ -210,6 +210,8 @@ if(BUILD_RPCS3_TESTS)
             tests/test_pair.cpp
             tests/test_rsx_cfg.cpp
             tests/test_rsx_fp_asm.cpp
+            tests/test_rsx_metal4_device_lifecycle.cpp
+            tests/test_rsx_metal4_draw_stages.cpp
             tests/test_rsx_metal4_format_roundtrip.cpp
             tests/test_rsx_metal4_fsr.cpp
             tests/test_rsx_metal4_interpreter.cpp
