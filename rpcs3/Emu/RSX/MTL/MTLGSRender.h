@@ -28,6 +28,11 @@ namespace MTL
 	class Texture;
 }
 
+namespace MTL4
+{
+	class RenderCommandEncoder;
+}
+
 namespace mtl
 {
 	class device;
@@ -133,6 +138,54 @@ namespace mtl
 		// touched by the draw path (posts) and the sync path (drains), so its
 		// definition lives in MTLFlushQueue.h.
 		struct flush_queue;
+
+		// §7.1 stage: the vertex upload.  It turns the subdraw's guest window into
+		// the persistent/volatile ring reservations and the interleaved layout the
+		// bind consumes.  The output is a plain struct so the encode can keep its
+		// own local names and the stage can be tested or replaced on its own.
+		struct vertex_upload
+		{
+			bool ok = false;
+			u32 vertex_count = 0;
+			u32 vertex_base = 0;
+			u32 persistent_bytes = 0;
+			u32 volatile_bytes = 0;
+			u32 persistent_base = 0;
+			u32 volatile_base = 0;
+			void* persistent_data = nullptr;
+			void* volatile_data = nullptr;
+			std::array<s32, 32> layout_data{};
+			u64 persistent_stream_id = 0;
+			u64 volatile_stream_id = 0;
+			u32 transform_constants_index = 0;
+			u64 transform_constants_ring = 0;
+		};
+
+		// Stage one subdraw's vertices into the frame's rings.  The guest reads
+		// were already resolved by prepare_draw_phase, so this only reserves ring
+		// space and writes the converted stream.  `dependencies` is the subdraw's
+		// pipeline-dependency mask; it decides whether the transform-constant
+		// block is re-uploaded.
+		vertex_upload stage_vertex_upload(const vertex_input_state& input, rsx::flags32_t dependencies);
+
+		// §7.1 stage: the encode.  Everything the draw needs is already in the
+		// encoder and the argument tables, so this stage only resolves the host
+		// topology and emits the draw(s).  It is the tail of the old
+		// emit_geometry, with its inputs named instead of captured.
+		struct subdraw_encode
+		{
+			const vertex_input_state* input = nullptr;
+			MTL4::RenderCommandEncoder* encoder = nullptr;
+			bool flat = false;
+			u64 index_address = 0;
+			u32 vertex_base = 0;
+			u32 vertex_count = 0;
+			u32 persistent_bytes = 0;
+			u32 volatile_bytes = 0;
+			u32 sub_index = 0;
+		};
+
+		void encode_subdraw(const subdraw_encode& encode);
 
 		// Open the frame's command buffer on the next ring slot.  Called once per
 		// frame, before the first pass, because the ring's slot is only reusable

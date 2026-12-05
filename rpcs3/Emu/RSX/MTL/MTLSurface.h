@@ -96,33 +96,33 @@ namespace mtl
 		// invalidated_resources list.  A Metal 4 command buffer holds no strong
 		// reference to the textures it renders into or samples, so a refcount of
 		// zero does not mean the GPU is done with the image.  Remember the commit
-		// value of each queue that could still reference it, and let the store
-		// reuse it only once both timelines have reached those values (A-3).
+		// value of the RSX queue that could still reference it, and let the store
+		// reuse it once that timeline has reached it (A-3).
+		//
+		// §7.4: the present timeline is deliberately not stamped here.  Present
+		// composes a snapshot, never a live surface (B-5), so a surface has no
+		// present use to wait for; the snapshot release carries its own present
+		// fence.  Keeping a present value on the surface only made every
+		// invalidation wait for the last composition for no correctness gain.
 		void stamp_invalidated()
 		{
 			if (m_resources)
 			{
 				frame_tag = m_resources->frame_serial();
 				rsx_value = m_resources->open_commit_value();
-				present_value = m_resources->present_value();
 			}
 		}
 
 		bool is_reusable_now() const
 		{
-			// B-5: the present queue reads the snapshot, not the surface, so a
-			// busy present timeline must not hold every invalidated surface.
-			return !m_resources ||
-				(m_resources->rsx_complete(rsx_value) &&
-				 m_resources->present_complete(present_value));
+			return !m_resources || m_resources->rsx_complete(rsx_value);
 		}
 
 		// The frame the surface was invalidated in.  Only the trim age reads it.
 		u64 frame_tag = 0;
-		// The commit values of the last use on each queue (A-3).  Zero means no
-		// recorded work could reference the surface.
+		// The RSX commit value of the last use.  Zero means no recorded work
+		// could reference the surface.
 		u64 rsx_value = 0;
-		u64 present_value = 0;
 
 	private:
 		void create(u32 address, u16 width, u16 height, u16 pitch, rsx::surface_antialiasing antialias, const rsx::surface_scaling_config_t& scaling, MTL::PixelFormat format, u8 bpp, bool depth);

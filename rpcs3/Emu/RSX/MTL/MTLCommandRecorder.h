@@ -501,7 +501,10 @@ namespace mtl
 		// hung work belongs to another queue.  When one recorder sees the loss it
 		// dumps every other live recorder's pending submits and their encoded
 		// work, so a present-queue timeout still names the RSX commit and draw.
-		void dump_peer_witnesses(const char* why);
+		// `waited_value` is dumped even when the peer's timeline has since passed
+		// it: the failed commit waited on that exact value, so its draws are the
+		// ones to inspect even though the post-error event may read past it.
+		void dump_peer_witnesses(const char* why, u64 waited_value = 0);
 		// Dump the RSX-side hang witness exactly once, from whichever wait or
 		// frame boundary noticed the loss first.
 		void dump_hang_witness(const char* why);
@@ -582,7 +585,7 @@ namespace mtl
 		resolve_params_block alloc_resolve_params();
 		bool allocate_slot(frame_slot& slot);
 		u64 commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer, const char* what);
-		void on_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what);
+		void on_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion);
 
 		// True when the slot's last commit has reached the GPU.  One atomic load,
 		// so a wait that is already satisfied costs the same as a test (SY14).
@@ -611,7 +614,9 @@ namespace mtl
 		bool recycle_slot(const char* what);
 
 		// Latch device loss.  Recording stops; nothing in flight is freed.
-		void mark_device_lost(const char* why);
+		// `waited_value` is the cross-queue value the failing commit waited on,
+		// when the reporter knows it, so the peer dump prints that commit's work.
+		void mark_device_lost(const char* why, u64 waited_value = 0);
 
 		// EXCISE-BEGIN submit-watchdog-decl
 		// Report a submit that has not completed within the probe watchdog.  This
@@ -771,10 +776,27 @@ namespace mtl
 			std::atomic<u32> heaviest_vp{0};
 			std::atomic<u32> heaviest_fp{0};
 			// EXCISE-END fault-witness-summary-fields
+			// The cross-queue wait this commit carried, when it is the first commit
+			// after a wait_for_event().  `*_issue` is the signalled value when the
+			// wait was queued; `*_commit` is the value when the commit was made.
+			// GPU start/end come from the feedback: a commit that never started
+			// has start 0, which separates a bad wait from hung work of its own.
+			std::atomic<u64> wait_value{0};
+			std::atomic<u64> wait_signaled_issue{0};
+			std::atomic<u64> wait_signaled_commit{0};
+			std::atomic<MTL::SharedEvent*> wait_event{nullptr};
+			std::atomic<f64> gpu_start{0.0};
+			std::atomic<f64> gpu_end{0.0};
+			std::atomic<u32> failed{0};
 		};
 		static constexpr u32 recent_submit_count = 32;
 		recent_submit m_recent_submits[recent_submit_count]{};
 		std::atomic<u32> m_recent_submit_cursor{0};
+		// The submit record for one completion value.  A feedback that fails is
+		// delivered while commit_slot is still inside m_queue->commit(), before
+		// the completion counter advances, so the record is published before the
+		// commit and found by value rather than by the ring cursor.
+		recent_submit* find_recent_submit(u64 value);
 
 		// EXCISE-BEGIN fault-witness-state
 		// TODO(excise): level 2; see note_fault_draw()/note_fault_command().  The
@@ -785,7 +807,7 @@ namespace mtl
 		// The rings are per slot.  The failing commit is the most recent one on
 		// its slot, and the other slots keep encoding while the error is reported,
 		// so a shared ring would evict the failing slot's draws before the dump.
-		static constexpr u32 fault_draw_capacity = 128;
+		static constexpr u32 fault_draw_capacity = 1024;
 		static constexpr u32 fault_command_capacity = 48;
 		fault_draw m_fault_draws[frame_slot_count][fault_draw_capacity]{};
 		fault_command m_fault_commands[frame_slot_count][fault_command_capacity]{};
@@ -805,6 +827,12 @@ namespace mtl
 		// so this names the value the RSX queue never reached.  The waited event's
 		// own progress is printed by its owning recorder, which knows its type.
 		std::atomic<u64> m_last_wait_value{0};
+		// The wait the next commit carries.  A recorder issues at most one cross-
+		// queue wait before the commit that depends on it; the commit records and
+		// clears these so the witness names the exact commit and value.
+		std::atomic<MTL::SharedEvent*> m_pending_wait_event{nullptr};
+		std::atomic<u64> m_pending_wait_value{0};
+		std::atomic<u64> m_pending_wait_signaled{0};
 		// EXCISE-END fault-witness-wait-target
 		MTL::Buffer* m_label_staging = nullptr;
 		// The per-slot resolve-parameter regions (L32).  One buffer, one region per

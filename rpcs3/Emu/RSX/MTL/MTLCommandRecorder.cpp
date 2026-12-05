@@ -1971,6 +1971,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			const u64 submitted = r.submitted_ns.load(std::memory_order_relaxed);
 			const f64 age_ms = (submitted && now_ns >= submitted) ? static_cast<f64>(now_ns - submitted) * 1e-6 : 0.0;
 			const bool done = value <= signaled;
+			const bool failed = r.failed.load(std::memory_order_relaxed) != 0;
 
 			if (!done)
 			{
@@ -1978,10 +1979,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			}
 
 			const char* const what = r.what.load(std::memory_order_relaxed);
+			MTL::SharedEvent* const wait_event = r.wait_event.load(std::memory_order_relaxed);
+			const u64 wait_now = wait_event ? wait_event->signaledValue() : 0;
+			const char* const state = failed ? "FAILED " : (done ? "done   " : "PENDING");
 
 			rsx_log.error("  submit %llu (%s) %s age %8.1f ms: slot %u buffer %u stamps %u labels %u upload %llu/%llu "
-				"draws %u interp %u heaviest id %u vtx %u inst %u span %u vp %u fp %u",
-				static_cast<unsigned long long>(value), what ? what : "?", done ? "done   " : "PENDING",
+				"draws %u interp %u heaviest id %u vtx %u inst %u span %u vp %u fp %u "
+				"wait %llu issue/commit/now %llu/%llu/%llu gpu %.3f..%.3f",
+				static_cast<unsigned long long>(value), what ? what : "?", state,
 				age_ms, r.index.load(std::memory_order_relaxed), r.buffer.load(std::memory_order_relaxed),
 				r.stamps.load(std::memory_order_relaxed), r.labels.load(std::memory_order_relaxed),
 				static_cast<unsigned long long>(r.upload.load(std::memory_order_relaxed)),
@@ -1989,14 +1994,19 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				r.draws.load(std::memory_order_relaxed), r.interpreter_draws.load(std::memory_order_relaxed),
 				r.heaviest_draw.load(std::memory_order_relaxed), r.heaviest_vertices.load(std::memory_order_relaxed),
 				r.heaviest_instances.load(std::memory_order_relaxed), r.heaviest_span.load(std::memory_order_relaxed),
-				r.heaviest_vp.load(std::memory_order_relaxed), r.heaviest_fp.load(std::memory_order_relaxed));
+				r.heaviest_vp.load(std::memory_order_relaxed), r.heaviest_fp.load(std::memory_order_relaxed),
+				static_cast<unsigned long long>(r.wait_value.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(r.wait_signaled_issue.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(r.wait_signaled_commit.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(wait_now),
+				r.gpu_start.load(std::memory_order_relaxed), r.gpu_end.load(std::memory_order_relaxed));
 		}
 
 		rsx_log.error("Metal 4: %s recorder: %u submit(s) pending above signalled %llu",
 			m_debug_name, pending, static_cast<unsigned long long>(signaled));
 	}
 
-	void command_recorder::dump_peer_witnesses(const char* why)
+	void command_recorder::dump_peer_witnesses(const char* why, u64 waited_value)
 	{
 		if (!probe::at_least(2))
 		{
@@ -2031,6 +2041,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				{
 					peer->dump_fault_witness_for_value(value);
 				}
+			}
+
+			// The failed commit's wait target is dumped even when the peer's event has
+			// since passed it.  Teardown can signal a dead queue's event, so the
+			// post-error "signalled" value must not suppress the only work that can
+			// explain the wait.
+			if (waited_value)
+			{
+				peer->dump_fault_witness_for_value(waited_value);
 			}
 
 			// The peer's own wait/boundary dump is now redundant.
@@ -2622,13 +2641,19 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// EXCISE-BEGIN fault-witness-wait-target
 		// TODO(excise): level 2; the value a timeout names.  The present queue waits
 		// on the RSX recorder's event; if that commit times out, this is the value
-		// the RSX queue never reached.
+		// the RSX queue never reached.  The next commit records both when the wait
+		// was issued and when that commit was made, so a later witness can tell
+		// "already satisfied at hand-over" from "never reached".
+		auto* const shared_event = static_cast<MTL::SharedEvent*>(event);
 		m_last_wait_value.store(value, std::memory_order_relaxed);
+		m_pending_wait_event.store(shared_event, std::memory_order_relaxed);
+		m_pending_wait_value.store(value, std::memory_order_relaxed);
+		m_pending_wait_signaled.store(shared_event->signaledValue(), std::memory_order_relaxed);
 		// EXCISE-END fault-witness-wait-target
 		m_queue->wait(event, value);
 	}
 
-	void command_recorder::mark_device_lost(const char* why)
+	void command_recorder::mark_device_lost(const char* why, u64 waited_value)
 	{
 		// S-6: a CPU wait can time out while the present queue, not the RSX queue,
 		// is the one that has not finished.  The frame-open wait is GPU-side and
@@ -2697,7 +2722,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// the one holding the scene draws.  Each recorder dumps its own witness when
 		// it first learns of the loss, and the recorder that saw it dumps its peers.
 		dump_hang_witness(why);
-		dump_peer_witnesses(why);
+		dump_peer_witnesses(why, waited_value);
 		// EXCISE-END fault-witness-hang
 
 		if (m_lost)
@@ -3913,57 +3938,18 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// MTL4CommandQueue::commit; KK builds one per submit in kk_queue_commit).  A
 		// reused instance delivers feedback for its first commit alone, which leaves
 		// the slot in flight and stops the frame ring (REVIEW-FINDINGS.md, F17).
-		MTL4::CommitOptions* options = nullptr;
+		//
+		// The submit record is published before the commit, not after it.  Metal can
+		// deliver a failed commit's feedback from inside m_queue->commit(), while
+		// the completion counter still holds the previous value and the old code had
+		// not written the record yet.  That is why a failed present commit appeared
+		// as "0 pending" and its wait target's work was never dumped.
+		const u64 completion = m_completion_sequence + 1;
+		const u64 wait_value = m_pending_wait_value.exchange(0, std::memory_order_relaxed);
+		auto* const wait_event = m_pending_wait_event.exchange(nullptr, std::memory_order_relaxed);
+		const u64 wait_signaled_issue = m_pending_wait_signaled.exchange(0, std::memory_order_relaxed);
+		const u64 wait_signaled_commit = wait_event ? wait_event->signaledValue() : 0;
 
-		{
-			// TODO(excise): level 1; block timer.
-			MTL_PERF_SCOPE(1, "recorder/commit slot/options");
-			options = MTL4::CommitOptions::alloc()->init();
-
-			// The block captures the owner, not the recorder, so it can outlive
-			// shutdown without dereferencing freed state (L3).
-			std::shared_ptr<feedback_owner> owner = m_feedback;
-
-			if (owner)
-			{
-				owner->in_flight.fetch_add(1, std::memory_order_acq_rel);
-				options->addFeedbackHandler([owner, index, what](MTL4::CommitFeedback* feedback)
-					{
-						{
-							std::lock_guard lock(owner->lock);
-
-							if (owner->recorder)
-							{
-								owner->recorder->on_feedback(index, feedback, what);
-							}
-						}
-
-						owner->in_flight.fetch_sub(1, std::memory_order_acq_rel);
-					});
-			}
-		}
-
-		const MTL4::CommandBuffer* buffers[] = {buffer};
-
-		{
-			// TODO(excise): level 1; block timer.
-			MTL_PERF_SCOPE(1, "recorder/commit slot/queue commit");
-			m_queue->commit(buffers, 1, options);
-		}
-
-		options->release();
-
-		// The queue signals the event after this commit's work, so one monotone
-		// value per commit tells the CPU when the slot has run.  This is the only
-		// completion point the waits use; the feedback handler stays for the
-		// commit-diagnostic counters and the query gate (SY14).
-		const u64 completion = ++m_completion_sequence;
-		slot.completion_value = completion;
-		m_queue->signalEvent(m_completion_event, completion);
-
-		// The last submits are kept for the lost-device report (recent_submit).
-		// Fields are stored before `value`, and `value` is the release store a
-		// reader acquires, so a live entry never exposes half-written fields.
 		{
 			const u32 cursor = m_recent_submit_cursor.load(std::memory_order_relaxed);
 			recent_submit& recent = m_recent_submits[cursor];
@@ -3997,11 +3983,66 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.buffer_heaviest_vp = 0;
 			slot.buffer_heaviest_fp = 0;
 			// EXCISE-END fault-witness-summary-commit
+			recent.wait_value.store(wait_value, std::memory_order_relaxed);
+			recent.wait_signaled_issue.store(wait_signaled_issue, std::memory_order_relaxed);
+			recent.wait_signaled_commit.store(wait_signaled_commit, std::memory_order_relaxed);
+			recent.wait_event.store(wait_event, std::memory_order_relaxed);
+			recent.gpu_start.store(0.0, std::memory_order_relaxed);
+			recent.gpu_end.store(0.0, std::memory_order_relaxed);
+			recent.failed.store(0, std::memory_order_relaxed);
 			recent.what.store(what, std::memory_order_relaxed);
 			recent.value.store(completion, std::memory_order_release);
 
 			m_recent_submit_cursor.store((cursor + 1u) % recent_submit_count, std::memory_order_release);
 		}
+
+		MTL4::CommitOptions* options = nullptr;
+
+		{
+			// TODO(excise): level 1; block timer.
+			MTL_PERF_SCOPE(1, "recorder/commit slot/options");
+			options = MTL4::CommitOptions::alloc()->init();
+
+			// The block captures the owner, not the recorder, so it can outlive
+			// shutdown without dereferencing freed state (L3).
+			std::shared_ptr<feedback_owner> owner = m_feedback;
+
+			if (owner)
+			{
+				owner->in_flight.fetch_add(1, std::memory_order_acq_rel);
+				options->addFeedbackHandler([owner, index, what, completion](MTL4::CommitFeedback* feedback)
+					{
+						{
+							std::lock_guard lock(owner->lock);
+
+							if (owner->recorder)
+							{
+								owner->recorder->on_feedback(index, feedback, what, completion);
+							}
+						}
+
+						owner->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+					});
+			}
+		}
+
+		const MTL4::CommandBuffer* buffers[] = {buffer};
+
+		{
+			// TODO(excise): level 1; block timer.
+			MTL_PERF_SCOPE(1, "recorder/commit slot/queue commit");
+			m_queue->commit(buffers, 1, options);
+		}
+
+		options->release();
+
+		// The queue signals the event after this commit's work, so one monotone
+		// value per commit tells the CPU when the slot has run.  This is the only
+		// completion point the waits use; the feedback handler stays for the
+		// commit-diagnostic counters and the query gate (SY14).
+		++m_completion_sequence;
+		slot.completion_value = completion;
+		m_queue->signalEvent(m_completion_event, completion);
 
 		// TODO(excise): level 3; the submit trace.  It is a trace, not the failure
 		// record: the ring above is what survives a long run.
@@ -4029,7 +4070,20 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return completion;
 	}
 
-	void command_recorder::on_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what)
+	command_recorder::recent_submit* command_recorder::find_recent_submit(u64 value)
+	{
+		for (recent_submit& recent : m_recent_submits)
+		{
+			if (recent.value.load(std::memory_order_acquire) == value)
+			{
+				return &recent;
+			}
+		}
+
+		return nullptr;
+	}
+
+	void command_recorder::on_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/feedback");
@@ -4038,8 +4092,26 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// TODO(excise): level 2; the commit feedback arrived (area M session classifier).
 		MTL_PROBE_LATCH(2, "frame/feedback delivered");
 
+		// The record is published before the commit, so this also resolves a
+		// feedback delivered synchronously from inside m_queue->commit().  The GPU
+		// timing is stored on it either way: a start of zero means the commit never
+		// began, which separates a wait that was never satisfied from work of its
+		// own that ran too long.
+		recent_submit* const recent = find_recent_submit(completion);
+
+		if (recent)
+		{
+			recent->gpu_start.store(feedback->GPUStartTime(), std::memory_order_relaxed);
+			recent->gpu_end.store(feedback->GPUEndTime(), std::memory_order_relaxed);
+		}
+
 		if (NS::Error* error = feedback->error())
 		{
+			if (recent)
+			{
+				recent->failed.store(1, std::memory_order_relaxed);
+			}
+
 			// TODO(excise): level 2; the commit failed (area F, Metal faults).
 			MTL_PROBE_LATCH(2, "fault/commit failed");
 
@@ -4074,16 +4146,51 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			}
 
 			// EXCISE-BEGIN fault-witness-wait-target-report
-			// The value the present queue was waiting for, and how far the waited
-			// event has got.  This turns "a timeout" into "the RSX timeline stopped
-			// at N while the present wanted M".
+			// The exact wait this commit carried, and the waited event's progress
+			// when the wait was issued, when the commit was made, and when the error
+			// arrived.  The three values distinguish a stale wait from one that was
+			// still ahead at commit, which the old single "last wait" line could not.
+			u64 wait_value = m_last_wait_value.load(std::memory_order_relaxed);
+
+			if (recent)
 			{
-				const u64 wait_value = m_last_wait_value.load(std::memory_order_relaxed);
+				wait_value = recent->wait_value.load(std::memory_order_relaxed);
+				MTL::SharedEvent* const event = recent->wait_event.load(std::memory_order_relaxed);
+				const u64 issue = recent->wait_signaled_issue.load(std::memory_order_relaxed);
+				const u64 commit = recent->wait_signaled_commit.load(std::memory_order_relaxed);
+				const u64 now = event ? event->signaledValue() : 0;
+
+				reason += " [commit " + std::to_string(static_cast<unsigned long long>(completion));
 
 				if (wait_value)
 				{
-					reason += " [last cross-queue wait for value " + std::to_string(static_cast<unsigned long long>(wait_value)) + "]";
+					reason += " waited for " + std::to_string(static_cast<unsigned long long>(wait_value));
+					reason += ", waited event issue/commit/now " + std::to_string(static_cast<unsigned long long>(issue));
+					reason += "/" + std::to_string(static_cast<unsigned long long>(commit));
+					reason += "/" + std::to_string(static_cast<unsigned long long>(now));
+					reason += (commit >= wait_value) ? " (already reached at commit)" : " (still ahead at commit)";
 				}
+
+				const f64 gpu_start = recent->gpu_start.load(std::memory_order_relaxed);
+				const f64 gpu_end = recent->gpu_end.load(std::memory_order_relaxed);
+				reason += ", gpu ";
+
+				if (gpu_start > 0.0)
+				{
+					reason += "started at " + std::to_string(gpu_start);
+					reason += (gpu_end > gpu_start) ? ", finished" : ", did not finish";
+				}
+				else
+				{
+					reason += "never started";
+				}
+
+				reason += "]";
+			}
+			else if (wait_value)
+			{
+				reason += " [no submit record for the failed commit; last cross-queue wait for value " +
+					std::to_string(static_cast<unsigned long long>(wait_value)) + "]";
 			}
 			// EXCISE-END fault-witness-wait-target-report
 
@@ -4092,7 +4199,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// EXCISE-BEGIN fault-witness-dump
 			dump_fault_witness(index);
 			// EXCISE-END fault-witness-dump
-			mark_device_lost(reason.c_str());
+			mark_device_lost(reason.c_str(), wait_value);
 			return;
 		}
 

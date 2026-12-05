@@ -1089,6 +1089,339 @@ namespace mtl
 			RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state));
 	}
 
+	MTLGSRender::vertex_upload MTLGSRender::stage_vertex_upload(const vertex_input_state& input, rsx::flags32_t dependencies)
+	{
+		frame_resources& frame = *m_frame_resources;
+		auto& draw_call = m_ctx->register_state->current_draw_clause;
+
+		// The vertex upload.  The stream rings are bound once per frame, so only
+		// the ring offsets travel per draw (HLD-05 §3.5).  The window is the
+		// resolve stage's pure decision (MTLDrawStages.h); the ring allocation
+		// below is the only device-facing part.
+		const draw::window window = draw::stage_window({
+			input.min_index, input.max_index, input.index_rebase, input.converted_to_list,
+			m_ctx->register_state->vertex_data_base_index() });
+		const u32 vertex_count = window.count;
+		const u32 vertex_base = window.base;
+
+		const std::pair<u32, u32> required = RSX(m_ctx)->GRAPH_frontend().calculate_memory_requirements(
+			frame.vertex_layout, vertex_base, vertex_count);
+
+		u32 persistent_base = 0;
+		u32 volatile_base = 0;
+		void* persistent_data = nullptr;
+		void* volatile_data = nullptr;
+
+		// P-7: a repeated vertex range reuses the converted bytes in the persistent
+		// ring.  The cache is only sound when one interleaved block describes the
+		// stream and the clause is not an inlined array (VKVertexBuffers.cpp:252-283),
+		// and only while the ring generation that holds the offsets is live.
+		bool persistent_cached = false;
+		u32 cache_address = 0;
+		bool cacheable = required.first && !g_cfg.video.disable_vertex_cache &&
+			frame.vertex_layout.interleaved_blocks.size() == 1 &&
+			draw_call.command != rsx::draw_command::inlined_array;
+
+		if (cacheable)
+		{
+			const auto& block = *frame.vertex_layout.interleaved_blocks[0];
+			cache_address = block.real_offset_address + vertex_base * block.attribute_stride;
+
+			const u32 generation = frame.constants.persistent_stream().generation();
+			if (frame.vertex_cache_generation != generation)
+			{
+				frame.vertex_cache.purge();
+				frame.vertex_cache_generation = generation;
+			}
+
+			if (const auto* cached = frame.vertex_cache.find_vertex_range(cache_address, required.first))
+			{
+				persistent_base = cached->offset_in_heap;
+				persistent_cached = true;
+				m_ctx->stats.vertex_cache_request_count++;
+			}
+			else
+			{
+				m_ctx->stats.vertex_cache_miss_count++;
+			}
+		}
+
+		if (required.first && !persistent_cached)
+		{
+			persistent_data = frame.constants.persistent_stream().alloc(required.first, persistent_base);
+
+			if (!persistent_data)
+			{
+				// TODO(excise): level 2; a draw the vertex ring could not hold is
+				// dropped silently, which is one way a quad disappears.
+				note_draw_dropped("vertex-persistent");
+				MTL_PROBE_LATCH(2, "draw/skipped ring exhausted persistent");
+				return {};
+			}
+
+			if (cacheable)
+			{
+				frame.vertex_cache.store_range(cache_address, required.first, persistent_base);
+			}
+		}
+
+		if (required.second)
+		{
+			volatile_data = frame.constants.volatile_stream().alloc(required.second, volatile_base);
+
+			if (!volatile_data)
+			{
+				// TODO(excise): level 2; see the persistent site.
+				note_draw_dropped("vertex-volatile");
+				MTL_PROBE_LATCH(2, "draw/skipped ring exhausted volatile");
+				return {};
+			}
+		}
+
+		// The descriptor pairs are built from the live array offsets, which are
+		// this subdraw's now.  The draw parameters carry a copy.
+		std::array<s32, 32> layout_data{};
+		RSX(m_ctx)->GRAPH_frontend().fill_vertex_layout_state(
+			frame.vertex_layout,
+			m_ctx->program.vp_metadata,
+			vertex_base,
+			vertex_count,
+			layout_data.data(),
+			persistent_base,
+			volatile_base);
+
+		// The rings can grow between subdraws, so each subdraw carries the
+		// resource id its own reservation was made in (R3-3).  A retired ring
+		// lives until the next begin_frame.
+		const u64 persistent_stream_id = frame.constants.persistent_stream().resource_id()._impl;
+		const u64 volatile_stream_id = frame.constants.volatile_stream().resource_id()._impl;
+
+		// QW3/P-2: the transform constants this subdraw reads, uploaded now,
+		// while its own registers are live.  The block is latched across draws;
+		// only a change, a ring grow or a fresh frame re-uploads it.
+		const bool transform_changed =
+			(dependencies & rsx::transform_constants_changed) ||
+			m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::transform_constants);
+
+		if (transform_changed ||
+			!frame.transform_constants_valid ||
+			frame.transform_constants_ring != frame.constants.vertex_constants_address())
+		{
+			vec4_block* block = frame.constants.alloc_transform_constants();
+
+			if (!block)
+			{
+				// TODO(excise): level 2; a draw the constant ring could not hold.
+				note_draw_dropped("transform-constants");
+				return {};
+			}
+
+			const std::span<const u16> reloc_table = (frame.compiled_vertex && !frame.compiled_vertex->has_indexed_constants)
+				? std::span<const u16>(frame.compiled_vertex->constant_ids)
+				: std::span<const u16>{};
+
+			RSX(m_ctx)->GRAPH_frontend().fill_vertex_program_constants_data(block, reloc_table);
+
+			frame.transform_constants_index = frame.constants.transform_constants_index();
+			frame.transform_constants_ring = frame.constants.vertex_constants_address();
+			frame.transform_constants_valid = true;
+			m_ctx->draw_state.dirty.clear(rsx::draw_state_t::group::transform_constants);
+		}
+
+		// The encode binds this subdraw's own ring, because a later subdraw may
+		// have grown it and retired the buffer this index was written in (R3-3).
+		const u32 transform_constants_index = frame.transform_constants_index;
+		const u64 transform_constants_ring = frame.transform_constants_ring;
+
+		m_ctx->stats.setup_time += m_profiler.duration();
+
+		if (persistent_data || volatile_data)
+		{
+			// TODO(excise): level 1; block timer.
+			MTL_PERF_SCOPE(1, "draw/vertex upload");
+			RSX(m_ctx)->GRAPH_frontend().write_vertex_data_to_memory(frame.vertex_layout, vertex_base,
+				vertex_count, persistent_data, volatile_data);
+		}
+
+		m_ctx->stats.vertex_upload_time += m_profiler.duration();
+
+		vertex_upload out;
+		out.ok = true;
+		out.vertex_count = vertex_count;
+		out.vertex_base = vertex_base;
+		out.persistent_bytes = required.first;
+		out.volatile_bytes = required.second;
+		out.persistent_base = persistent_base;
+		out.volatile_base = volatile_base;
+		out.persistent_data = persistent_data;
+		out.volatile_data = volatile_data;
+		out.layout_data = layout_data;
+		out.persistent_stream_id = persistent_stream_id;
+		out.volatile_stream_id = volatile_stream_id;
+		out.transform_constants_index = transform_constants_index;
+		out.transform_constants_ring = transform_constants_ring;
+		return out;
+	}
+
+	void MTLGSRender::encode_subdraw(const subdraw_encode& encode)
+	{
+		const vertex_input_state& input = *encode.input;
+		MTL4::RenderCommandEncoder* const encoder = encode.encoder;
+		auto& draw_call = m_ctx->register_state->current_draw_clause;
+		frame_resources& frame = *m_frame_resources;
+		const bool flat = encode.flat;
+		const u64 index_address = encode.index_address;
+		const u32 vertex_base = encode.vertex_base;
+		const u32 vertex_count = encode.vertex_count;
+
+		// 7.1 resolve stage: the host topology and the encode mode are a pure
+		// decision, so they live beside the flat-rotation predicate and are
+		// unit-tested without a device (MTLDrawStages.h).
+		const draw::plan draw_plan = draw::resolve({
+			draw_call.primitive, input.converted_to_list, flat,
+			draw_call.is_single_draw(), draw_call.is_trivial_instanced_draw, draw_call.pass_count() });
+		const MTL::PrimitiveType primitive = get_primitive_type(draw_plan.primitive, flat);
+
+		// A ZCULL query that started or ended between draws takes effect on the
+		// encoder that carries the following draws (MTLZCULL.h).
+		frame.zcull_control.apply(encoder);
+
+		// EXCISE-BEGIN draw-form-probes
+		// The submitted geometry and its index form (area I, area N).  A draw
+		// with no vertices and a draw with vertices are different signatures, and
+		// so are an indexed and a non-indexed draw.
+		MTL_PROBE_TOTAL(2, "draw/vertices submitted", input.vertex_draw_count);
+		if (input.has_index_buffer)
+		{
+			MTL_PROBE_LATCH(2, "draw/indexed");
+		}
+		else
+		{
+			MTL_PROBE_LATCH(2, "draw/not indexed");
+		}
+
+		if (input.vertex_draw_count)
+		{
+			MTL_PROBE_LATCH(2, "draw/nonempty");
+		}
+		else
+		{
+			MTL_PROBE_LATCH(2, "draw/empty");
+		}
+		MTL_PROBE_HISTOGRAM(2, "draw metal primitive", static_cast<u32>(primitive), "metal primitive type");
+		// EXCISE-END draw-form-probes
+
+		// EXCISE-BEGIN fault-witness-draw
+		// TODO(excise): level 2; the draw as the command buffer captured it.  The
+		// GPU fault arrives asynchronously on the feedback thread, so this is the
+		// only record of what the failing slot was asked to execute.  It is taken
+		// after the state bind and before the draw is encoded.
+		if (probe::at_least(2))
+		{
+			command_recorder::fault_draw witness;
+			witness.index_address = index_address + input.index_offset;
+			witness.pipeline_state = reinterpret_cast<u64>(frame.current_pipeline_state);
+			witness.draw_id = diagnostic_global_draw_id;
+			witness.subdraw = encode.sub_index;
+			witness.primitive = static_cast<u32>(draw_call.primitive);
+			witness.flags = (input.has_index_buffer ? 1u : 0u) | (input.index_rebase ? 2u : 0u) |
+				(frame.interpreter_active ? 4u : 0u);
+			witness.index_type = static_cast<u32>(input.index_type);
+			witness.index_length = input.index_length;
+			witness.index_count = input.vertex_draw_count;
+			witness.vertex_base = vertex_base;
+			witness.vertex_count = vertex_count;
+			witness.min_index = input.min_index;
+			witness.max_index = input.max_index;
+			witness.persistent_bytes = static_cast<u32>(encode.persistent_bytes);
+			witness.volatile_bytes = static_cast<u32>(encode.volatile_bytes);
+			witness.color0 = m_ctx->fb.layout.color_addresses[0];
+			witness.depth = m_ctx->fb.layout.zeta_address;
+			witness.width = m_ctx->fb.layout.width;
+			witness.height = m_ctx->fb.layout.height;
+			witness.vp_id = frame.current_vp_id;
+			witness.fp_id = frame.current_fp_id;
+			witness.pipeline_key = frame.current_pipeline_key;
+			witness.interpreter = frame.interpreter_active ? 1u : 0u;
+			witness.index_ring_base = frame.constants.index_ring().address();
+			witness.index_ring_capacity = frame.constants.index_ring().capacity();
+			witness.index_offset = input.index_offset;
+			witness.index_generation = frame.constants.index_ring().generation();
+			frame.recorder.note_fault_draw(witness);
+		}
+		// EXCISE-END fault-witness-draw
+
+		if (input.has_index_buffer)
+		{
+			const MTL::IndexType index_type = get_index_type(input.index_type);
+			// The index ring can grow between subdraws; the address is the one this
+			// subdraw's offset belongs to (R3-3).
+			const MTL::GPUAddress index_buffer_address = index_address + input.index_offset;
+			const u32 type_size = ::get_index_type_size(input.index_type);
+
+			if (draw_plan.mode == draw::encode_mode::instanced)
+			{
+				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
+					index_buffer_address, input.index_length, draw_plan.instance_count, 0, 0);
+			}
+			else if (draw_plan.mode == draw::encode_mode::single)
+			{
+				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
+					index_buffer_address, input.index_length, 1, 0, 0);
+			}
+			else
+			{
+				// One draw per clause subrange: a primitive_restart_barrier inside
+				// the clause ends a strip, so the ranges must not join into one
+				// draw (VKDraw.cpp:1242-1252).
+				u32 index_offset = 0;
+
+				for (const auto& range : draw_call.get_subranges())
+				{
+					const u32 byte_offset = index_offset * type_size;
+
+					// The subrange comes from the guest, so it can name more indices
+					// than the index buffer still holds.  The resolve stage clamps it
+					// to the bytes that remain (C31).
+					const u32 count = draw::clamped_index_count(
+						draw_call.primitive, range.count, input.index_length, byte_offset, type_size);
+
+					if (!count)
+					{
+						break;
+					}
+
+					encoder->drawIndexedPrimitives(primitive, count, index_type, index_buffer_address + byte_offset,
+						input.index_length - byte_offset, 1, 0, 0);
+					index_offset += count;
+				}
+			}
+		}
+		else if (draw_plan.mode == draw::encode_mode::instanced)
+		{
+			encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, draw_plan.instance_count, 0);
+		}
+		else if (draw_plan.mode == draw::encode_mode::single)
+		{
+			encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, 1, 0);
+		}
+		else
+		{
+			// The non-indexed sibling of the subrange split above
+			// (VKDraw.cpp:1194-1200).
+			u32 vertex_offset = 0;
+
+			for (const auto& range : draw_call.get_subranges())
+			{
+				encoder->drawPrimitives(primitive, vertex_offset, range.count, 1, 0);
+				vertex_offset += range.count;
+			}
+		}
+
+		m_ctx->stats.draw_exec_time += m_profiler.duration();
+		m_ctx->stats.draw_calls++;
+	}
+
 	void MTLGSRender::emit_geometry(u32 sub_index)
 	{
 		// TODO(excise): level 1; block timer.
@@ -1226,156 +1559,27 @@ namespace mtl
 			return;
 		}
 
-		// The vertex upload.  The stream rings are bound once per frame, so only
-		// the ring offsets travel per draw (HLD-05 §3.5).  The window is the
-		// resolve stage's pure decision (MTLDrawStages.h); the ring allocation
-		// below is the only device-facing part.
-		const draw::window window = draw::stage_window({
-			input.min_index, input.max_index, input.index_rebase, input.converted_to_list,
-			m_ctx->register_state->vertex_data_base_index() });
-		const u32 vertex_count = window.count;
-		const u32 vertex_base = window.base;
+		// §7.1 stage: the vertex upload is its own stage.  The encode keeps the
+		// names it used inline, so binding and encoding below are unchanged.
+		const vertex_upload stage = stage_vertex_upload(input, dependencies);
 
-		const std::pair<u32, u32> required = RSX(m_ctx)->GRAPH_frontend().calculate_memory_requirements(
-			frame.vertex_layout, vertex_base, vertex_count);
-
-		u32 persistent_base = 0;
-		u32 volatile_base = 0;
-		void* persistent_data = nullptr;
-		void* volatile_data = nullptr;
-
-		// P-7: a repeated vertex range reuses the converted bytes in the persistent
-		// ring.  The cache is only sound when one interleaved block describes the
-		// stream and the clause is not an inlined array (VKVertexBuffers.cpp:252-283),
-		// and only while the ring generation that holds the offsets is live.
-		bool persistent_cached = false;
-		u32 cache_address = 0;
-		bool cacheable = required.first && !g_cfg.video.disable_vertex_cache &&
-			frame.vertex_layout.interleaved_blocks.size() == 1 &&
-			draw_call.command != rsx::draw_command::inlined_array;
-
-		if (cacheable)
+		if (!stage.ok)
 		{
-			const auto& block = *frame.vertex_layout.interleaved_blocks[0];
-			cache_address = block.real_offset_address + vertex_base * block.attribute_stride;
-
-			const u32 generation = frame.constants.persistent_stream().generation();
-			if (frame.vertex_cache_generation != generation)
-			{
-				frame.vertex_cache.purge();
-				frame.vertex_cache_generation = generation;
-			}
-
-			if (const auto* cached = frame.vertex_cache.find_vertex_range(cache_address, required.first))
-			{
-				persistent_base = cached->offset_in_heap;
-				persistent_cached = true;
-				m_ctx->stats.vertex_cache_request_count++;
-			}
-			else
-			{
-				m_ctx->stats.vertex_cache_miss_count++;
-			}
+			return;
 		}
 
-		if (required.first && !persistent_cached)
-		{
-			persistent_data = frame.constants.persistent_stream().alloc(required.first, persistent_base);
-
-			if (!persistent_data)
-			{
-				// TODO(excise): level 2; a draw the vertex ring could not hold is
-				// dropped silently, which is one way a quad disappears.
-				note_draw_dropped("vertex-persistent");
-				MTL_PROBE_LATCH(2, "draw/skipped ring exhausted persistent");
-				return;
-			}
-
-			if (cacheable)
-			{
-				frame.vertex_cache.store_range(cache_address, required.first, persistent_base);
-			}
-		}
-
-		if (required.second)
-		{
-			volatile_data = frame.constants.volatile_stream().alloc(required.second, volatile_base);
-
-			if (!volatile_data)
-			{
-				// TODO(excise): level 2; see the persistent site.
-				note_draw_dropped("vertex-volatile");
-				MTL_PROBE_LATCH(2, "draw/skipped ring exhausted volatile");
-				return;
-			}
-		}
-
-		// The descriptor pairs are built from the live array offsets, which are
-		// this subdraw's now.  The draw parameters carry a copy.
-		std::array<s32, 32> layout_data{};
-		RSX(m_ctx)->GRAPH_frontend().fill_vertex_layout_state(
-			frame.vertex_layout,
-			m_ctx->program.vp_metadata,
-			vertex_base,
-			vertex_count,
-			layout_data.data(),
-			persistent_base,
-			volatile_base);
-
-		// The rings can grow between subdraws, so each subdraw carries the
-		// resource id its own reservation was made in (R3-3).  A retired ring
-		// lives until the next begin_frame.
-		const u64 persistent_stream_id = frame.constants.persistent_stream().resource_id()._impl;
-		const u64 volatile_stream_id = frame.constants.volatile_stream().resource_id()._impl;
-
-		// QW3/P-2: the transform constants this subdraw reads, uploaded now,
-		// while its own registers are live.  The block is latched across draws;
-		// only a change, a ring grow or a fresh frame re-uploads it.
-		const bool transform_changed =
-			(dependencies & rsx::transform_constants_changed) ||
-			m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::transform_constants);
-
-		if (transform_changed ||
-			!frame.transform_constants_valid ||
-			frame.transform_constants_ring != frame.constants.vertex_constants_address())
-		{
-			vec4_block* block = frame.constants.alloc_transform_constants();
-
-			if (!block)
-			{
-				// TODO(excise): level 2; a draw the constant ring could not hold.
-				note_draw_dropped("transform-constants");
-				return;
-			}
-
-			const std::span<const u16> reloc_table = (frame.compiled_vertex && !frame.compiled_vertex->has_indexed_constants)
-				? std::span<const u16>(frame.compiled_vertex->constant_ids)
-				: std::span<const u16>{};
-
-			RSX(m_ctx)->GRAPH_frontend().fill_vertex_program_constants_data(block, reloc_table);
-
-			frame.transform_constants_index = frame.constants.transform_constants_index();
-			frame.transform_constants_ring = frame.constants.vertex_constants_address();
-			frame.transform_constants_valid = true;
-			m_ctx->draw_state.dirty.clear(rsx::draw_state_t::group::transform_constants);
-		}
-
-		// The encode binds this subdraw's own ring, because a later subdraw may
-		// have grown it and retired the buffer this index was written in (R3-3).
-		const u32 transform_constants_index = frame.transform_constants_index;
-		const u64 transform_constants_ring = frame.transform_constants_ring;
-
-		m_ctx->stats.setup_time += m_profiler.duration();
-
-		if (persistent_data || volatile_data)
-		{
-			// TODO(excise): level 1; block timer.
-			MTL_PERF_SCOPE(1, "draw/vertex upload");
-			RSX(m_ctx)->GRAPH_frontend().write_vertex_data_to_memory(frame.vertex_layout, vertex_base,
-				vertex_count, persistent_data, volatile_data);
-		}
-
-		m_ctx->stats.vertex_upload_time += m_profiler.duration();
+		const u32 vertex_count = stage.vertex_count;
+		const u32 vertex_base = stage.vertex_base;
+		const auto required = std::make_pair(stage.persistent_bytes, stage.volatile_bytes);
+		const u32 persistent_base = stage.persistent_base;
+		const u32 volatile_base = stage.volatile_base;
+		void* const persistent_data = stage.persistent_data;
+		void* const volatile_data = stage.volatile_data;
+		const std::array<s32, 32>& layout_data = stage.layout_data;
+		const u64 persistent_stream_id = stage.persistent_stream_id;
+		const u64 volatile_stream_id = stage.volatile_stream_id;
+		const u32 transform_constants_index = stage.transform_constants_index;
+		const u64 transform_constants_ring = stage.transform_constants_ring;
 
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "draw/vertices", input.vertex_draw_count);
@@ -3151,152 +3355,11 @@ namespace mtl
 
 		m_ctx->stats.setup_time += m_profiler.duration();
 
-		// 7.1 resolve stage: the host topology and the encode mode are a pure
-		// decision, so they live beside the flat-rotation predicate and are
-		// unit-tested without a device (MTLDrawStages.h).
-		const draw::plan draw_plan = draw::resolve({
-			draw_call.primitive, input.converted_to_list, flat,
-			draw_call.is_single_draw(), draw_call.is_trivial_instanced_draw, draw_call.pass_count() });
-		const MTL::PrimitiveType primitive = get_primitive_type(draw_plan.primitive, flat);
-
-		// A ZCULL query that started or ended between draws takes effect on the
-		// encoder that carries the following draws (MTLZCULL.h).
-		frame.zcull_control.apply(encoder);
-
-		// EXCISE-BEGIN draw-form-probes
-		// The submitted geometry and its index form (area I, area N).  A draw
-		// with no vertices and a draw with vertices are different signatures, and
-		// so are an indexed and a non-indexed draw.
-		MTL_PROBE_TOTAL(2, "draw/vertices submitted", input.vertex_draw_count);
-		if (input.has_index_buffer)
-		{
-			MTL_PROBE_LATCH(2, "draw/indexed");
-		}
-		else
-		{
-			MTL_PROBE_LATCH(2, "draw/not indexed");
-		}
-
-		if (input.vertex_draw_count)
-		{
-			MTL_PROBE_LATCH(2, "draw/nonempty");
-		}
-		else
-		{
-			MTL_PROBE_LATCH(2, "draw/empty");
-		}
-		MTL_PROBE_HISTOGRAM(2, "draw metal primitive", static_cast<u32>(primitive), "metal primitive type");
-		// EXCISE-END draw-form-probes
-
-		// EXCISE-BEGIN fault-witness-draw
-		// TODO(excise): level 2; the draw as the command buffer captured it.  The
-		// GPU fault arrives asynchronously on the feedback thread, so this is the
-		// only record of what the failing slot was asked to execute.  It is taken
-		// after the state bind and before the draw is encoded.
-		if (probe::at_least(2))
-		{
-			command_recorder::fault_draw witness;
-			witness.index_address = index_address + input.index_offset;
-			witness.pipeline_state = reinterpret_cast<u64>(frame.current_pipeline_state);
-			witness.draw_id = diagnostic_global_draw_id;
-			witness.subdraw = sub_index;
-			witness.primitive = static_cast<u32>(draw_call.primitive);
-			witness.flags = (input.has_index_buffer ? 1u : 0u) | (input.index_rebase ? 2u : 0u) |
-				(frame.interpreter_active ? 4u : 0u);
-			witness.index_type = static_cast<u32>(input.index_type);
-			witness.index_length = input.index_length;
-			witness.index_count = input.vertex_draw_count;
-			witness.vertex_base = vertex_base;
-			witness.vertex_count = vertex_count;
-			witness.min_index = input.min_index;
-			witness.max_index = input.max_index;
-			witness.persistent_bytes = static_cast<u32>(required.first);
-			witness.volatile_bytes = static_cast<u32>(required.second);
-			witness.color0 = m_ctx->fb.layout.color_addresses[0];
-			witness.depth = m_ctx->fb.layout.zeta_address;
-			witness.width = m_ctx->fb.layout.width;
-			witness.height = m_ctx->fb.layout.height;
-			witness.vp_id = frame.current_vp_id;
-			witness.fp_id = frame.current_fp_id;
-			witness.pipeline_key = frame.current_pipeline_key;
-			witness.interpreter = frame.interpreter_active ? 1u : 0u;
-			witness.index_ring_base = frame.constants.index_ring().address();
-			witness.index_ring_capacity = frame.constants.index_ring().capacity();
-			witness.index_offset = input.index_offset;
-			witness.index_generation = frame.constants.index_ring().generation();
-			frame.recorder.note_fault_draw(witness);
-		}
-		// EXCISE-END fault-witness-draw
-
-		if (input.has_index_buffer)
-		{
-			const MTL::IndexType index_type = get_index_type(input.index_type);
-			// The index ring can grow between subdraws; the address is the one this
-			// subdraw's offset belongs to (R3-3).
-			const MTL::GPUAddress index_buffer_address = index_address + input.index_offset;
-			const u32 type_size = ::get_index_type_size(input.index_type);
-
-			if (draw_plan.mode == draw::encode_mode::instanced)
-			{
-				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
-					index_buffer_address, input.index_length, draw_plan.instance_count, 0, 0);
-			}
-			else if (draw_plan.mode == draw::encode_mode::single)
-			{
-				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
-					index_buffer_address, input.index_length, 1, 0, 0);
-			}
-			else
-			{
-				// One draw per clause subrange: a primitive_restart_barrier inside
-				// the clause ends a strip, so the ranges must not join into one
-				// draw (VKDraw.cpp:1242-1252).
-				u32 index_offset = 0;
-
-				for (const auto& range : draw_call.get_subranges())
-				{
-					const u32 byte_offset = index_offset * type_size;
-
-					// The subrange comes from the guest, so it can name more indices
-					// than the index buffer still holds.  The resolve stage clamps it
-					// to the bytes that remain (C31).
-					const u32 count = draw::clamped_index_count(
-						draw_call.primitive, range.count, input.index_length, byte_offset, type_size);
-
-					if (!count)
-					{
-						break;
-					}
-
-					encoder->drawIndexedPrimitives(primitive, count, index_type, index_buffer_address + byte_offset,
-						input.index_length - byte_offset, 1, 0, 0);
-					index_offset += count;
-				}
-			}
-		}
-		else if (draw_plan.mode == draw::encode_mode::instanced)
-		{
-			encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, draw_plan.instance_count, 0);
-		}
-		else if (draw_plan.mode == draw::encode_mode::single)
-		{
-			encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, 1, 0);
-		}
-		else
-		{
-			// The non-indexed sibling of the subrange split above
-			// (VKDraw.cpp:1194-1200).
-			u32 vertex_offset = 0;
-
-			for (const auto& range : draw_call.get_subranges())
-			{
-				encoder->drawPrimitives(primitive, vertex_offset, range.count, 1, 0);
-				vertex_offset += range.count;
-			}
-		}
-
-		m_ctx->stats.draw_exec_time += m_profiler.duration();
-		m_ctx->stats.draw_calls++;
+		// §7.1 stage: resolve the host topology and emit the draw.  The bind
+		// above already left the encoder and the tables in the state this stage
+		// reads, so the call is the whole tail of the subdraw.
+		encode_subdraw({ &input, encoder, flat, index_address, vertex_base, vertex_count,
+			required.first, required.second, sub_index });
 	}
 
 }
