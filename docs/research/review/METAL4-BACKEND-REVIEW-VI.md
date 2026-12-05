@@ -712,6 +712,15 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
   `MTL_SAMPLE_MASK` controls; the draw binds the samplerless depth mirror at
   `fragment_depth_input_slot`. Unit tests cover the emitted defines and the MSL
   translation.
+- **Interpreter shadow-compare parity.** The interpreter no longer refuses
+  `RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE`; `interpreter_depth_compare` emits
+  `MTL_DEPTH_COMPARE` and the shared body repeats the compiled ROP epilogue's
+  one-step compare against the same depth mirror. It is placed before the
+  `WITH_DEPTH_EXPORT` write so an exported depth wins, as it does on the
+  compiled path. Three tests pin the define, the single shared mirror
+  declaration when depth bounds is also active, and that ordering. The remaining
+  interpreter refusals are depth-range emulation, logic op, programmable blend,
+  shadow and MSAA texture state, and non-emulatable format conversion.
 - **Release scrub.** The three NEEDS-REVIEW ranges were the producer-ledger
   flags and the per-commit heaviest-draw field, all diagnostic state; the
   scrubber's allowlist now names them (selftest green, `check` clean).
@@ -753,9 +762,10 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
   concurrent-loss edge (10 tests).
 - **Still open (§7.1 remainder, §7.4–§7.8).** The rest of the draw-pipeline split
   and the long functions listed in §7.1, per-entry resource fences that remove
-  the global external fence, the declared-then-compiled render graph, interpreter
-  shadow/MSAA parity, bindless argument buffers and the comment-hygiene pass
-  remain the incremental, high-risk work described in §7.
+  the global external fence, the declared-then-compiled render graph, the
+  remaining interpreter parity (MSAA, verified keys, precompiled archives),
+  bindless argument buffers and the comment-hygiene pass remain the incremental,
+  high-risk work described in §7.
 
 ---
 

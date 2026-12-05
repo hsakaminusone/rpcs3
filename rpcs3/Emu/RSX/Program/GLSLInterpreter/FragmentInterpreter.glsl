@@ -1034,6 +1034,23 @@ void main()
 #endif
 #endif
 
+#ifdef MTL_DEPTH_COMPARE
+	{
+		// Mirror of the compiled ROP epilogue's emulated depth compare (the depth
+		// surface is stored in a colour buffer, so the hardware cannot compare
+		// against it).  Keep the stored depth when the fragment's window depth
+		// agrees with it within one step of the surface format; otherwise this
+		// fragment's own depth is the one the hardware would keep.
+		const float mtl_depth_compare_stored = texelFetch(frag_depth, ivec2(gl_FragCoord.xy), 0).r;
+		const float mtl_depth_compare_source = gl_FragCoord.z;
+		const float mtl_depth_compare_scale = _test_bit(rop_control, FRAG_DEPTH_24_BIT)
+			? float(0xffffffu) : float(0xffffu);
+
+		gl_FragDepth = (abs(mtl_depth_compare_source - mtl_depth_compare_stored) <
+			(1.f / mtl_depth_compare_scale)) ? mtl_depth_compare_stored : mtl_depth_compare_source;
+	}
+#endif
+
 #ifdef WITH_DEPTH_EXPORT
 	gl_FragDepth = regs32[1].z;
 #endif

@@ -110,6 +110,75 @@ TEST(MTLInterpreter, DepthBoundsAndSampleMaskShareTheStateBlock)
 	compile_to_msl(glsl, false);
 }
 
+TEST(MTLInterpreter, DepthCompareReadsTheStoredDepth)
+{
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.controls = mtl::interpreter_depth_compare;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	// The emulated compare is not a discard, so it must not carry the rasteriser
+	// state block (which would disable early-Z), but it does read the same
+	// samplerless depth mirror as the bounds test.
+	EXPECT_NE(glsl.find("#define MTL_DEPTH_COMPARE"), std::string::npos);
+	EXPECT_EQ(glsl.find("#define MTL_RASTERISER_STATE"), std::string::npos);
+	EXPECT_EQ(glsl.find("#define MTL_DEPTH_BOUNDS"), std::string::npos);
+	EXPECT_NE(glsl.find("texelFetch(frag_depth"), std::string::npos);
+
+	compile_to_msl(glsl, false);
+}
+
+TEST(MTLInterpreter, DepthCompareAndDepthBoundsShareTheMirror)
+{
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.controls = mtl::interpreter_depth_bounds | mtl::interpreter_depth_compare;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	// Both tests fetch the same surface, so the mirror must be declared once.
+	const std::string declaration = "uniform texture2D frag_depth";
+	const auto first = glsl.find(declaration);
+	ASSERT_NE(first, std::string::npos);
+	EXPECT_EQ(glsl.find(declaration, first + declaration.size()), std::string::npos);
+
+	EXPECT_NE(glsl.find("#define MTL_DEPTH_BOUNDS"), std::string::npos);
+	EXPECT_NE(glsl.find("#define MTL_DEPTH_COMPARE"), std::string::npos);
+
+	compile_to_msl(glsl, false);
+}
+
+TEST(MTLInterpreter, DepthComparePrecedesDepthExport)
+{
+	// The compiled path writes the depth export after the ROP epilogue, so an
+	// exported depth overrides the compare result.  The interpreter must keep the
+	// same order or the two paths disagree when both bits are present.
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_DEPTH_EXPORT;
+	key.output_count = 1;
+	key.controls = mtl::interpreter_depth_compare;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	const auto compare = glsl.find("MTL_DEPTH_COMPARE");
+	const auto export_write = glsl.find("#ifdef WITH_DEPTH_EXPORT");
+	ASSERT_NE(compare, std::string::npos);
+	ASSERT_NE(export_write, std::string::npos);
+
+	// Locate the compare's own block, not the define at the top of the source.
+	const auto compare_block = glsl.find("mtl_depth_compare_source");
+	ASSERT_NE(compare_block, std::string::npos);
+	EXPECT_LT(compare_block, export_write);
+
+	compile_to_msl(glsl, false);
+}
+
 TEST(MTLInterpreter, SingleTypeMappingCanonicalises)
 {
 	const mtl::interpreter_texture_mapping mapping = mtl::interpreter_texture_mapping::from_mask(0x0003, 0x5);
