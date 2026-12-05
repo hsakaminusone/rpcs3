@@ -310,10 +310,11 @@ namespace mtl
 				out << "#define WITH_STIPPLING\n";
 			}
 
-			// The depth-bounds and sample-mask tests are per-draw controls, not
-			// program options: the shared body emits nothing for either unless the
-			// draw needs it, because a `discard` or a [[sample_mask]] write
-			// disables hidden-surface removal and early-Z on Apple's TBDR GPUs.
+			// The depth-bounds, sample-mask and emulated depth-compare work is a
+			// per-draw control, not a program option: the shared body emits nothing
+			// for it unless the draw needs it, because a `discard` or a
+			// [[sample_mask]] write disables hidden-surface removal and early-Z on
+			// Apple's TBDR GPUs.
 			if (key.controls & (interpreter_depth_bounds | interpreter_sample_mask))
 			{
 				out << "#define MTL_RASTERISER_STATE\n"
@@ -325,17 +326,26 @@ namespace mtl
 				out << "#define MTL_SAMPLE_MASK\n\n";
 			}
 
+			if (key.controls & (interpreter_depth_bounds | interpreter_depth_compare))
+			{
+				// The depth-bounds test and the emulated depth compare both read the
+				// depth stored at the fragment's coordinates, not the fragment's own
+				// window depth.  A pass cannot sample its own attachment, so the draw
+				// copies the surface to this samplerless mirror (frame.depth_input)
+				// and this shader fetches it.  The mirror is single-sample because
+				// the interpreter refuses a multisampled ROP.
+				out << "#extension GL_EXT_samplerless_texture_functions: require\n"
+					"layout(set=0, binding=" << fragment_depth_input_slot << ") uniform texture2D frag_depth;\n";
+			}
+
 			if (key.controls & interpreter_depth_bounds)
 			{
-				// M-12: the bounds test compares the depth value stored at the
-				// fragment's coordinates, not the fragment's own window depth, so
-				// the draw copies the surface to the same samplerless mirror the
-				// emulated depth compare uses (frame.depth_input) and this shader
-				// fetches it.  The mirror is single-sample because the interpreter
-				// refuses a multisampled ROP (MTLShaderInterpreter.cpp).
-				out << "#extension GL_EXT_samplerless_texture_functions: require\n"
-					"layout(set=0, binding=" << fragment_depth_input_slot << ") uniform texture2D frag_depth;\n"
-					"#define MTL_DEPTH_BOUNDS\n\n";
+				out << "#define MTL_DEPTH_BOUNDS\n\n";
+			}
+
+			if (key.controls & interpreter_depth_compare)
+			{
+				out << "#define MTL_DEPTH_COMPARE\n\n";
 			}
 
 			if (key.options & COMPILER_OPT_ENABLE_ALPHA_TEST_GE) out << "#define ALPHA_TEST_GEQUAL\n";
@@ -779,15 +789,15 @@ namespace mtl
 			// interpreter can still run the draw.
 		}
 
-		// The depth-bounds and sample-mask tests need no compiled fragment stage
-		// any more: the shared body performs both (FragmentInterpreter.glsl,
-		// MTL_DEPTH_BOUNDS / MTL_SAMPLE_MASK).  The bounds test reads the stored
-		// depth from the same mirror the emulated depth compare uses, and the draw
-		// supplies it at fragment_depth_input_slot; the mask is a [[sample_mask]]
-		// write.  The remaining control bits still need the compiled path.
+		// The depth-bounds, sample-mask and emulated depth-compare tests need no
+		// compiled fragment stage any more: the shared body performs all three
+		// (FragmentInterpreter.glsl, MTL_DEPTH_BOUNDS / MTL_SAMPLE_MASK /
+		// MTL_DEPTH_COMPARE).  The depth tests read the stored depth from the
+		// samplerless mirror the draw supplies at fragment_depth_input_slot; the
+		// mask is a [[sample_mask]] write.  The remaining control bits still need
+		// the compiled path.
 		if (needs_compiled_conversion ||
 			(fragment.ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE |
-			RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE |
 			RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING |
 			RSX_SHADER_CONTROL_LOGIC_OP)))
 		{
@@ -796,6 +806,11 @@ namespace mtl
 			// TODO(excise): level 2; the reason the interpreter stands aside.
 			MTL_PROBE_LATCH(2, "interpreter/reject fragment control");
 			return false;
+		}
+
+		if (fragment.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)
+		{
+			request.controls |= interpreter_depth_compare;
 		}
 
 		if (fragment.ctrl & RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION)

@@ -85,6 +85,7 @@ namespace mtl
 	{
 		interpreter_depth_bounds = (1u << 0),
 		interpreter_sample_mask = (1u << 1),
+		interpreter_depth_compare = (1u << 2),
 	};
 
 	struct interpreter_fragment_key
