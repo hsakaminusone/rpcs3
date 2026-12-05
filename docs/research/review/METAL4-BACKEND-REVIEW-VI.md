@@ -721,6 +721,17 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
   declaration when depth bounds is also active, and that ordering. The remaining
   interpreter refusals are depth-range emulation, logic op, programmable blend,
   shadow and MSAA texture state, and non-emulatable format conversion.
+- **Interpreter block keys are verified, not just checksummed (H-7).** Every
+  program image now carries a strong FNV-1a `ucode_fingerprint` beside the shared
+  rotation-sum `ucode_hash`, both computed once when the program is analysed.
+  `MTLProgramKey.h` joins them with the block header fields (length and the four
+  per-clause parameters) into a directly-compared, 128-bit identity, so a weak
+  checksum collision can no longer select another program's block. The
+  fresh-copy path also recomputes both halves against live guest ucode, so a
+  rewrite that preserves the rotation sum is still refused. The key lives in its
+  own device-free header; `test_rsx_metal4_interpreter.cpp` covers the
+  fingerprint's byte and length sensitivity, the fingerprint half of equality,
+  and every header field.
 - **Release scrub.** The three NEEDS-REVIEW ranges were the producer-ledger
   flags and the per-commit heaviest-draw field, all diagnostic state; the
   scrubber's allowlist now names them (selftest green, `check` clean).
@@ -764,9 +775,9 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
 - **Still open (§7.1 remainder, §7.4–§7.8).** The rest of the draw-pipeline split
   and the long functions listed in §7.1, per-entry resource fences that remove
   the global external fence, the declared-then-compiled render graph, the
-  remaining interpreter parity (MSAA, verified keys, precompiled archives),
-  bindless argument buffers and the comment-hygiene pass remain the incremental,
-  high-risk work described in §7.
+  remaining interpreter parity (MSAA, precompiled archives), bindless argument
+  buffers and the comment-hygiene pass remain the incremental, high-risk work
+  described in §7.
 
 ---
 

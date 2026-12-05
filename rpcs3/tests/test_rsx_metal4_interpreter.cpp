@@ -6,7 +6,9 @@
 
 #include "Emu/RSX/MTL/MTLShader.h"
 #include "Emu/RSX/MTL/MTLShaderInterpreter.h"
+#include "Emu/RSX/MTL/MTLProgramKey.h"
 #include "Emu/RSX/Program/GLSLCommon.h"
+#include "Emu/RSX/Program/ProgramStateCache.h"
 #include "Emu/RSX/Program/ShaderInterpreter.h"
 #include "Emu/RSX/Program/SPIRVCommon.h"
 
@@ -286,6 +288,81 @@ TEST(MTLInterpreter, AlphaKillIsDeferredToMain)
 
 	const std::string msl = compile_to_msl(glsl, false);
 	EXPECT_NE(msl.find("discard_fragment"), std::string::npos);
+}
+
+TEST(MTLInterpreter, ProgramFingerprintSeparatesSingleByteChanges)
+{
+	// The shared rotation-sum hash can cancel on distinct images; the fingerprint
+	// that completes the 128-bit key must not.
+	std::array<u32, 8> a{};
+	std::array<u32, 8> b{};
+	b[3] = 0x00000001u;
+
+	EXPECT_EQ(program_hash_util::ucode_fingerprint(a.data(), sizeof(a)),
+		program_hash_util::ucode_fingerprint(a.data(), sizeof(a)));
+	EXPECT_NE(program_hash_util::ucode_fingerprint(a.data(), sizeof(a)),
+		program_hash_util::ucode_fingerprint(b.data(), sizeof(b)));
+}
+
+TEST(MTLInterpreter, ProgramFingerprintIsLengthSensitive)
+{
+	std::array<u32, 8> image{};
+	image[0] = 0x12345678u;
+
+	EXPECT_NE(program_hash_util::ucode_fingerprint(image.data(), 4),
+		program_hash_util::ucode_fingerprint(image.data(), 8));
+}
+
+TEST(MTLInterpreter, BlockKeySeparatesTheFingerprint)
+{
+	// H-7: two keys that differ only in the strong half of the ucode identity are
+	// different programs, and the hash must not fold them together.
+	mtl::interpreter_block_key a;
+	a.ucode_hash = 0x1111;
+	a.ucode_fingerprint = 0xaaaa;
+	a.ucode_length = 64;
+
+	mtl::interpreter_block_key b = a;
+	b.ucode_fingerprint = 0xbbbb;
+
+	EXPECT_FALSE(a == b);
+	EXPECT_NE(mtl::interpreter_block_key_hash{}(a), mtl::interpreter_block_key_hash{}(b));
+
+	mtl::interpreter_block_key c = a;
+	EXPECT_TRUE(a == c);
+	EXPECT_EQ(mtl::interpreter_block_key_hash{}(a), mtl::interpreter_block_key_hash{}(c));
+}
+
+TEST(MTLInterpreter, BlockKeySeparatesEveryHeaderField)
+{
+	// Every field the body reads from the block header must break equality on its
+	// own, so a stale block can never be selected by a shared bit pattern.
+	mtl::interpreter_block_key base;
+	base.ucode_hash = 1;
+	base.ucode_fingerprint = 2;
+	base.ucode_length = 3;
+	base.param0 = 4;
+	base.param1 = 5;
+	base.param2 = 6;
+	base.param3 = 7;
+
+	const std::array<mtl::interpreter_block_key, 7> variants = [&]
+	{
+		std::array<mtl::interpreter_block_key, 7> out{};
+		out[0] = base; out[0].ucode_hash += 1;
+		out[1] = base; out[1].ucode_fingerprint += 1;
+		out[2] = base; out[2].ucode_length += 1;
+		out[3] = base; out[3].param0 += 1;
+		out[4] = base; out[4].param1 += 1;
+		out[5] = base; out[5].param2 += 1;
+		out[6] = base; out[6].param3 += 1;
+		return out;
+	}();
+
+	for (const auto& variant : variants)
+	{
+		EXPECT_FALSE(base == variant);
+	}
 }
 
 #endif // RSX_ENABLE_METAL4

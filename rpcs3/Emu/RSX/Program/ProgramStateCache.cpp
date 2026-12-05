@@ -32,6 +32,23 @@
 using namespace program_hash_util;
 
 
+usz program_hash_util::ucode_fingerprint(const void* data, u32 length)
+{
+	// FNV-1a.  The seed and prime are the 64-bit constants; RPCS3 is 64-bit only,
+	// so `usz` carries the full value.
+	const u8* bytes = static_cast<const u8*>(data);
+	usz hash = 0xcbf29ce484222325ull;
+
+	for (u32 i = 0; i < length; ++i)
+	{
+		hash ^= bytes[i];
+		hash *= 0x100000001b3ull;
+	}
+
+	return hash;
+}
+
+
 usz vertex_program_utils::get_vertex_program_ucode_hash(const RSXVertexProgram &program)
 {
  	// Checksum as hash with rotated data
@@ -345,6 +362,7 @@ vertex_program_utils::vertex_program_metadata vertex_program_utils::analyse_vert
 	// The metadata carries the hash once, at analysis time, so a consumer that
 	// needs it per draw never has to re-hash the ucode.
 	result.ucode_hash = get_vertex_program_ucode_hash(dst_prog);
+	result.ucode_fingerprint = ucode_fingerprint(dst_prog.data.data(), result.ucode_length);
 	return result;
 }
 
@@ -551,6 +569,9 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 
 	result.program_ucode_length = (index - (result.program_start_offset / 16)) * 16;
 	result.ucode_hash = get_fragment_program_ucode_hash(
+		static_cast<const u8*>(instBuffer) + result.program_start_offset,
+		result.program_ucode_length);
+	result.ucode_fingerprint = ucode_fingerprint(
 		static_cast<const u8*>(instBuffer) + result.program_start_offset,
 		result.program_ucode_length);
 	return result;

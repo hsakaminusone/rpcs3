@@ -21,6 +21,7 @@
 #include "MTLPassScheduler.h"
 #include "MTLPresent.h"
 #include "MTLPresenter.h"
+#include "MTLProgramKey.h"
 #include "MTLProgramPipeline.h"
 #include "MTLResourceManager.h"
 #include "MTLSamplerState.h"
@@ -32,41 +33,6 @@
 
 namespace mtl
 {
-	// H-7: the identity of an interpreter instruction block.  The block is copied
-	// from live guest ucode and reused for the rest of the frame, so the key must
-	// name every field the shader body reads from the block header.  The fields
-	// are compared directly instead of being XOR-folded into one word, because a
-	// folded key can cancel two distinct programs whose fields share bits.
-	struct interpreter_block_key
-	{
-		u64 ucode_hash = 0;
-		u32 ucode_length = 0;
-		u32 param0 = 0;
-		u32 param1 = 0;
-		u32 param2 = 0;
-		u32 param3 = 0;
-
-		bool operator==(const interpreter_block_key& other) const
-		{
-			return ucode_hash == other.ucode_hash && ucode_length == other.ucode_length &&
-				param0 == other.param0 && param1 == other.param1 &&
-				param2 == other.param2 && param3 == other.param3;
-		}
-	};
-
-	struct interpreter_block_key_hash
-	{
-		usz operator()(const interpreter_block_key& key) const
-		{
-			u64 h = key.ucode_hash ^ (static_cast<u64>(key.ucode_length) * 0x9e3779b97f4a7c15ull);
-			h ^= static_cast<u64>(key.param0) * 0xbf58476d1ce4e5b9ull;
-			h ^= static_cast<u64>(key.param1) * 0x94d049bb133111ebull;
-			h ^= static_cast<u64>(key.param2) * 0xd6e8feb86659fd93ull;
-			h ^= static_cast<u64>(key.param3) * 0xa0761d6478bd642full;
-			return static_cast<usz>(h ^ (h >> 32));
-		}
-	};
-
 	// The backend objects of one renderer instance.  They are built in
 	// on_init_thread and torn down in on_exit, in reverse order.
 	// R6: the present thread's backend objects.  The output path encodes the

@@ -2048,6 +2048,7 @@ u32 diagnostic_sampled_count = 0;
 
 			interpreter_block_key vertex_key;
 			vertex_key.ucode_hash = m_ctx->program.vp_metadata.ucode_hash;
+			vertex_key.ucode_fingerprint = m_ctx->program.vp_metadata.ucode_fingerprint;
 			vertex_key.ucode_length = m_ctx->program.vp_metadata.ucode_length;
 			vertex_key.param0 = m_ctx->program.vertex_program.base_address;
 			vertex_key.param1 = m_ctx->program.vertex_program.entry;
@@ -2108,6 +2109,7 @@ u32 diagnostic_sampled_count = 0;
 
 			interpreter_block_key fragment_key;
 			fragment_key.ucode_hash = m_ctx->program.fp_metadata.ucode_hash;
+			fragment_key.ucode_fingerprint = m_ctx->program.fp_metadata.ucode_fingerprint;
 			fragment_key.ucode_length = m_ctx->program.fp_metadata.program_ucode_length;
 			fragment_key.param0 = m_ctx->register_state->shader_control();
 			fragment_key.param1 = m_ctx->program.fragment_program.texture_state.texture_dimensions;
@@ -2129,11 +2131,15 @@ u32 diagnostic_sampled_count = 0;
 				// length were measured at prefetch.  If the guest rewrote the ucode
 				// between the two, the copy can lack the END bit the key names.  Refuse
 				// the interpreter for this draw instead of running the wrong block;
-				// the real pipeline's async build is already in flight.
+				// the real pipeline's async build is already in flight.  Both halves
+				// of the 128-bit identity are checked: a rewrite that happens to
+				// preserve the weak rotation-sum still changes the fingerprint.
 				const auto& fragment = m_ctx->program.fragment_program;
 
 				if (program_hash_util::fragment_program_utils::get_fragment_program_ucode_hash(fragment) !=
-					m_ctx->program.fp_metadata.ucode_hash)
+						m_ctx->program.fp_metadata.ucode_hash ||
+					program_hash_util::ucode_fingerprint(fragment.get_data(), fragment.ucode_length) !=
+						m_ctx->program.fp_metadata.ucode_fingerprint)
 				{
 					note_draw_dropped("interpreter-fragment-mutated");
 					MTL_PROBE_LATCH(2, "interpreter/reject mutated fragment ucode");

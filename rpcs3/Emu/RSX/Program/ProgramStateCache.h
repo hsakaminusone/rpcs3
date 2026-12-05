@@ -20,6 +20,12 @@ enum class SHADER_TYPE
 
 namespace program_hash_util
 {
+	// A strong 64-bit fingerprint of a ucode image.  The rotation-sum ucode hash
+	// is a cheap identity check that can cancel on distinct programs; this one is
+	// designed for keying.  It is computed once when a program is analysed, so a
+	// per-draw consumer never pays for it.  Combine the two for a 128-bit key.
+	usz ucode_fingerprint(const void* data, u32 length);
+
 	struct vertex_program_utils
 	{
 		struct vertex_program_metadata
@@ -32,6 +38,12 @@ namespace program_hash_util
 			// The ucode hash, validated once per program change.  A consumer that
 			// needs the hash per draw reads it here instead of re-hashing the ucode.
 			usz ucode_hash = 0;
+
+			// A strong fingerprint of the same ucode, also computed once here.  The
+			// rotation-sum above is a cheap identity check; a cache key that must not
+			// confuse two programs combines both, so the key is 128-bit instead of
+			// trusting one weak 64-bit sum.
+			usz ucode_fingerprint = 0;
 		};
 
 		static usz get_vertex_program_ucode_hash(const RSXVertexProgram &program);
@@ -67,6 +79,12 @@ namespace program_hash_util
 			// The ucode hash, validated once per program change.  A consumer that
 			// needs the hash per draw reads it here instead of re-hashing the ucode.
 			usz ucode_hash = 0;
+
+			// A strong fingerprint of the same ucode, also computed once here.  The
+			// rotation-sum above is a cheap identity check; a cache key that must not
+			// confuse two programs combines both, so the key is 128-bit instead of
+			// trusting one weak 64-bit sum.
+			usz ucode_fingerprint = 0;
 		};
 
 		/**
