@@ -4,11 +4,11 @@
 //
 // Review VI section 7.1 asks the draw encode to be staged: resolve (pure, no
 // GPU), stage (ring uploads), bind (encoder state diffing) and encode.  This
-// header is the first stage.  It turns the guest clause's primitive and range
-// shape into the host topology and encode mode, and it clamps a guest index
-// range to the bytes the index buffer still holds.  Nothing here touches a
-// device, a command recorder or the ring, so every rule below is unit-tested
-// without one.
+// header holds the pure half of the first two: it turns the guest clause's
+// primitive and range shape into the host topology and encode mode, clamps a
+// guest index range to the bytes the index buffer still holds, and names the
+// vertex window the ring upload must cover.  Nothing here touches a device, a
+// command recorder or the ring, so every rule below is unit-tested without one.
 //
 // The encoder and the visitor must agree on the host topology: a flat draw is
 // unrolled to a list by the visitor, and a converted strip is already a list.
@@ -19,6 +19,7 @@
 
 #include "Emu/RSX/Common/BufferUtils.h"
 #include "Emu/RSX/MTL/MTLDrawSubmission.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
 #include "Emu/RSX/gcm_enums.h"
 
 #include <algorithm>
@@ -85,6 +86,42 @@ namespace mtl::draw
 		}
 
 		out.mode = single ? encode_mode::single : encode_mode::ranges;
+		return out;
+	}
+
+	// The vertex upload window for one subdraw: the guest vertices the staged
+	// stream must cover.  A converted strip already baked the base into every
+	// index, so its window starts at its own minimum; a plain rebased draw adds
+	// the guest vertex base first.  The count is the span the guest indices name,
+	// not the subrange length, because the upload covers [min, max].
+	struct window
+	{
+		u32 base = 0;
+		u32 count = 0;
+	};
+
+	struct window_input
+	{
+		u32 min_index = 0;
+		u32 max_index = 0;
+		bool index_rebase = false;
+		bool converted_to_list = false;
+		u32 vertex_data_base_index = 0;
+	};
+
+	inline window stage_window(const window_input& in)
+	{
+		window out;
+		out.count = (in.max_index - in.min_index) + 1;
+		out.base = in.min_index;
+
+		// R3-17: a converted strip's indices already include the base, so adding
+		// it again would move the window off the staged data.
+		if (in.index_rebase && !in.converted_to_list)
+		{
+			out.base = rsx::get_index_from_base(out.base, in.vertex_data_base_index);
+		}
+
 		return out;
 	}
 
