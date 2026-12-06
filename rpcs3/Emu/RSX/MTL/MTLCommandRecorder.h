@@ -548,6 +548,12 @@ namespace mtl
 		// submit path (HLD-03 §4.9).  Null drops the present.
 		void set_present_drawable(MTL::Drawable* drawable);
 
+		// EXCISE-BEGIN fault-witness-present-source
+		// The image this present commit samples and the timeline value that filled
+		// it.  Recorded only so a failed present names the resource it read.
+		void note_present_source(MTL::Texture* image, u64 value);
+		// EXCISE-END fault-witness-present-source
+
 		// The resource layer, for the traits that allocate a surface.
 		resource_manager& resources() const { return *m_resources; }
 
@@ -785,6 +791,30 @@ namespace mtl
 			std::atomic<u64> wait_signaled_issue{0};
 			std::atomic<u64> wait_signaled_commit{0};
 			std::atomic<MTL::SharedEvent*> wait_event{nullptr};
+			// EXCISE-BEGIN fault-witness-drawable-wait
+			// The present queue queues a drawable wait after the event wait.  If the
+			// failure is the drawable wait, the event value above is innocent; the
+			// record must say whether this commit carried one.
+			std::atomic<u64> drawable{0};
+			std::atomic<u64> drawable_id{0};
+			std::atomic<u32> drawable_wait{0};
+			// EXCISE-END fault-witness-drawable-wait
+			// EXCISE-BEGIN fault-witness-present-source
+			// The texture this commit samples and the RSX value that filled it.
+			// A present commit that reads a snapshot still being written, or the
+			// same snapshot as another in-flight present, is a resource fault and
+			// not a wait fault.
+			std::atomic<u64> source{0};
+			std::atomic<u64> source_value{0};
+			// EXCISE-END fault-witness-present-source
+			// EXCISE-BEGIN fault-witness-error-time
+			// The waited event's value when Metal reported the error, and the
+			// steady-clock instant.  The dump's own `now` is read much later, so it
+			// cannot tell a wait that was never satisfied from a commit that faulted
+			// after its wait resolved.
+			std::atomic<u64> signaled_at_error{0};
+			std::atomic<u64> error_ns{0};
+			// EXCISE-END fault-witness-error-time
 			std::atomic<f64> gpu_start{0.0};
 			std::atomic<f64> gpu_end{0.0};
 			std::atomic<u32> failed{0};
@@ -833,7 +863,14 @@ namespace mtl
 		std::atomic<MTL::SharedEvent*> m_pending_wait_event{nullptr};
 		std::atomic<u64> m_pending_wait_value{0};
 		std::atomic<u64> m_pending_wait_signaled{0};
+		std::atomic<u64> m_pending_drawable{0};
+		std::atomic<u64> m_pending_drawable_id{0};
+		std::atomic<u32> m_pending_drawable_wait{0};
 		// EXCISE-END fault-witness-wait-target
+		// EXCISE-BEGIN fault-witness-present-source
+		std::atomic<u64> m_pending_source{0};
+		std::atomic<u64> m_pending_source_value{0};
+		// EXCISE-END fault-witness-present-source
 		MTL::Buffer* m_label_staging = nullptr;
 		// The per-slot resolve-parameter regions (L32).  One buffer, one region per
 		// slot, so a block written for one frame slot is never rewritten while that

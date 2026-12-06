@@ -754,16 +754,33 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
 - **B-13 remains a live-capture item, not a code gap.** The per-frame
   RSX-thread fault has no static reader; the log is at `trace`, and finding the
   access needs one bounded run with the surface/texture lookup trace.
-- **§7.1 draw-pipeline split — the resolve and staging decisions are pure.**
-  `MTLDrawStages.h` turns the clause's primitive and range shape into the host
-  topology, the encode mode (`single` / `instanced` / per-subrange), the clamped
-  host index count and the vertex upload window (`[min, max]` plus the guest base
-  rule). `emit_geometry` now encodes from that plan and stages from that window
-  instead of deciding inline, so the visitor and the draw share one flat-rotation
-  rule. The stage touches no device, recorder or ring, and
-  `test_rsx_metal4_draw_stages.cpp` pins it with 16 tests. The remaining stages
-  (ring upload, bind, encode) still live in the existing pre-pass, binder and
-  encode, and the long functions in §7.1's list are still to be cut down.
+- **§7.1 draw-pipeline split — the resolve, staging and encode decisions are
+  pure.** `MTLDrawStages.h` turns the clause's primitive and range shape into the
+  host topology, the encode mode (`single` / `instanced` / per-subrange), the
+  clamped host index count and the vertex upload window (`[min, max]` plus the
+  guest base rule). `emit_geometry` now encodes from that plan and stages from
+  that window instead of deciding inline, so the visitor and the draw share one
+  flat-rotation rule. The stage touches no device, recorder or ring, and
+  `test_rsx_metal4_draw_stages.cpp` pins it with 16 tests. The vertex upload is
+  now its own stage (`command_recorder::stage_vertex_upload`, returning the
+  resolved `vertex_upload`) and the subdraw encode is its own method
+  (`command_recorder::encode_subdraw`, taking a `subdraw_encode`), both called
+  from `emit_geometry`. The next cut is the fragment-constants fill, then the
+  binder and the diagnostic blocks; the long functions in §7.1's list are still
+  to be cut down.
+- **§7.4 surface reuse fence — the present stamp is gone.** `MTLSurface.h` now
+  stamps only the RSX commit value. `is_reusable_now()` waits only on the RSX
+  timeline because the present composes a snapshot (B-5) and each snapshot
+  release carries its own present fence, so a surface no longer needs to wait for
+  the present queue. The external fence remains the single gate for the snapshot
+  and overlay resources that the present actually samples.
+- **§7.6 archives — verified, with one documented limit.** The interpreter
+  pipelines already use `pipeline_task_options()` with `setLookupArchives`, and
+  the device compiler owns a `PipelineDataSetSerializer`, so the archive path is
+  live rather than aspirational. Flexible pipelines are not exposed by the
+  vendored `3rdparty/metal-cpp` headers, so the archive cannot yet be used to
+  declare a flexible pipeline; that part of §7.6 stays blocked on the SDK
+  headers, not on the backend.
 - **§7.3 device-loss lifecycle — the state machine is explicit.** `MTLDeviceLifecycle.h`
   records `running → lost → draining → replaced` with edge-triggered loss
   reporting, a single drain owner, and replacement only after a drain that
@@ -985,3 +1002,44 @@ The probe program is currently at `build/probe/mtl4_wait_test.mm` (build tree,
 not tracked). The raw capture is the run directory above; the full witness is
 in the RPCS3 log rows named in §15.1. The diagnostic fields and dump paths are
 in `MTLCommandRecorder.{h,cpp}` in the same commit as this section.
+
+### 15.7 Isolated wait matrix (2026-12-06)
+
+Four more minimal programs were built against the installed Metal 4 headers and
+run on this device. Each queues the waits and the commit in a different order
+and compares `GPUStartTime` of the present commit with `GPUEndTime` of the
+producer commit it waits on.
+
+| Program | Shape | Early starts |
+| --- | --- | --- |
+| `mtl4_two_wait_test.mm` | two event waits on one queue before one commit | 0 |
+| `mtl4_drawable_wait_test.mm` | event wait + drawable wait, either order, drawable never presented | 0 |
+| `mtl4_pipeline_wait_test.mm` | two queues, two-way waits, lag 1 and lag 2, plus repeated drawable reuse | 0 / 120 in every mode |
+| `mtl4_present_reuse_test.mm` | producer signals, present waits event then drawable, drawable acquired and presented every iteration | 0 / 60 |
+| `mtl4_signal_order_test.mm` | producer commit + signal queued before the present waits (the emulator's CPU order), with a real drawable, event-then-drawable and drawable-then-event | 0 / 48 in every mode |
+
+The last two are the important ones: they mirror the emulator's order, use a real
+`CAMetalLayer` drawable that is actually presented, and still order every present
+commit at or after its wait target. **The wait mechanism is therefore not the
+defect.** The failed commit's early `GPUStartTime` is an artefact of the fault,
+not evidence that the wait was skipped.
+
+The remaining difference is the work inside the present commit itself. The
+present compose samples the snapshot the RSX commit just wrote, and present 2060
+is the first commit that writes drawable texture `0x78ac983480`. A GPU page fault
+or a use-after-free of either image would hang the commit and make every later
+submission report `gpu 0.000..0.000`, which is exactly the observed signature.
+The next run therefore records, per present commit:
+
+- the drawable pointer **and** its stable `drawableID` (the pointer is reused by
+  the allocator, so the earlier "same drawable three times" reading was
+  ambiguous);
+- the source texture pointer and the timeline value that filled it;
+- the waited event's value at the instant Metal reported the error, not only at
+  the later dump;
+- an optional `MTL_PROBE_SKIP_DRAWABLE_WAIT=1` A/B that removes only the
+  drawable wait, so the two queued waits can be told apart without changing the
+  event path.
+
+Run the A/B with `g_cfg.video.debug_output` on, so Metal's own validation
+message names the resource if the commit faults.

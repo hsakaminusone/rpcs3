@@ -1805,6 +1805,9 @@ namespace mtl
 		// and not to the moment the flip was submitted.
 
 	MTL::Texture* drawable = nullptr;
+	// EXCISE-BEGIN fault-witness-present-source
+	MTL::Texture* diagnostic_composed_source = nullptr;
+	// EXCISE-END fault-witness-present-source
 
 	// The drawable is acquired even when the present source is missing, so the
 	// window shows this flip's black clear and not the previous image
@@ -1845,6 +1848,9 @@ namespace mtl
 		// it has to run before the drawable's render pass opens.
 		const present_source output_source = resources.output.upscale_source(resources.recorder,
 			resources.constants, source, aspect);
+		// EXCISE-BEGIN fault-witness-present-source
+		diagnostic_composed_source = output_source.image;
+		// EXCISE-END fault-witness-present-source
 
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 5; the post-chain middle.  `present-<n>` is the
@@ -1932,6 +1938,9 @@ namespace mtl
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "present/flip/present");
+		// EXCISE-BEGIN fault-witness-present-source
+		resources.recorder.note_present_source(diagnostic_composed_source, request.wait_value);
+		// EXCISE-END fault-witness-present-source
 		present_submit(resources.recorder);
 	}
 

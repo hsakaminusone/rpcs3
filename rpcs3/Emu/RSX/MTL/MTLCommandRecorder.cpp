@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -1985,7 +1986,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			rsx_log.error("  submit %llu (%s) %s age %8.1f ms: slot %u buffer %u stamps %u labels %u upload %llu/%llu "
 				"draws %u interp %u heaviest id %u vtx %u inst %u span %u vp %u fp %u "
-				"wait %llu issue/commit/now %llu/%llu/%llu gpu %.3f..%.3f",
+				"wait %llu issue/commit/now %llu/%llu/%llu dw %u drw %llu dwi %llu gpu %.3f..%.3f",
 				static_cast<unsigned long long>(value), what ? what : "?", state,
 				age_ms, r.index.load(std::memory_order_relaxed), r.buffer.load(std::memory_order_relaxed),
 				r.stamps.load(std::memory_order_relaxed), r.labels.load(std::memory_order_relaxed),
@@ -1999,6 +2000,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				static_cast<unsigned long long>(r.wait_signaled_issue.load(std::memory_order_relaxed)),
 				static_cast<unsigned long long>(r.wait_signaled_commit.load(std::memory_order_relaxed)),
 				static_cast<unsigned long long>(wait_now),
+				r.drawable_wait.load(std::memory_order_relaxed),
+				static_cast<unsigned long long>(r.drawable.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(r.drawable_id.load(std::memory_order_relaxed)),
 				r.gpu_start.load(std::memory_order_relaxed), r.gpu_end.load(std::memory_order_relaxed));
 		}
 
@@ -3073,17 +3077,44 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	void command_recorder::set_present_drawable(MTL::Drawable* drawable)
 	{
+		// EXCISE-BEGIN fault-witness-drawable-wait
+		m_pending_drawable.store(reinterpret_cast<u64>(drawable), std::memory_order_relaxed);
+		m_pending_drawable_id.store(drawable ? static_cast<u64>(drawable->drawableID()) : 0, std::memory_order_relaxed);
+		m_pending_drawable_wait.store(drawable ? 1u : 0u, std::memory_order_relaxed);
+		// EXCISE-END fault-witness-drawable-wait
+
 		// The wait must precede the encoding, because the drawable's texture is the
 		// copy destination.
 		if (drawable)
 		{
-			// TODO(excise): level 1; block timer.
-			MTL_PERF_SCOPE(1, "recorder/present drawable wait");
-			m_queue->wait(drawable);
+			// EXCISE-BEGIN skip-drawable-wait allow-control-flow: diagnostic-only range: skip-drawable-wait
+			// TODO(excise): level 5; MTL_PROBE_SKIP_DRAWABLE_WAIT=1.  An A/B run that
+			// leaves the event wait in place and drops only the drawable wait, so a
+			// present timeout can be attributed to one of the two queued waits.  The
+			// run that sets it is not a shipping frame.
+			if (probe::at_least(1) && std::getenv("MTL_PROBE_SKIP_DRAWABLE_WAIT"))
+			{
+				MTL_PROBE_LATCH(1, "present/drawable wait skipped");
+			}
+			else
+			// EXCISE-END skip-drawable-wait
+			{
+				// TODO(excise): level 1; block timer.
+				MTL_PERF_SCOPE(1, "recorder/present drawable wait");
+				m_queue->wait(drawable);
+			}
 		}
 
 		m_drawable = drawable;
 	}
+
+	// EXCISE-BEGIN fault-witness-present-source
+	void command_recorder::note_present_source(MTL::Texture* image, u64 value)
+	{
+		m_pending_source.store(reinterpret_cast<u64>(image), std::memory_order_relaxed);
+		m_pending_source_value.store(value, std::memory_order_relaxed);
+	}
+	// EXCISE-END fault-witness-present-source
 
 	pass_graph::pass_use command_recorder::describe_pass(const MTL4::RenderPassDescriptor* descriptor)
 	{
@@ -3949,6 +3980,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		auto* const wait_event = m_pending_wait_event.exchange(nullptr, std::memory_order_relaxed);
 		const u64 wait_signaled_issue = m_pending_wait_signaled.exchange(0, std::memory_order_relaxed);
 		const u64 wait_signaled_commit = wait_event ? wait_event->signaledValue() : 0;
+		// EXCISE-BEGIN fault-witness-drawable-wait
+		const u64 drawable = m_pending_drawable.exchange(0, std::memory_order_relaxed);
+		const u64 drawable_id = m_pending_drawable_id.exchange(0, std::memory_order_relaxed);
+		const u32 drawable_wait = m_pending_drawable_wait.exchange(0, std::memory_order_relaxed);
+		// EXCISE-END fault-witness-drawable-wait
+		// EXCISE-BEGIN fault-witness-present-source
+		const u64 source = m_pending_source.exchange(0, std::memory_order_relaxed);
+		const u64 source_value = m_pending_source_value.exchange(0, std::memory_order_relaxed);
+		// EXCISE-END fault-witness-present-source
 
 		{
 			const u32 cursor = m_recent_submit_cursor.load(std::memory_order_relaxed);
@@ -3987,6 +4027,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			recent.wait_signaled_issue.store(wait_signaled_issue, std::memory_order_relaxed);
 			recent.wait_signaled_commit.store(wait_signaled_commit, std::memory_order_relaxed);
 			recent.wait_event.store(wait_event, std::memory_order_relaxed);
+			// EXCISE-BEGIN fault-witness-drawable-wait
+			recent.drawable.store(drawable, std::memory_order_relaxed);
+			recent.drawable_id.store(drawable_id, std::memory_order_relaxed);
+			recent.drawable_wait.store(drawable_wait, std::memory_order_relaxed);
+			// EXCISE-END fault-witness-drawable-wait
+			// EXCISE-BEGIN fault-witness-present-source
+			recent.source.store(source, std::memory_order_relaxed);
+			recent.source_value.store(source_value, std::memory_order_relaxed);
+			// EXCISE-END fault-witness-present-source
 			recent.gpu_start.store(0.0, std::memory_order_relaxed);
 			recent.gpu_end.store(0.0, std::memory_order_relaxed);
 			recent.failed.store(0, std::memory_order_relaxed);
@@ -4110,6 +4159,18 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			if (recent)
 			{
 				recent->failed.store(1, std::memory_order_relaxed);
+				// EXCISE-BEGIN fault-witness-error-time
+				// Snapshot the waited event at the instant the error arrived.  The
+				// dump is read long afterwards, so its `now` cannot say whether the
+				// wait was satisfied while the commit was already faulting.
+				if (MTL::SharedEvent* const event = recent->wait_event.load(std::memory_order_relaxed))
+				{
+					recent->signaled_at_error.store(event->signaledValue(), std::memory_order_relaxed);
+				}
+
+				recent->error_ns.store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
+				// EXCISE-END fault-witness-error-time
 			}
 
 			// TODO(excise): level 2; the commit failed (area F, Metal faults).
@@ -4170,6 +4231,36 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 					reason += "/" + std::to_string(static_cast<unsigned long long>(now));
 					reason += (commit >= wait_value) ? " (already reached at commit)" : " (still ahead at commit)";
 				}
+
+				// EXCISE-BEGIN fault-witness-drawable-wait
+				const u32 drawable_wait = recent->drawable_wait.load(std::memory_order_relaxed);
+
+				if (drawable_wait)
+				{
+					reason += ", drawable " + std::to_string(static_cast<unsigned long long>(recent->drawable.load(std::memory_order_relaxed)));
+					reason += " id " + std::to_string(static_cast<unsigned long long>(recent->drawable_id.load(std::memory_order_relaxed)));
+					reason += " wait queued";
+				}
+				// EXCISE-END fault-witness-drawable-wait
+
+				// EXCISE-BEGIN fault-witness-present-source
+				const u64 source = recent->source.load(std::memory_order_relaxed);
+
+				if (source)
+				{
+					reason += ", source " + std::to_string(static_cast<unsigned long long>(source));
+					reason += " filled by " + std::to_string(static_cast<unsigned long long>(recent->source_value.load(std::memory_order_relaxed)));
+				}
+				// EXCISE-END fault-witness-present-source
+
+				// EXCISE-BEGIN fault-witness-error-time
+				const u64 signaled_at_error = recent->signaled_at_error.load(std::memory_order_relaxed);
+
+				if (signaled_at_error)
+				{
+					reason += ", waited event at error " + std::to_string(static_cast<unsigned long long>(signaled_at_error));
+				}
+				// EXCISE-END fault-witness-error-time
 
 				const f64 gpu_start = recent->gpu_start.load(std::memory_order_relaxed);
 				const f64 gpu_end = recent->gpu_end.load(std::memory_order_relaxed);
