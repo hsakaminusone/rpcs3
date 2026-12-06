@@ -312,11 +312,12 @@ A-2 made the problem it was meant to fix worse: `emit_geometry` grew from 1,971 
 - **Where:** `MTLSync.cpp:340-351`, in production code: *"TODO: the RSX thread faults on this page while it owns it, every frame, and the access that reaches a protected page is still to be found."*
 - **What happens:** each such fault flushes in place. With Write Color Buffers on, as Demon's Souls requires, a flush is a full GPU drain (P-3). Each fault also logs a `notice` line in release builds.
 - **Most likely cause:** a CPU read on the RSX thread (vertex fetch, a CPU-side texture decode, or a label) of a range that `lock_memory_region(…, true)` protected for a colour target.
+- **2026-12-06 capture narrows this.** Both stall runs do log a per-frame `access violation 0xc13ab840, writing 0`, but it is the **guest-thread** form (`can_flush == false`, no `on the RSX thread` suffix), and both runs record **zero** RSX-thread faults. The 1 KiB `16x16` target is Demon's Souls' dynamic-exposure buffer, read by the guest through the deferred `producer_wait` path; the cost is P-3, measured in §15.9. The RSX-thread branch itself remains unobserved, so the production TODO above should not be attributed to this address.
 - **Fix:** log the faulting address against `surface_cache` / `texture_cache` lookups once (dev), find the reader, and either:
   - flush explicitly through `flush_if_cache_miss_likely` before the read, batched once per draw like VK; or
   - route the read through the GPU copy path.
 
-  Demote the log line to `trace`.
+  Demote the log line to `trace`. When the RSX-thread branch is finally observed, apply the same split there; the guest-thread path needs P-3's value-scoped wait first.
 
 ### B-14 · M-14 archive rotation: the idle window is not continuous · **Low**
 
@@ -615,7 +616,7 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
 | 10 | **P-6:** depth-mirror generation cache | Low | Pass-split count per frame |
 | 11 | **B-5 + P-11 + B-6:** per-entry release fences, snapshot ring, ring shrink, single overlay owner | Medium | 30-min memory plot flat |
 | 12 | **P-2:** GPU conditional render; `waitUntilSignaledValue` | Medium-High | ZCULL drains per frame → 0 |
-| 13 | **B-13:** find the RSX-thread self-fault | Medium | "access violation … on the RSX thread" count → 0 |
+| 13 | **B-13:** guest-thread exposure read is confirmed and costed (§15.9); P-3's value-scoped wait removes the per-frame drain. The RSX-thread self-fault still needs one capture in which its line appears | Medium | "access violation … on the RSX thread" count → 0; `texture/readback wait` < 0.5 s / 300 frames |
 | 14 | **P-7:** vertex cache | Medium | RSX CPU time per frame |
 | 15 | **X-1 … X-10:** scrubber hardening and macOS release CI | Low | CI green on scrubbed build |
 | 16+ | §7 rewrites: timeline scheduler, render graph, draw-pipeline split, bindless | High | Incremental, behind flags |
@@ -751,9 +752,14 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
   `gpu_reference` a no-op and initialises only the attachment a clear does not
   define; P-16 keeps the `end_draw` barrier loop plus the one after bind. The
   review's status table above was updated to match.
-- **B-13 remains a live-capture item, not a code gap.** The per-frame
-  RSX-thread fault has no static reader; the log is at `trace`, and finding the
-  access needs one bounded run with the surface/texture lookup trace.
+- **B-13 is narrowed: the reproducible per-frame fault is a guest read, not the
+  RSX-thread one.** The 2026-12-06 captures show zero `on the RSX thread` faults;
+  all 346/634 hits at `0xc13ab840` are the guest-thread form, reading Demon's
+  Souls' 16x16 dynamic-exposure target through the deferred flush queue. That
+  path is P-3, and its measured cost is the sub-20 fps phase in §15.9 (45% of
+  RSX wall time, 832 readbacks / 300 frames). The RSX-thread branch itself still
+  has no static reader; it needs a run in which the `on the RSX thread` line
+  actually appears.
 - **§7.1 draw-pipeline split — the resolve, staging and encode decisions are
   pure.** `MTLDrawStages.h` turns the clause's primitive and range shape into the
   host topology, the encode mode (`single` / `instanced` / per-subrange), the
@@ -1043,3 +1049,322 @@ The next run therefore records, per present commit:
 
 Run the A/B with `g_cfg.video.debug_output` on, so Metal's own validation
 message names the resource if the commit faults.
+
+### 15.8 Second capture with every probe on (2026-12-06)
+
+The witness added in §15.7 was run with all probes on. One run was clean; the
+next one reproduced the stall, and this time the record names the drawable, the
+snapshot source and, for the first time, shows that the **producer** commit did
+not complete.
+
+#### Capture
+
+- First run: `build/probe/run-20261206-231430-stall`, 212 s, ~30 fps present
+  cadence, no stall, no Metal validation error.
+- Reproducing run: `build/probe/run-20261206-231842-stall`.
+- Environment: `MTL_PROBE=5`, `MTL_PROBE_LOG`/`MTL_PROBE_DUMP_DIR`,
+  `MTL_DEBUG_LAYER=1`, `MTL_DEBUG_LAYER_ERROR_MODE=nslog`,
+  `MTL_DEBUG_LAYER_VALIDATE_UNRETAINED_RESOURCES=1`,
+  `MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1`,
+  `MTL_DEBUG_LAYER_VALIDATE_STORE_ACTIONS=1`, `MTL_HUD_ENABLED=1`.
+  `MTL_PROBE_VARIANT` and `MTL_PROBE_TAPE` were off so they could not mask the
+  race.
+- Failure: `0:01:44.425658`, present recorder, slot 2, commit 2769,
+  `MTL4CommandQueueErrorDomain error 1` (timeout).
+- The failed commit's reason string:
+
+  ```
+  commit 2769 waited for 2876, waited event issue/commit/now 2875/2875/2875
+  (still ahead at commit), drawable 511736293216 id 5585 wait queued,
+  source 511991944832 filled by 2876, waited event at error 2875,
+  gpu started at 11259.344915, finished
+  ```
+
+  `source ... filled by 2876` is the snapshot the RSX commit 2876 writes.
+  `drawable 511736293216` / `dwi 5585` is the drawable the composition targets.
+
+#### What both submit histories say
+
+Present recorder (the failed commit and its neighbours):
+
+```
+2758 done  wait 2872  drw ...  gpu 11258.799..11258.799
+2765 done  wait 2872  drw 511734939872 dwi 5577  gpu 11258.799..11258.799
+2766 done  wait 2873  drw 511735082592 dwi 5578  gpu 11258.799..11258.799
+2767 done  wait 2874  drw 511735857600 dwi 5580  gpu 11258.844..11258.845
+2768 done  wait 2875  drw 511735860736 dwi 5582  gpu 11259.007..11259.007
+2769 FAILED wait 2876 dw 1 drw 511736293216 dwi 5585 gpu 11259.345..(error)
+```
+
+RSX recorder:
+
+```
+2870 done  draws 351  wait 2761 issue/commit/now 2760/2762/2769  gpu 11258.740..11258.755
+2871 done  draws 1    wait 2763 ... 2762/2763/2769  gpu 11258.756..11258.770
+2872 done  draws 334  wait 2763 ... 2763/2764/2769  gpu 11258.782..11258.799
+2873 done  draws 1    wait 2765 ... 2764/2764/2769  gpu 11258.799..11258.799
+2874 done  draws 342  wait 2765 ... 2764/2766/2769  gpu 11258.825..11258.844
+2875 done  draws 344  wait 2767 ... 2766/2767/2769  gpu 11258.977..11259.007
+2876 PENDING draws 346 wait 2768 ... 2767/2768/2769  gpu 0.000..0.000
+```
+
+At the present failure dump, RSX 2876 has published its submit record but has
+**no GPU start time**. Its own feedback reported a timeout eleven seconds later,
+at `0:01:55.755835`, with the same wait already satisfied at commit:
+
+```
+commit 2876 waited for 2768, waited event issue/commit/now 2767/2768/2769
+(already reached at commit), waited event at error 2769, gpu started at ...
+```
+
+This is the material difference from §15.1. There the waited-on RSX commit
+(2122) completed normally and only the present commit failed. Here the present
+commit failed **because the RSX commit that fills its source never ran to
+completion**, and the RSX commit's own cross-queue wait was already satisfied.
+So the timeout is not caused by an event value that cannot arrive; it is caused
+by the producer commit not making progress.
+
+#### CPU order around the failure
+
+The probe log shows the design working as intended — the order is acyclic:
+
+```
+[101.582] present published value 2755
+[101.583] frame open waits for present value 2755
+...
+[102.145] present published value 2768
+[102.147] frame open waits for present value 2768
+...
+[102.311] present compose 2848 (frame 2848), drawable 0x7735191e00 ...,
+          source 0x7735191680 ..., wait 2876
+[102.312] present published value 2769
+[102.313] frame open waits for present value 2769
+[102.313] access violation 0xc13ab840, writing 0
+```
+
+Present 2769 waits on the scene commit 2876; the next RSX frame waits on
+present 2769. RSX 2876 waits on present 2768, which was already signalled at its
+commit. The RSX queue therefore had no unsatisfied dependency when it queued
+2876.
+
+#### New lead: the 390 MB upload-ring growth inside RSX 2876
+
+Commit 2876 is the first **heavy** frame to land on slot 2, and the only frame
+whose upload ring grows. Its submit record reads:
+
+```
+upload 4608032/409337856
+```
+
+Slot 2 was at 204668928 bytes (~195 MB) for every earlier commit
+(2861/2864/2867/2870/2873, all with `upload 0`). Slots 0 and 1 carry the same
+~190 MB upload per heavy frame at 236191744 bytes (~225 MB) and never grow.
+On commit 2876 the upload offset passes 190 MB, the last 4.6 MB of vertices
+does not fit in slot 2's 195 MB ring, and `alloc_upload` doubles it to
+409337856 bytes.
+
+That growth runs inside the frame that then hangs:
+
+- `new_buffer(409337856, Shared)` is over half a shared block, so
+  `heap_pool::allocate` creates a **dedicated 390 MB placement heap** and adds
+  it to the residency set;
+- the old 195 MB buffer is `defer_release`d at the frame's open commit value
+  (2876) and stays pending until that commit completes;
+- the new heap is flushed to the residency set by `publish_residency()` just
+  before `m_queue->commit()`.
+
+The commit that depends on this allocation is exactly the commit the GPU never
+started. That is a much stronger correlation than anything in §15.1/§15.7: the
+stall appeared on the first frame that required a mid-frame dedicated-heap
+allocation and residency commit of this size. It is not yet proof — the frame
+also happens to be the heaviest of its slot — so the next A/B is to pre-size or
+cap the ring (so no growth happens inside the frame) and see whether the stall
+disappears.
+
+#### Deep dive: the 16x16 target and the fault storm
+
+Both runs reach the same new scene phase, and it is not a random fault: it is a
+single 16x16 colour target that the guest reads on a CPU thread every frame.
+
+- Stalled run: the target is created at `79.859` (`census 102, first draw 30171,
+  color 0xc13ab840 fmt 0xd 16x16 ... u0=0xc13ab840/bc/16x16/target`), the first
+  fault follows at `79.863` (4 ms later), and 346 faults precede the loss at
+  `102.31`.
+- Clean run: the same target is created at `178.544` (`census 103, first draw
+  73388`), the first fault follows at `178.574` (30 ms later), and 634 faults
+  are recorded by the end at `212.59`.
+- Both fault at the same address, `0xc13ab840`, `16x16`, `pitch 64`, `bpp 4`
+  (1 KiB), `fmt 0xd`, and both log the **guest-thread** form of the message,
+  `access violation 0xc13ab840, writing 0` (`writing 0` = a read, and no
+  `on the RSX thread` suffix). There are **zero** RSX-thread faults in either
+  run: this storm is not B-13's RSX self-fault.
+
+The per-frame log sequence is:
+
+```
+content transfer clear, address 0xc13ab840, 16x16, pitch 64, bpp 4
+content transfer copy in, address 0xc13ab840, 16x16, pitch 64, bpp 4
+feedback witness frame 2335 draw 30170 unit 0 addr 0xc13ab840 ... path copy
+access violation 0xc13ab840, writing 0          <- guest thread reads it
+```
+
+The target is cleared and loaded, then a draw binds it both as `u0` and as the
+colour target. Metal cannot sample a live attachment, so the shared cache makes
+the feedback copy (`path copy`: the descriptor has no `image_handle`), and the
+guest then reads the same page on a guest thread. That is Demon's Souls' dynamic
+exposure buffer: the log's config block has `Write Color Buffers: true`, which is
+exactly P-3's precondition (`MTLGSRender.cpp:1055-1062` locks colour targets for
+flushing when it is on).
+
+The guest read takes the deferred path in `MTLSync.cpp:345-513`:
+
+- `can_flush` is false (`RSX(m_ctx)->is_current_thread()`), so the fault is
+  queued (`fault/enqueue`) and the guest thread blocks in
+  `request->producer_wait()` (`:498`, measured as `fault/producer wait`);
+- the RSX thread services it in `on_local_task` (`:239-274`) through
+  `textures.flush_all` (`local task/drain/flush all`);
+- the flush of the colour target waits for its own copy and the open frame to
+  drain at `MTLTextureCache.cpp:1217` (measured as `texture/readback wait`).
+
+Every guest read of this 1 KiB texture therefore costs a full open-buffer
+readback once per frame, and both the guest thread and the RSX thread stall on
+it. That is P-3's predicted mechanism, now measured rather than inferred; §15.9
+gives the cost and its effect on the frame rate.
+
+#### What this capture rules out
+
+- **Not the wait mechanism.** The present commit carried both the event wait and
+  the drawable wait; the drawable was acquired and queued (`dw 1`, `dwi 5585`),
+  and the commit's GPU start is the drawable handover (11259.344915, 0.338 s
+  after present 2768 end). The isolated matrix in §15.7 still applies.
+- **Not an unsatisfied RSX cross-queue wait.** RSX 2876 waited for present 2768
+  and the event read 2768 at commit (`already reached at commit`). The RSX queue
+  was not blocked on a present value that could not advance.
+- **Not B-13's RSX-thread self-fault.** The `access violation 0xc13ab840,
+  writing 0` line is the **guest-thread** form (no `on the RSX thread` suffix)
+  and both runs record zero RSX-thread faults. The storm starts with the
+  exposure target at `79.863`, not at `t=100.4`, and it is a deferred guest
+  read handled through `producer_wait`, covered in the deep dive above and in
+  §15.9. It is a real per-frame cost, but it is not the code path B-13 names.
+- **Not a downstream teardown error.** The later RSX timeout and the
+  `texture_cache_utils.h:1717` `flush()` verification failure (`errno=60`) are
+  consequences of the first loss; the first failure is present 2769.
+
+#### Next diagnostics
+
+1. **A/B on the ring growth.** Cap slot 2 at the 236191744-byte capacity the
+   other slots use, or pre-grow all slots once at startup, so commit 2876 no
+   longer allocates mid-frame. If the stall disappears, the dedicated-heap
+   allocation/residency path is the defect; if it stays, the submit itself is
+   still suspect.
+2. **Witness the producer at error time.** Record the RSX record's
+   `GPUStartTime`/`GPUEndTime` in the present error line (it is 0 in the present
+   dump because the RSX feedback has not arrived) and add the heap-growth event
+   (`size`, `offset`, dedicated/pool, heap pointer) to the submit record.
+3. **Tell the two waits apart.** Run `MTL_PROBE_SKIP_DRAWABLE_WAIT=1` once. In
+   this capture the drawable was already acquired, so the event wait is the one
+   that ran out; the A/B should leave the failure unchanged, which would confirm
+   the producer, not the drawable, is the blocker.
+4. **Check the timeout budget.** The present commit failed after ~536 ms. That is
+   short for a GPU execution timeout and matches a queue-wait timeout. If Metal
+   reports a queue-wait timeout when the *producer queue* is slow, then the
+   present commit is a reporter as much as a victim, and the real budget to
+   question is the one that turns a sub-second producer delay into a permanent
+   device loss.
+
+### 15.9 The sub-20 fps phase: P-3 measured (2026-12-06)
+
+The phase described in §15.8 is also the frame-rate cliff. Both runs hold the
+30 fps display cadence until the 16x16 exposure target appears, then lose frames
+progressively. The clean run ends at 18.6 fps and is still falling; the stalled
+run reaches 21.6 fps and is lost 22 s into the phase.
+
+Block windows below are the probe's 300-frame reports (the last block of a run is
+shorter); fps is `frames / block span`.
+
+#### Stalled run
+
+| block end | fps | `texture/readback wait` | `fault` | `fault/producer wait` |
+|---|---|---|---|---|
+| 71.99 | 30.1 | — | — | — |
+| 82.37 | 28.9 | 1378 ms / 118 | 742 ms / 100 | 528 ms / 50 |
+| 96.29 | 21.6 | 6276 ms / 832 | 5570 ms / 398 | 4436 ms / 198 |
+
+The 96.29 window spans 13.916 s, so the RSX thread spent 6.28 s (45%) in
+`texture/readback wait` and 3.63 s (26%) in `local task/drain/flush all`; the
+guest side spent 4.44 s blocked in `fault/producer wait`. The same window also
+shows `frame/end` 5.09 s / 46 325 calls, `draw/prepare` 2.72 s / 46 325 and
+`local task` 3.96 s / 104 764.
+
+On-screen present publishes (5 s windows) fall 30/s at 75 s → 26/s at 80 s →
+24/s at 85 s → 17/s at 90 s → 24/s at 95 s; the last 2 s before the loss average
+24.5/s, so the display cadence dips rather than collapsing before the device is
+lost.
+
+#### Clean run
+
+| block end | fps | `texture/readback wait` | `fault` | `fault/producer wait` |
+|---|---|---|---|---|
+| 170.09 | 30.1 | — | — | — |
+| 180.13 | 29.9 | 1082 ms / 101 | 481 ms / 78 | 257 ms / 39 |
+| 190.43 | 29.1 | 6855 ms / 524 | 2754 ms / 476 | 1942 ms / 238 |
+| 201.79 | 26.4 | 4959 ms / 965 | 4227 ms / 444 | 2608 ms / 222 |
+| 212.59 (201 frames) | 18.6 | 4652 ms / 772 | 4696 ms / 270 | 2934 ms / 135 |
+
+In this run the present stream stops at ~134 s (the `present compose` count drops
+from 300 per block to 1, `drawables in flight 0`), so the last blocks measure the
+RSX loop under the frame limiter, not on-screen cadence. The phase still degrades
+the same way, with no present work at all: the readback path, not the present
+path, owns the cost.
+
+#### What grows
+
+The readbacks per frame rise as the phase continues:
+
+- stalled: 118 / 300 frames (0.39/frame) → 832 / 300 (2.77/frame);
+- clean: 101 / 300 (0.34) → 524 / 300 (1.75) → 965 / 300 (3.22) →
+  772 / 201 (3.84).
+
+The maximum single wait grows with them: 184 ms → 275 ms → 386 ms. The number of
+guest reads that hit the target and the number of surface sections the RSX thread
+must flush both increase, and because each flush waits for the whole open buffer
+(P-3), the phase is self-worsening: a longer flush makes the next frame's GPU
+work larger, which makes the next flush longer.
+
+#### Conclusion
+
+P-3 is not a theoretical cost. In Demon's Souls with `Write Color Buffers: true`,
+one CPU read of a 1 KiB colour target becomes a per-frame whole-buffer GPU
+readback: 45% of the RSX thread's wall time, the dominant reason the game falls
+under 20 fps, and a cost that grows while the phase lasts.
+
+The fix order is P-3's plan: in `copy_texture`, store the copy's commit value and
+wait only for that value; move the depth / packed-16 / R6G5B5 CPU encodes into
+`map_synchronized`; and for a target this small, prefer a dedicated GPU→shared
+blit with its own fence, committed at the read, so the open frame is never
+drained. A 16x16 readback has no reason to stall a frame.
+
+#### Relation to the stall
+
+The stalled run lost the device 22 s into this phase; the clean run survived 34 s
+and was still degrading when it was stopped. The storm keeps the RSX queue
+draining in small commits and serialises it against guest threads, which is a
+plausible accelerant for the present-queue timeout of §15.8. It is not proof: the
+ring-growth A/B is still the first test, and the storm appears in a run that did
+not stall.
+
+#### Next diagnostics
+
+1. Log the fault's `cause` and the section it flushes (format, extent, address,
+   `sections_to_flush` size) for the first 32 faults of this phase. That names
+   whether the reader is the exposure target itself or a second aliasing section.
+2. Count distinct faulting addresses and per-address rates. If the rate per
+   address is constant and only the number of aliases grows, the growth is a
+   cache-validity defect; if the rate per address grows, the readback itself is
+   re-dirtying the page.
+3. A/B with the "Disable Dynamic Exposure" patch. If the phase disappears, the
+   reader is confirmed and the remaining work is the cost of the read, not the
+   trigger.
+4. Apply P-3's wait-only-for-the-copy change on its own and re-measure the same
+   block windows. Target: `texture/readback wait` below 0.5 s per 300 frames and
+   30 fps held through the phase.
