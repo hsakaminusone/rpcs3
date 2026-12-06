@@ -2957,6 +2957,26 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return value;
 	}
 
+	u64 command_recorder::commit_readback_copy()
+	{
+		// P-3: the copy is the boundary.  `commit_open_buffer` closes the compute
+		// encoder the copy used and ends the buffer, so the value names a unit
+		// that contains the copy and nothing this frame encodes afterwards.  The
+		// map then waits for that value instead of a later, larger commit.
+		const u64 value = commit_open_buffer("readback");
+
+		if (value)
+		{
+			// A read materialised the attachments that the copy reads, so a store
+			// elision from the segment that just ended cannot apply to the next
+			// one (A-5).  `flush_for_readback` applies the same rule after its
+			// blocking wait; here the map performs the wait.
+			m_pass_graph.begin_segment();
+		}
+
+		return value;
+	}
+
 	void command_recorder::submit()
 	{
 		// TODO(excise): level 1; block timer.

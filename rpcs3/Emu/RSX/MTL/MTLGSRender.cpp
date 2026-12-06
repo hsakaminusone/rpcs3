@@ -865,6 +865,7 @@ namespace mtl
 		m_frame_resources->sampler_info_valid = false;
 		m_frame_resources->stipple_valid = false;
 		m_frame_resources->fragment_sampler_valid.fill(false);
+		m_frame_resources->vertex_sampler_valid.fill(false);
 		// A-7: the pre-pass stages into this frame's index ring.
 		m_frame_resources->prepared_inputs.clear();
 		m_frame_resources->prepared_valid = false;
@@ -1551,6 +1552,8 @@ namespace mtl
 				if (!resampled && frame.fragment_sampler_valid[i])
 				{
 					sampler_object = frame.fragment_sampler_states[i];
+					// TODO(excise): level 2; the sampler that did not need a capture.
+					MTL_PROBE_LATCH(2, "sampler/reused fragment");
 				}
 				else
 				{
@@ -1580,6 +1583,8 @@ namespace mtl
 					sampler_object = frame.samplers.get(sampler_capture);
 					frame.fragment_sampler_states[i] = sampler_object;
 					frame.fragment_sampler_valid[i] = true;
+					// TODO(excise): level 2; a capture is the per-draw resolve §7.7 removes.
+					MTL_PROBE_LATCH(2, "sampler/captured fragment");
 				}
 			}
 
@@ -1872,10 +1877,33 @@ namespace mtl
 			bool deferred = false;
 			texture* image = frame.textures.resolve_texture_image(frame.recorder, descriptor, deferred);
 			m_vs_sampler_view_ids[i] = image ? image->view_id() : 0;
-			frame.vertex_textures[i] = texture_cache::make_texture_bind(
-				image, image
-					? frame.samplers.get(capture_vertex_sampler(*m_ctx->register_state, static_cast<u8>(i)))
-					: nullptr);
+
+			// QW6/P-7: the vertex half mirrors the fragment cache.  A unit whose
+			// descriptor was not uploaded again samples the same registers, so its
+			// resolved sampler is reused instead of captured and looked up per
+			// draw.  The frame boundary clears the validity.
+			MTL::SamplerState* sampler_object = nullptr;
+
+			if (image)
+			{
+				if (!resampled && frame.vertex_sampler_valid[i])
+				{
+					sampler_object = frame.vertex_sampler_states[i];
+					// TODO(excise): level 2; the sampler that did not need a capture.
+					MTL_PROBE_LATCH(2, "sampler/reused vertex");
+				}
+				else
+				{
+					sampler_object = frame.samplers.get(
+						capture_vertex_sampler(*m_ctx->register_state, static_cast<u8>(i)));
+					frame.vertex_sampler_states[i] = sampler_object;
+					frame.vertex_sampler_valid[i] = true;
+					// TODO(excise): level 2; a capture is the per-draw resolve §7.7 removes.
+					MTL_PROBE_LATCH(2, "sampler/captured vertex");
+				}
+			}
+
+			frame.vertex_textures[i] = texture_cache::make_texture_bind(image, sampler_object);
 
 			// TODO(excise): level 3; per-event trace line.
 			MTL_NOTE(3, "Metal 4: vertex unit %u reads 0x%x, gcm 0x%x, %ux%u, ctx %u, class %u, %s, image %p",

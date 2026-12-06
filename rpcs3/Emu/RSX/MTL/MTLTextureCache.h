@@ -111,8 +111,9 @@ namespace mtl
 		// The recorder that encoded the staging copy.  The readback waits on it, so
 		// the CPU never reads a copy the GPU has not written (REVIEW-FINDINGS.md, B4).
 		command_recorder* m_readback_cmd = nullptr;
-		// P-3: the completion value the copy will signal.  The map waits for this
-		// copy, not for everything the open buffer holds after it.
+		// P-3: the completion value the copy's own commit will signal.  The copy is
+		// committed at encode time, so the map waits for this copy alone rather
+		// than for every draw the open buffer holds after it.
 		u64 m_readback_value = 0;
 
 		// P-13 fallback: the GPU exchange can be unavailable (a missing shuffle
@@ -156,6 +157,11 @@ namespace mtl
 		// map and by readback_plane when a second read-back arrives early.
 		void apply_deferred_encode();
 		void flush_deferred_readback();
+
+		// P-3: commit the copy as its own completion unit and record the value the
+		// map will wait for.  Called at the end of each copy branch, after the
+		// encode, so nothing the frame records afterwards shares the wait.
+		void publish_readback(command_recorder& cmd);
 
 		MTL::PixelFormat format = MTL::PixelFormat::PixelFormatBGRA8Unorm;
 

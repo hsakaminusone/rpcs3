@@ -227,12 +227,14 @@ namespace mtl
 		std::array<texture_bind, fragment_texture_count> fragment_textures{};
 		std::array<texture_bind, vertex_texture_count> vertex_textures{};
 
-		// QW6/P-7: the sampler resolved for each unit.  A unit whose descriptor
-		// was not uploaded again samples the same registers through the same
-		// view, so the capture and the cache lookup are skipped.  The validity
-		// is reset per frame and whenever the unit is resampled.
+		// QW6/P-7: the sampler resolved for each unit, for both stages.  A unit
+		// whose descriptor was not uploaded again samples the same registers
+		// through the same view, so the capture and the cache lookup are skipped.
+		// The validity is reset per frame and whenever the unit is resampled.
 		std::array<MTL::SamplerState*, fragment_texture_count> fragment_sampler_states{};
 		std::array<bool, fragment_texture_count> fragment_sampler_valid{};
+		std::array<MTL::SamplerState*, vertex_texture_count> vertex_sampler_states{};
+		std::array<bool, vertex_texture_count> vertex_sampler_valid{};
 
 		// The depth-as-texture reads of the open clause.  A redirected depth unit
 		// reads the stencil view of its surface at [30..45]; the emulated depth

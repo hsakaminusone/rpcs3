@@ -267,6 +267,14 @@ namespace mtl
 		// such as a ZCULL report whose hint must not be dropped.
 		u64 commit_open_no_wait(const char* what) { return commit_open_buffer(what); }
 
+		// P-3: end the open buffer at a read-back copy and return the value that
+		// will signal it.  A Metal 4 completion covers a whole command buffer, so
+		// a copy that shares its buffer with later draws makes the guest's map
+		// wait for those draws too.  Committing here bounds the wait to the copy
+		// and the work that produced its source.  The RSX thread does not wait:
+		// only the map that needs the bytes does.
+		u64 commit_readback_copy();
+
 		// A semaphore acquire read the pre-release word, and a label write to
 		// `address` is still recorded or in flight.  Commit the batch and wait for
 		// the slot that carries it, then return true so the caller re-reads the

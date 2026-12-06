@@ -955,8 +955,7 @@ namespace mtl
 					get_depth_plane_option(format, true));
 			}
 
-			m_readback_cmd = &cmd;
-			m_readback_value = cmd.open_commit_value();
+			publish_readback(cmd);
 			m_readback_encode = readback_encode::depth;
 			m_readback_encode_dst = dst_offset;
 			m_readback_encode_width = transfer_width;
@@ -1002,8 +1001,7 @@ namespace mtl
 						MTL::Size::Make(transfer_width, transfer_height, 1),
 						plane->value(), 0, plane_pitch, plane_pitch * plane_rows);
 
-					m_readback_cmd = &cmd;
-					m_readback_value = cmd.open_commit_value();
+					publish_readback(cmd);
 					m_readback_encode = readback_encode::packed16;
 					m_readback_encode_dst = dst_offset;
 					m_readback_encode_width = transfer_width;
@@ -1048,8 +1046,7 @@ namespace mtl
 				MTL::Size::Make(transfer_width, transfer_height, 1),
 				plane->value(), 0, plane_pitch, plane_pitch * plane_rows);
 
-			m_readback_cmd = &cmd;
-			m_readback_value = cmd.open_commit_value();
+			publish_readback(cmd);
 			m_readback_encode = readback_encode::r6g5b5;
 			m_readback_encode_dst = dst_offset;
 			m_readback_encode_width = transfer_width;
@@ -1121,8 +1118,7 @@ namespace mtl
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "texture/readback bytes", static_cast<u64>(rsx_pitch) * transfer_height);
 
-		m_readback_cmd = &cmd;
-		m_readback_value = cmd.open_commit_value();
+		publish_readback(cmd);
 
 		synchronized = true;
 		sync_timestamp = rsx::get_shared_tag();
@@ -1194,15 +1190,25 @@ namespace mtl
 		m_readback_encode = readback_encode::none;
 	}
 
+	void cached_texture_section::publish_readback(command_recorder& cmd)
+	{
+		m_readback_cmd = &cmd;
+		m_readback_value = cmd.commit_readback_copy();
+
+		// A copy always runs in a buffer the recorder opened, so a zero value
+		// means the commit could not name one (a lost device).  The map treats a
+		// zero value as "nothing to wait for"; that is correct on a lost device
+		// because no GPU write will ever arrive.
+	}
+
 	void cached_texture_section::flush_deferred_readback()
 	{
 		if (m_readback_cmd)
 		{
-			if (m_readback_value > m_readback_cmd->last_committed_value())
-			{
-				m_readback_cmd->commit_open_no_wait("readback");
-			}
-
+			// P-3: the copy was committed at encode time, so this wait covers the
+			// copy and the work before it, never the draws encoded after it.  A
+			// value that a later commit already passes is a read of the event and
+			// costs nothing.
 			m_readback_cmd->await_readback_value(m_readback_value, "readback");
 			m_readback_cmd = nullptr;
 			m_readback_value = 0;
@@ -1223,9 +1229,9 @@ namespace mtl
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "texture/readback wait/flush");
 
-			// P-3: commit only if the copy is still in the open buffer, and wait
-			// for that copy's value.  A copy whose commit is already in flight
-			// costs a usually-already-signalled wait, not a new full-buffer
+			// P-3: the copy was committed as its own unit when it was encoded, so
+			// this waits for that value alone.  A copy whose commit is already in
+			// flight costs a usually-already-signalled wait, not a new full-buffer
 			// commit and a wait for later draws.  The deferred CPU transform then
 			// runs against the plane the copy filled.
 			flush_deferred_readback();
