@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -217,11 +218,13 @@ namespace mtl
 		// submit (REVIEW-FINDINGS.md, B4).
 		void flush_for_readback();
 
-		// P-11: submit the work encoded so far without waiting for it.  A guest
-		// sync hint says a blocking read is coming, so this starts the copy while
-		// the RSX thread keeps encoding; the read later waits on a commit that is
-		// already in flight instead of one it has just made (VKGSRender.cpp:1839).
-		void commit_for_sync_hint();
+		// P-11: ask for the work encoded so far to be submitted without waiting.
+		// A guest sync hint says a blocking read is coming, so the commit starts
+		// the copy while the RSX thread keeps encoding; the read later waits on a
+		// commit that is already in flight instead of one it has just made
+		// (VKGSRender.cpp:1839).  `due` is the point past which a parked FIFO can
+		// no longer wait for a pass boundary; the earliest request wins.
+		void request_commit(std::chrono::steady_clock::time_point due = {});
 
 		// Write `value` (the guest word, in memory order) to `address` on the GPU, at
 		// the current point in the command stream.  The write is recorded, not
@@ -235,25 +238,23 @@ namespace mtl
 		// submitted: a guest that waits for it would wait for ever.
 		bool label_writes_pending() const { return m_pending_count != 0; }
 
-		// Ask for the pending label writes to be committed at the next natural
-		// boundary rather than immediately, so a release inside a pass does not
-		// split it (A2).  The next pass boundary commits; the caller also checks
-		// `label_commit_due` against its deadline for a parked FIFO.
-		void request_label_commit()
+		// True while a commit is outstanding because a label write or a sync hint
+		// asked for one.  The boundary commit clears it, so the acquire path asks
+		// this to decide whether it must commit before re-reading its word.
+		bool commit_requested() const { return m_label_dependencies.pending(); }
+
+		// True when the local task must commit the open buffer now: an
+		// outstanding request has reached its deadline (or carries none, which
+		// means the next opportunity), or a staged label write was never
+		// scheduled at all.  This replaces the recorder-side deadline flags.
+		bool commit_due(std::chrono::steady_clock::time_point now) const
 		{
-			// A release is a dependency on the value the open commit will
-			// signal.  The boundary commit clears the queue, exactly as the old
-			// boolean was cleared; the queue is what the local-task deadline
-			// and the acquire path ask.  Idempotent: several releases before a
-			// commit share the one dependency.
-			if (!m_label_dependencies.pending())
+			if (m_label_dependencies.pending())
 			{
-				m_label_dependencies.request(open_commit_value());
+				return m_label_dependencies.overdue(now);
 			}
-		}
-		bool label_commit_due() const
-		{
-			return m_label_dependencies.pending();
+
+			return m_pending_count != 0;
 		}
 
 		// Submit the frame's recorded work so the pending label writes become
@@ -894,7 +895,8 @@ namespace mtl
 		u32 m_pending_count = 0;
 		// A back-end release asked for the labels to be committed at the next pass
 		// boundary instead of splitting the open pass (A2).  The dependency is
-		// the value that commit will signal; the boundary commit clears it.
+		// the value that commit will signal, with the release deadline carried
+		// by the entry; the boundary commit clears the queue.
 		dependency_timeline m_label_dependencies;
 		// EXCISE-BEGIN label-verify
 		// TODO(excise): level 2; the last GPU label write, verified after feedback.

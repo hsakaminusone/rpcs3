@@ -3084,15 +3084,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_compute_encoder = nullptr;
 	}
 
-	void command_recorder::commit_for_sync_hint()
+	void command_recorder::request_commit(std::chrono::steady_clock::time_point due)
 	{
 		// The commit must not split the pass that is open: the draw's attachment
 		// state would name a closed encoder, and every hint would pay a tile store
 		// and a reload.  Deferring to the next pass boundary reuses the path a
 		// label commit already takes there, and a read that no pass intervenes in
-		// commits on its own, so the result is unchanged.
-		MTL_PROBE_LATCH(2, "sync/hint commit deferred");
-		request_label_commit();
+		// commits on its own, so the result is unchanged.  Registering the same
+		// request again only tightens its deadline.
+		MTL_PROBE_LATCH(2, "sync/commit requested");
+		m_label_dependencies.request_commit(open_commit_value(), due);
 	}
 
 	void command_recorder::set_present_drawable(MTL::Drawable* drawable)

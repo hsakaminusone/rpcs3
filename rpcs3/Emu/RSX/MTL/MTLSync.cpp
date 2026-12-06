@@ -68,7 +68,7 @@ namespace mtl
 		// A guest waiting on a label waits on a write that is still being recorded, so
 		// the frame commits here.  The commit does not wait: the guest's own wait is
 		// the wait, and the slot comes back on the next encoder (HLD-04 §4.3).
-		if (m_frame_open && (m_frame_resources->recorder.label_writes_pending() || m_frame_resources->recorder.label_commit_due()))
+		if (m_frame_open && (m_frame_resources->recorder.label_writes_pending() || m_frame_resources->recorder.commit_requested()))
 		{
 			// TODO(excise): level 2; a guest wait that made the frame commit.
 			MTL_PROBE_LATCH(2, "sync/semaphore wait/label commit");
@@ -102,27 +102,17 @@ namespace mtl
 			return;
 		}
 
-		// A commit is not free: it ends the open buffer and splits the open pass, so
-		// a hint earns one only when the guest is really about to read the result
-		// and not more often than every 50 ms.  Vulkan applies the same limit to
-		// the conditional-render hint (VKGSRender.cpp:1857-1874).
+		// A hint can arrive every draw, but the request it makes is idempotent and
+		// deferred to the next pass boundary, so repeated hints share the one
+		// pending commit instead of paying a pass split each.  A hint that no pass
+		// intervenes in is serviced by the local task.
 		switch (hint)
 		{
 		case rsx::FIFO::interrupt_hint::conditional_render_eval:
-		{
 			// The Metal backend owns its occlusion queries (occlusion_queries()
 			// returns its own provider), so the shared ZCULL control the urgency
 			// test reads is null here and cannot be consulted.
-			const auto now = get_system_time();
-
-			if (now - m_last_sync_hint_commit < sync_hint_commit_interval_us)
-			{
-				return;
-			}
-
-			m_last_sync_hint_commit = now;
 			break;
-		}
 		case rsx::FIFO::interrupt_hint::zcull_sync:
 			// The shared ZCULL control raises its sync tag before it calls the
 			// backend, so it never sends this hint again for the same report.
@@ -134,7 +124,7 @@ namespace mtl
 		}
 
 		(void)payload;
-		m_frame_resources->recorder.commit_for_sync_hint();
+		m_frame_resources->recorder.request_commit();
 	}
 
 	// Wait for the GPU to write a guest label.  The recorder owns the label
@@ -189,10 +179,9 @@ namespace mtl
 			// commit (S-4).  Committing here would close the open pass (tile store,
 			// then reload of every attachment), so the commit is deferred to the
 			// next pass boundary.  The deadline covers a parked FIFO that never
-			// reaches one (A2).
+			// reaches one (A2) and lives with the request in the timeline.
 			constexpr auto label_commit_deadline_us = std::chrono::microseconds(150);
-			m_frame_resources->recorder.request_label_commit();
-			m_label_commit_deadline = std::chrono::steady_clock::now() + label_commit_deadline_us;
+			m_frame_resources->recorder.request_commit(std::chrono::steady_clock::now() + label_commit_deadline_us);
 			return true;
 		}
 
@@ -275,10 +264,10 @@ namespace mtl
 		}
 
 		// A label whose write never reached a pass boundary because the FIFO parked
-		// must still become visible: the guest is waiting on it (A2).
+		// must still become visible: the guest is waiting on it (A2).  The deadline
+		// travels with the request, so there is no backend-side clock to consult.
 		if (m_frame_open && m_frame_resources &&
-			(m_frame_resources->recorder.label_commit_due() || m_frame_resources->recorder.label_writes_pending()) &&
-			std::chrono::steady_clock::now() >= m_label_commit_deadline)
+			m_frame_resources->recorder.commit_due(std::chrono::steady_clock::now()))
 		{
 			// TODO(excise): level 2; a parked FIFO that forced a label commit.
 			MTL_PROBE_LATCH(2, "sync/label commit deadline");

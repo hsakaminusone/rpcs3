@@ -72,13 +72,20 @@ namespace mtl
 		return wait_status::signaled;
 	}
 
-	// The CPU-visible dependency queue.  A dependency is a value and an optional
-	// callback to run once the GPU reaches it.  A dependency that is already
-	// satisfied runs inline, so the common readback path never queues.
+	// The CPU-visible dependency queue.  A dependency is a value, an optional
+	// callback to run once the GPU reaches it, and an optional deadline by which
+	// the commit that reaches the value must be in flight.  A dependency that is
+	// already satisfied runs inline, so the common readback path never queues.
+	//
+	// The deadline is what the recorder's ad-hoc "commit due" flag used to be:
+	// a guest blocked on a label that never reaches a pass boundary.  A request
+	// with no deadline is serviced at the next opportunity, because it comes
+	// from a caller that is about to read the value.
 	class dependency_timeline
 	{
 	public:
 		using callback = std::function<void()>;
+		using clock = std::chrono::steady_clock;
 
 		// Publish the GPU's progress.  Monotone; a stale value is ignored.  Every
 		// callback whose value has been reached runs once, before this returns.
@@ -94,7 +101,7 @@ namespace mtl
 
 		// Register a dependency.  An empty callback is a pure gate: the caller
 		// only asks whether the value is outstanding.
-		void request(u64 value, callback cb = {})
+		void request(u64 value, callback cb = {}, clock::time_point due = {})
 		{
 			if (value <= m_signaled)
 			{
@@ -106,10 +113,79 @@ namespace mtl
 				return;
 			}
 
-			m_entries.push_back(entry{value, std::move(cb)});
+			m_entries.push_back(entry{value, std::move(cb), due});
+		}
+
+		// Ask for a commit at `value`, at most once.  A deferred boundary commit
+		// and a sync hint are the same request, so registering it again only
+		// tightens the deadline and never adds an entry.  Idempotent, so a caller
+		// need not remember whether it already asked.
+		void request_commit(u64 value, clock::time_point due = {})
+		{
+			if (value <= m_signaled)
+			{
+				return;
+			}
+
+			for (entry& e : m_entries)
+			{
+				if (e.value == value)
+				{
+					// A request with no deadline is serviced at the next
+					// opportunity, so it is already the tightest deadline.  A
+					// later one is taken only when it is earlier than the one
+					// already recorded.
+					if (due == clock::time_point{} || (e.due != clock::time_point{} && due < e.due))
+					{
+						e.due = due;
+					}
+
+					return;
+				}
+			}
+
+			m_entries.push_back(entry{value, {}, due});
 		}
 
 		bool pending() const { return !m_entries.empty(); }
+
+		// The earliest deadline a pending request carries.  A request with no
+		// deadline reads as "now": it is due at the next service.  With nothing
+		// pending this is the default time point.
+		clock::time_point next_due() const
+		{
+			clock::time_point due{};
+			bool first = true;
+
+			for (const entry& e : m_entries)
+			{
+				if (e.due == clock::time_point{})
+				{
+					return clock::time_point{};
+				}
+
+				if (first || e.due < due)
+				{
+					due = e.due;
+					first = false;
+				}
+			}
+
+			return due;
+		}
+
+		// True when the caller must service the queue now instead of waiting for
+		// a natural boundary.  A request with no deadline is due immediately.
+		bool overdue(clock::time_point now) const
+		{
+			if (!pending())
+			{
+				return false;
+			}
+
+			const clock::time_point due = next_due();
+			return due == clock::time_point{} || now >= due;
+		}
 
 		// The smallest outstanding value, or zero when nothing is pending.
 		u64 next_value() const
@@ -148,6 +224,7 @@ namespace mtl
 		{
 			u64 value;
 			callback cb;
+			clock::time_point due;
 		};
 
 		void run_ready()

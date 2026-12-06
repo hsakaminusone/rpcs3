@@ -2550,4 +2550,74 @@ TEST(MTLTimeline, StaleAdvanceDoesNotMoveTheTimelineBackwards)
 	EXPECT_EQ(timeline.signaled(), 6u);
 }
 
+TEST(MTLTimeline, CommitRequestIsIdempotent)
+{
+	mtl::dependency_timeline timeline;
+	timeline.request_commit(4);
+	timeline.request_commit(4);
+	timeline.request_commit(4);
+
+	// One boundary commit serves every request for the same value.
+	EXPECT_EQ(timeline.size(), 1u);
+	EXPECT_EQ(timeline.next_value(), 4u);
+}
+
+TEST(MTLTimeline, CommitRequestKeepsTheEarliestDeadline)
+{
+	using clock = mtl::dependency_timeline::clock;
+
+	const clock::time_point now = clock::now();
+	mtl::dependency_timeline timeline;
+
+	timeline.request_commit(9, now + std::chrono::milliseconds(150));
+	timeline.request_commit(9, now + std::chrono::milliseconds(400));
+	EXPECT_EQ(timeline.next_due(), now + std::chrono::milliseconds(150));
+	EXPECT_FALSE(timeline.overdue(now + std::chrono::milliseconds(100)));
+
+	// A tighter deadline from a later request wins.
+	timeline.request_commit(9, now + std::chrono::milliseconds(20));
+	EXPECT_EQ(timeline.next_due(), now + std::chrono::milliseconds(20));
+	EXPECT_TRUE(timeline.overdue(now + std::chrono::milliseconds(20)));
+}
+
+TEST(MTLTimeline, RequestWithoutADeadlineIsDueAtTheNextService)
+{
+	using clock = mtl::dependency_timeline::clock;
+
+	const clock::time_point now = clock::now();
+	mtl::dependency_timeline timeline;
+
+	timeline.request_commit(2, now + std::chrono::seconds(1));
+	EXPECT_FALSE(timeline.overdue(now));
+
+	// The sync-hint form carries no deadline, so it must not wait for one.
+	timeline.request_commit(2);
+	EXPECT_TRUE(timeline.overdue(now));
+	EXPECT_EQ(timeline.next_due(), clock::time_point{});
+}
+
+TEST(MTLTimeline, OverdueIsFalseWithNothingPending)
+{
+	EXPECT_FALSE(mtl::dependency_timeline{}.overdue(std::chrono::steady_clock::now()));
+	EXPECT_EQ(mtl::dependency_timeline{}.next_due(), mtl::dependency_timeline::clock::time_point{});
+}
+
+TEST(MTLTimeline, CallbackAndDeadlineCoexist)
+{
+	using clock = mtl::dependency_timeline::clock;
+
+	const clock::time_point due = clock::now() + std::chrono::milliseconds(5);
+	mtl::dependency_timeline timeline;
+
+	u32 runs = 0;
+	timeline.request(3, [&] { ++runs; }, due);
+
+	// A deadline is a scheduling hint, not a completion: only the value runs it.
+	EXPECT_TRUE(timeline.overdue(due));
+	EXPECT_EQ(runs, 0u);
+
+	timeline.advance(3);
+	EXPECT_EQ(runs, 1u);
+}
+
 #endif // RSX_ENABLE_METAL4
