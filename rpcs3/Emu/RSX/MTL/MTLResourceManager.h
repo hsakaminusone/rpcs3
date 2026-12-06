@@ -134,6 +134,13 @@ namespace mtl
 		MTL::Buffer* new_buffer(u64 length, MTL::StorageMode storage);
 		MTL::Texture* new_texture(MTL::TextureDescriptor* descriptor, MTL::StorageMode storage);
 
+		// A transient attachment that lives only in the tile of the render pass
+		// that uses it (REVIEW VI §7.5).  Metal gives a memoryless image no heap
+		// span and no backing store, so it must be created directly rather than
+		// sub-allocated, and it cannot be read, resolved, or copied.  The caller
+		// owns the image and returns it through `defer_release`.
+		MTL::Texture* new_transient_texture(MTL::TextureDescriptor* descriptor);
+
 		// The one no-copy buffer over the guest block (HLD-02 §3.5).  A guest address
 		// is the offset into it, so a load needs no staging copy.
 		MTL::Buffer* guest_buffer() const { return m_guest; }

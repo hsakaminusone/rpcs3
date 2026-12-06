@@ -3173,6 +3173,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			entry.loads = attachment->loadAction() == MTL::LoadActionLoad;
 			entry.stores = attachment->storeAction() != MTL::StoreActionDontCare;
 			entry.resolves = attachment->resolveTexture() != nullptr;
+			entry.transient = texture->storageMode() == MTL::StorageModeMemoryless;
 			entry.bytes = static_cast<u64>(width) * height *
 				static_cast<u64>(std::max<NS::UInteger>(texture->sampleCount(), 1)) *
 				pass_graph::texel_size(static_cast<u64>(texture->pixelFormat()));
@@ -3193,6 +3194,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			use.depth.loads = depth->loadAction() == MTL::LoadActionLoad;
 			use.depth.stores = depth->storeAction() != MTL::StoreActionDontCare;
 			use.depth.resolves = depth->resolveTexture() != nullptr;
+			use.depth.transient = depth_texture->storageMode() == MTL::StorageModeMemoryless;
 			use.depth.bytes = static_cast<u64>(width) * height *
 				static_cast<u64>(std::max<NS::UInteger>(depth_texture->sampleCount(), 1)) *
 				pass_graph::texel_size(static_cast<u64>(depth_texture->pixelFormat()));
@@ -3213,6 +3215,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			use.stencil.loads = stencil->loadAction() == MTL::LoadActionLoad;
 			use.stencil.stores = stencil->storeAction() != MTL::StoreActionDontCare;
 			use.stencil.resolves = stencil->resolveTexture() != nullptr;
+			use.stencil.transient = stencil_texture->storageMode() == MTL::StorageModeMemoryless;
 			use.stencil.bytes = static_cast<u64>(width) * height *
 				static_cast<u64>(std::max<NS::UInteger>(stencil_texture->sampleCount(), 1));
 		}
@@ -3850,9 +3853,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// here for every attachment, not only for the elided ones.  A false plan
 		// entry is a demonstrated overwrite (DontCare); a true entry restores the
 		// store the descriptor intended, and a resolve keeps its resolve action.
-		auto action_for = [](bool stores, bool keep, bool resolves)
+		// A transient (memoryless) attachment always compiles to DontCare: it has
+		// no memory to store, and the empty plan of a stale-graph close must not
+		// turn it into a store either (REVIEW VI §7.5).
+		auto action_for = [](bool keep, bool resolves)
 		{
-			if (!stores || !keep)
+			if (!keep)
 			{
 				return MTL::StoreActionDontCare;
 			}
@@ -3863,17 +3869,25 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		for (u32 index = 0; index < pass.color_count; ++index)
 		{
 			const pass_graph::attachment_use& use = pass.color[index];
-			encoder->setColorStoreAction(action_for(use.stores, plan.color_store[index], use.resolves), use.index);
+
+			// A descriptor that already declares DontCare cannot be changed: Metal
+			// treats a non-Unknown store action as final (B-4).
+			if (!use.stores)
+			{
+				continue;
+			}
+
+			encoder->setColorStoreAction(action_for(plan.color_store[index] && !use.transient, use.resolves), use.index);
 		}
 
-		if (pass.has_depth)
+		if (pass.has_depth && pass.depth.stores)
 		{
-			encoder->setDepthStoreAction(action_for(pass.depth.stores, plan.depth_store, pass.depth.resolves));
+			encoder->setDepthStoreAction(action_for(plan.depth_store && !pass.depth.transient, pass.depth.resolves));
 		}
 
-		if (pass.has_stencil)
+		if (pass.has_stencil && pass.stencil.stores)
 		{
-			encoder->setStencilStoreAction(action_for(pass.stencil.stores, plan.stencil_store, pass.stencil.resolves));
+			encoder->setStencilStoreAction(action_for(plan.stencil_store && !pass.stencil.transient, pass.stencil.resolves));
 		}
 	}
 

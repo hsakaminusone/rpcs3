@@ -186,6 +186,10 @@ namespace mtl
 		// attachment region a pass writes is the viewport, not the texture size.
 		// The padded extent is also the reuse key, so a one-texel change in the
 		// guest's framebuffer does not reallocate it.
+		//
+		// REVIEW VI §7.5: the pass loads and stores nothing, so the image is a
+		// transient that never needs a heap span.  Route it through tile memory and
+		// the pass stops paying for a store it already discards.
 		const u16 alloc_width = utils::align<u16>(std::max<u16>(m_width, 1), 8);
 		const u16 alloc_height = utils::align<u16>(std::max<u16>(m_height, 1), 8);
 
@@ -215,7 +219,7 @@ namespace mtl
 		descriptor->setArrayLength(1);
 		descriptor->setUsage(MTL::TextureUsageRenderTarget);
 
-		m_scratch_depth = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
+		m_scratch_depth = cmd.resources().new_transient_texture(descriptor);
 		descriptor->release();
 
 		if (!m_scratch_depth)
@@ -369,10 +373,12 @@ namespace mtl
 			// A framebufferless pass.  The image is not guest data, and nothing reads
 			// it, so a depth-only pass with both actions DontCare is the whole pass:
 			// Metal still rasterises and still counts the occlusion query (probe D).
+			// The store opens Unknown and the graph compiles it to DontCare, because
+			// the attachment is a transient (REVIEW VI §7.5).
 			MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
 			depth->setTexture(m_scratch_depth);
 			depth->setLoadAction(MTL::LoadActionDontCare);
-			depth->setStoreAction(MTL::StoreActionDontCare);
+			depth->setStoreAction(MTL::StoreActionUnknown);
 		}
 
 		// A-5: the recorder reads the attachment set back from this descriptor, so

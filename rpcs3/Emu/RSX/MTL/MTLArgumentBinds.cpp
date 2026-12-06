@@ -2,6 +2,8 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+#include "MTLInstrumentation.h"
+
 #include "Emu/RSX/Utils/rsx_utils.h"
 
 namespace mtl
@@ -41,6 +43,10 @@ namespace mtl
 		// is written; afterwards only a changed value is written.
 		const bool first_bind = !m_has_bound[stage];
 		bool changed = false;
+		// REVIEW VI §7.7: the scope of the table diffing, so a coverage run can
+		// report how many encoder-visible writes a draw actually costs.
+		u32 unit_writes = 0;
+		u32 slot_writes = 0;
 
 		// A slot is written when the stage has never been bound or the value
 		// changed, zero included.  Metal 4 captures the table once per draw, when
@@ -55,6 +61,7 @@ namespace mtl
 			{
 				table->setAddress(value, index);
 				changed = true;
+				++slot_writes;
 			}
 		};
 
@@ -66,6 +73,7 @@ namespace mtl
 			{
 				table->setTexture(value, index);
 				changed = true;
+				++slot_writes;
 			}
 		};
 
@@ -86,11 +94,15 @@ namespace mtl
 			{
 				table->setTexture(value.texture, texture_slot);
 				changed = true;
+				++slot_writes;
+				++unit_writes;
 			}
 			if (slot_has_sampler(texture_slot) && (first_bind || value.sampler._impl != old.sampler._impl))
 			{
 				table->setSamplerState(value.sampler, texture_sampler_index(texture_slot));
 				changed = true;
+				++slot_writes;
+				++unit_writes;
 			}
 		};
 
@@ -144,6 +156,11 @@ namespace mtl
 
 		m_bound[stage] = binds;
 		m_has_bound[stage] = true;
+
+		// TODO(excise): level 2; the per-draw table cost §7.7 removes.
+		MTL_PROBE_TOTAL(2, "argtable/slot writes", slot_writes);
+		MTL_PROBE_TOTAL(2, "argtable/unit writes", unit_writes);
+		MTL_PROBE_TOTAL(2, "argtable/binds", 1);
 
 		// Re-binding is not what makes the write visible: the table is captured per
 		// draw at encode time, so the caller's re-bind is redundant but harmless.

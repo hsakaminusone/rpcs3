@@ -29,22 +29,23 @@ namespace
 	}
 
 	graph::attachment_use use(const graph::attachment_key& image, bool loads, u64 bytes,
-		bool resolves = false, bool stores = true)
+		bool resolves = false, bool stores = true, bool transient = false)
 	{
 		graph::attachment_use result;
 		result.key = image;
 		result.loads = loads;
 		result.stores = stores;
 		result.resolves = resolves;
+		result.transient = transient;
 		result.bytes = bytes;
 		return result;
 	}
 
 	graph::pass_use color_pass(const graph::attachment_key& image, bool loads, u64 bytes,
-		bool resolves = false, bool stores = true)
+		bool resolves = false, bool stores = true, bool transient = false)
 	{
 		graph::pass_use pass;
-		pass.color[0] = use(image, loads, bytes, resolves, stores);
+		pass.color[0] = use(image, loads, bytes, resolves, stores, transient);
 		pass.color_count = 1;
 		return pass;
 	}
@@ -57,6 +58,16 @@ namespace
 		pass.depth = use(image, depth_loads, depth_bytes);
 		pass.has_stencil = true;
 		pass.stencil = use(image, stencil_loads, stencil_bytes);
+		return pass;
+	}
+
+	graph::pass_use transient_depth_pass(const graph::attachment_key& image, u64 bytes)
+	{
+		graph::pass_use pass;
+		pass.has_depth = true;
+		// The descriptor opens with Unknown (the compiled action is chosen at the
+		// close) and never loads.
+		pass.depth = use(image, false, bytes, false, true, true);
 		return pass;
 	}
 }
@@ -276,6 +287,40 @@ TEST(MTLPassGraph, EndPassClosesTheOpenPass)
 	EXPECT_TRUE(pass_graph.pass_open());
 	pass_graph.end_pass();
 	EXPECT_FALSE(pass_graph.pass_open());
+}
+
+TEST(MTLPassGraph, TransientDepthCompilesToDontCareAndCountsNoTraffic)
+{
+	// REVIEW VI §7.5: a memoryless attachment lives only in the pass's tile.
+	// Even though the descriptor opens with Unknown, the compiled action is
+	// DontCare, and the pass owns no load or store traffic.
+	graph pass_graph;
+	pass_graph.begin_segment();
+	pass_graph.begin_pass(transient_depth_pass(key(1), 16384));
+
+	const graph::store_plan plan = pass_graph.plan_boundary(nullptr);
+
+	EXPECT_FALSE(plan.depth_store);
+	EXPECT_EQ(plan.elided_bytes, 0u);
+	EXPECT_EQ(pass_graph.store_bytes(), 0u);
+	EXPECT_EQ(pass_graph.load_bytes(), 0u);
+	EXPECT_EQ(pass_graph.elisions(), 0u);
+}
+
+TEST(MTLPassGraph, TransientAttachmentNeverProvesAnOverwrite)
+{
+	// The next pass's tile-local image has no memory to replace, so it must not
+	// let the closing pass drop its store.
+	graph pass_graph;
+	pass_graph.begin_segment();
+	pass_graph.begin_pass(color_pass(key(1), false, 4096));
+
+	const graph::pass_use next = color_pass(key(1), false, 4096, false, true, true);
+	const graph::store_plan plan = pass_graph.plan_boundary(&next);
+
+	EXPECT_TRUE(plan.color_store[0]);
+	EXPECT_EQ(plan.elided_bytes, 0u);
+	EXPECT_EQ(pass_graph.store_bytes(), 4096u);
 }
 
 #endif // RSX_ENABLE_METAL4

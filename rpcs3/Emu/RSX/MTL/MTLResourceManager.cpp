@@ -897,6 +897,25 @@ namespace mtl
 		return texture;
 	}
 
+	MTL::Texture* resource_manager::new_transient_texture(MTL::TextureDescriptor* descriptor)
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "resource/new transient texture");
+		// REVIEW VI §7.5: tile memory has no heap span, so the image is created on
+		// the device and never enters a pool.  It has no contents outside the pass
+		// that attaches it, which is why only a render target with DontCare load
+		// and DontCare store may use it.
+		descriptor->setStorageMode(MTL::StorageModeMemoryless);
+
+		MTL::Texture* texture = m_device->newTexture(descriptor);
+		if (!texture)
+		{
+			rsx_log.error("Metal 4: transient texture allocation failed");
+		}
+
+		return texture;
+	}
+
 	void resource_manager::make_persistent(MTL::Allocation* allocation)
 	{
 		m_residency.make_persistent(allocation);

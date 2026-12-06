@@ -689,7 +689,7 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
 
 ## 12. Checked and found sound
 
-- **Pass graph elision decision:** only elides when the very next encoder overwrites the same image, level, slice and render area without loading or resolving it. Copies, readbacks and submits keep every store. Only the API mechanics are wrong (B-4).
+- **Pass graph elision decision:** only elides when the very next encoder overwrites the same image, level, slice and render area without loading or resolving it. Copies, readbacks and submits keep every store. The API mechanics were the only defect (B-4), and they are now fixed: every descriptor opens `Unknown` and the close compiles the final action.
 - **Present thread data access:** overlays are read only under the overlay manager's lock. The present thread reads snapshots, not live surfaces.
 - **Texture handle lifetime:** `~handle` always defers the release (`MTLHandles.h:41`), so the local readback helper in `copy_texture` is not a use-after-free.
 - **Fault queue:** `std::list` nodes are stable, and requests are removed only once both received and processed. Shared label path: CPU labels by default, matching VK.
@@ -780,6 +780,43 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
   release carries its own present fence, so a surface no longer needs to wait for
   the present queue. The external fence remains the single gate for the snapshot
   and overlay resources that the present actually samples.
+- **§7.5 render-pass model — every action compiles at the close, and transients
+  live in tile memory.** Every render-pass descriptor opens with
+  `StoreActionUnknown`; `close_encoder` compiles the final action (`Store`,
+  `StoreAndMultisampleResolve` or `DontCare`) from the declared attachment set.
+  That is the Metal 4 deferred-store contract (B-4), not a post-hoc mutation of a
+  descriptor that already declared `Store`, and the close no longer sends a store
+  action to a descriptor created `DontCare`, which Metal rejects. `pass_graph`
+  now carries a `transient` flag per attachment, filled from
+  `MTL::Texture::storageMode()`; a memoryless attachment always compiles to
+  `DontCare`, owns no load/store accounting and can never justify eliding a
+  persistent store. The framebufferless pass's scratch depth is created through
+  `resource_manager::new_transient_texture` and opens `Unknown`; the compile turns
+  it into `DontCare`, so that pass stops backing an image it only ever discards. The standalone probe `EXPERIMENT-memoryless.mm` confirms
+  on this device that a memoryless depth image and a memoryless 4x MSAA colour
+  image with a private resolve both create, encode and commit under Metal 4. The
+  depth mirror and the MSAA surface intermediates cannot use the mode: the mirror
+  is compute-written and read by a later draw, and MSAA content persists across
+  passes until its resolve, while tile memory does not outlive one pass. The
+  whole-frame declare-then-encode graph (barriers and loads compiled across
+  passes) still needs the draw list to be re-encoded after declaration, the
+  deferred-encoding redesign §7.5 calls multi-week; consumer-side barrier
+  narrowing belongs to §7.4's per-entry fences.
+- **§7.7 bindless tables — the per-unit map is the only texture route, and the
+  per-draw re-resolution is gone.** Textures and samplers live in each stage's
+  `MTL4::ArgumentTable` at unit indices (`texture_slot_base + unit`), with the
+  sampler at the unit's position inside the stage range
+  (`texture_sampler_index`) because MSL caps the sampler index at 15. The draw,
+  blit, fill, overlay and upscaler paths all write these tables. `argument_binder`
+  keeps the last-bound set per stage and writes only changed slots, so a draw that
+  reuses its textures and constants costs no table write. Both sampler halves are
+  cached per unit and re-captured only when the unit is resampled, so the
+  per-draw sampler re-resolution §7.7 targets is gone for vertex and fragment.
+  The global view generation it also targets is already replaced by the
+  `retired_view_ids` ring. Coverage latches `sampler/captured|reused *` and
+  `argtable/binds|slot writes|unit writes` measure the remaining scope on a
+  level-2 run, and `test_rsx_metal4_argument_binds.cpp` pins the ABI values and
+  the space caps.
 - **§7.6 archives — verified, with one documented limit.** The interpreter
   pipelines already use `pipeline_task_options()` with `setLookupArchives`, and
   the device compiler owns a `PipelineDataSetSerializer`, so the archive path is
@@ -795,12 +832,13 @@ The current tool (`.metal4-release-scrub.py`, 1,656 lines) is solid. It removes 
   behaviour is unchanged while the CPU-only teardown stage is named and asserted.
   `test_rsx_metal4_device_lifecycle.cpp` covers the transition table and the
   concurrent-loss edge (10 tests).
-- **Still open (§7.1 remainder, §7.4–§7.8).** The rest of the draw-pipeline split
-  and the long functions listed in §7.1, per-entry resource fences that remove
-  the global external fence, the declared-then-compiled render graph, the
-  remaining interpreter parity (MSAA, precompiled archives), bindless argument
-  buffers and the comment-hygiene pass remain the incremental, high-risk work
-  described in §7.
+- **Still open (§7.1 remainder, §7.4, the §7.5 whole-frame graph, §7.6–§7.8).** The
+  rest of the draw-pipeline split and the long functions listed in §7.1,
+  per-entry resource fences that remove the global external fence and narrow the
+  encoder-boundary barrier from the consumer side, the deferred re-encode the
+  whole-frame render graph needs, the remaining interpreter parity (MSAA,
+  precompiled archives), bindless argument buffers and the comment-hygiene pass
+  remain the incremental, high-risk work described in §7.
 
 ---
 

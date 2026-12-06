@@ -106,6 +106,11 @@ namespace mtl
 			bool loads = true;
 			bool stores = true;
 			bool resolves = false;
+			// REVIEW VI §7.5: the image lives only in this pass's tile (a
+			// memoryless texture).  It has no contents to load and no memory to
+			// store, so the compiled plan always resolves its action to DontCare
+			// and it can never overwrite a persistent image for an elision.
+			bool transient = false;
 			u64 bytes = 0;
 		};
 

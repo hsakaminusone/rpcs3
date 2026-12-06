@@ -37,8 +37,9 @@ namespace mtl
 			// untouched, so eliding the previous store would drop content a later
 			// reader needs; only a pass that writes memory can replace it.  If any
 			// attachment of this subresource loads, the old content is needed and
-			// the store must happen.
-			if (!use.stores || use.loads || use.resolves)
+			// the store must happen.  A transient attachment has no memory to
+			// replace, so it can never prove an overwrite either.
+			if (use.transient || !use.stores || use.loads || use.resolves)
 			{
 				return false;
 			}
@@ -57,18 +58,18 @@ namespace mtl
 		{
 			const attachment_use& use = pass.color[index];
 
-			if (use.loads)
+			if (use.loads && !use.transient)
 			{
 				m_load_bytes += use.bytes;
 			}
 		}
 
-		if (pass.has_depth && pass.depth.loads)
+		if (pass.has_depth && pass.depth.loads && !pass.depth.transient)
 		{
 			m_load_bytes += pass.depth.bytes;
 		}
 
-		if (pass.has_stencil && pass.stencil.loads)
+		if (pass.has_stencil && pass.stencil.loads && !pass.stencil.transient)
 		{
 			m_load_bytes += pass.stencil.bytes;
 		}
@@ -100,6 +101,15 @@ namespace mtl
 		{
 			const attachment_use& use = m_open.color[index];
 
+			// REVIEW VI §7.5: a transient attachment has nothing to store.  The
+			// compiled action is DontCare whether the descriptor said Unknown or
+			// DontCare, and there is no traffic to count.
+			if (use.transient)
+			{
+				plan.color_store[index] = false;
+				continue;
+			}
+
 			// A descriptor that already asks for DontCare stores nothing, so there
 			// is no traffic to account and no store to elide.
 			if (!use.stores)
@@ -121,39 +131,53 @@ namespace mtl
 			}
 		}
 
-		if (m_open.has_depth && m_open.depth.stores)
+		if (m_open.has_depth)
 		{
-			const attachment_use& use = m_open.depth;
-			const bool overwritten = next && !use.resolves && next->has_depth && next->depth.stores &&
-				!next->depth.loads && !next->depth.resolves && next->depth.key == use.key;
-
-			plan.depth_store = !overwritten;
-
-			if (overwritten)
+			if (m_open.depth.transient)
 			{
-				plan.elided_bytes += use.bytes;
+				plan.depth_store = false;
 			}
-			else
+			else if (m_open.depth.stores)
 			{
-				m_store_bytes += use.bytes;
+				const attachment_use& use = m_open.depth;
+				const bool overwritten = next && !use.resolves && next->has_depth && next->depth.stores &&
+					!next->depth.loads && !next->depth.resolves && !next->depth.transient && next->depth.key == use.key;
+
+				plan.depth_store = !overwritten;
+
+				if (overwritten)
+				{
+					plan.elided_bytes += use.bytes;
+				}
+				else
+				{
+					m_store_bytes += use.bytes;
+				}
 			}
 		}
 
-		if (m_open.has_stencil && m_open.stencil.stores)
+		if (m_open.has_stencil)
 		{
-			const attachment_use& use = m_open.stencil;
-			const bool overwritten = next && !use.resolves && next->has_stencil && next->stencil.stores &&
-				!next->stencil.loads && !next->stencil.resolves && next->stencil.key == use.key;
-
-			plan.stencil_store = !overwritten;
-
-			if (overwritten)
+			if (m_open.stencil.transient)
 			{
-				plan.elided_bytes += use.bytes;
+				plan.stencil_store = false;
 			}
-			else
+			else if (m_open.stencil.stores)
 			{
-				m_store_bytes += use.bytes;
+				const attachment_use& use = m_open.stencil;
+				const bool overwritten = next && !use.resolves && next->has_stencil && next->stencil.stores &&
+					!next->stencil.loads && !next->stencil.resolves && !next->stencil.transient && next->stencil.key == use.key;
+
+				plan.stencil_store = !overwritten;
+
+				if (overwritten)
+				{
+					plan.elided_bytes += use.bytes;
+				}
+				else
+				{
+					m_store_bytes += use.bytes;
+				}
 			}
 		}
 
