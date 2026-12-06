@@ -1422,6 +1422,478 @@ namespace mtl
 		m_ctx->stats.draw_calls++;
 	}
 
+	// §7.1 stage: the fragment literal block.  The relocation table is the
+	// compiled program's, not the RSX program's, and the fill reads the live
+	// ucode image, so it follows the same latch as Vulkan and OpenGL
+	// (VKGSRender.cpp:2137, GLGSRender.cpp:937): once per fragment-constants
+	// change, not once per draw.  `fragment_constant_count` is reported back
+	// because the draw's own traces read the same block.  Returns false when the
+	// ring cannot hold the block; the subdraw is then dropped.
+	bool MTLGSRender::stage_fragment_constants(draw_parameters* params, [[maybe_unused]] bool trace, usz& fragment_constant_count)
+	{
+		frame_resources& frame = *m_frame_resources;
+
+		// The fragment literals, when the program has any
+		// (ProgramStateCache.h:141).  The relocation table is the compiled
+		// program's, not the RSX program's.
+		//
+		// The fill reads the live ucode image, so it follows the same latch as
+		// Vulkan and OpenGL (VKGSRender.cpp:2137, GLGSRender.cpp:937): once per
+		// fragment-constants change, not once per draw.  A draw clause revisits a
+		// program many times and the block is identical for each visit.
+		params->fs_constants_offset = 0;
+		fragment_constant_count = frame.compiled_fragment ? frame.compiled_fragment->constant_offsets.size() : 0;
+		const bool update_fragment_constants = fragment_constant_count &&
+			(!frame.fragment_constants_valid ||
+				frame.fragment_constants_ring != frame.constants.fragment_constants_address() ||
+				m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::fragment_constants));
+
+		if (update_fragment_constants)
+		{
+			vec4_block* constants = frame.constants.alloc_fragment_constants(static_cast<u32>(fragment_constant_count));
+			if (!constants)
+			{
+				note_draw_dropped("fragment-constants");
+				return false;
+			}
+
+			rsx::write_fragment_constants_to_buffer(
+				{ reinterpret_cast<f32*>(constants), fragment_constant_count * 4 },
+				m_ctx->program.fragment_program,
+				frame.compiled_fragment->constant_offsets,
+				false);
+
+			frame.fragment_constants_index = frame.constants.fragment_constants_index();
+			frame.fragment_constants_ring = frame.constants.fragment_constants_address();
+			frame.fragment_constants_valid = true;
+			m_ctx->draw_state.dirty.clear(rsx::draw_state_t::group::fragment_constants);
+
+#if MTL_DEBUG_LOGS
+			// EXCISE-BEGIN fp-literal-watch allow-control-flow: diagnostic-only range: fp-literal-watch
+			// TODO(excise): level 5; every constant quad the shader will read, at
+			// every draw, for the programs whose literal is not uniform (the family
+			// that renders the world).  `bswap32-all` proved the trailing pair is
+			// family-wide (F24); this asks whether a *non-trailing* constant quad
+			// carries the same byte reversal, which the oracle never visits.  One
+			// line per changed lane, plus a per-program baseline, so a white->black
+			// transition names the exact quad/lane that flipped, and the ring value
+			// is reported next to its byte reversal and the guest image word.
+			// Bounded by per-change, per-id and total line caps.
+			if (fragment_constant_count >= 2 && fragment_constant_count <= 256 && diagnostic_capture_active())
+			{
+				struct literal_watcher
+				{
+					u32 id;
+					u32 count;
+					u32 words[256 * 4];
+					u32 samples;
+				};
+
+				static literal_watcher s_watchers[32] = {};
+				static u32 s_watcher_count = 0;
+				static u64 s_watch_lines = 0;
+				static u64 s_watch_draws = 0;
+				++s_watch_draws;
+
+				const u32 id = frame.compiled_fragment->id;
+				const u8* image = static_cast<const u8*>(m_ctx->program.fragment_program.get_data());
+				const u32 length = m_ctx->program.fragment_program.ucode_length;
+				const u32 count = static_cast<u32>(fragment_constant_count);
+
+				literal_watcher* watcher = nullptr;
+
+				for (u32 i = 0; i < s_watcher_count; ++i)
+				{
+					if (s_watchers[i].id == id)
+					{
+						watcher = &s_watchers[i];
+						break;
+					}
+				}
+
+				if (!watcher && s_watcher_count < 32)
+				{
+					watcher = &s_watchers[s_watcher_count++];
+					watcher->id = id;
+					watcher->count = 0;
+					watcher->samples = 0;
+				}
+
+				if (watcher)
+				{
+					// A count change means the program's constant layout changed;
+					// the stored baseline no longer lines up.
+					if (watcher->count != count)
+					{
+						watcher->count = count;
+						watcher->samples = 0;
+						std::memset(watcher->words, 0, sizeof(watcher->words));
+					}
+
+					const bool first = (watcher->samples == 0);
+					u32 changed = 0;
+
+					for (u32 q = 0; q < count; ++q)
+					{
+						const u32 offset = q < frame.compiled_fragment->constant_offsets.size()
+							? frame.compiled_fragment->constant_offsets[q] : 0;
+
+						for (u32 lane = 0; lane < 4; ++lane)
+						{
+							const u32 index = q * 4 + lane;
+							const u32 cur = std::bit_cast<u32>(constants[q].v[lane]);
+							const u32 old = watcher->words[index];
+
+							if (cur != old)
+							{
+								if (!first && changed < 8 && s_watch_lines < 4096)
+								{
+									u32 guest = 0;
+
+									if (image && offset + 16 <= length)
+									{
+										std::memcpy(&guest, image + offset + lane * 4, 4);
+									}
+
+									const u32 alt = std::byteswap(cur);
+									MTL_NOTE(5, "Metal 4: literal scan fp %u draw %llu base %u count %u sample %u quad %u lane %u guest %08x ring %08x %.6g alt %08x %.6g",
+										id, static_cast<unsigned long long>(s_watch_draws),
+										frame.constants.fragment_constants_index(), count,
+										watcher->samples, q, lane, guest, cur,
+										static_cast<f64>(constants[q].v[lane]), alt,
+										static_cast<f64>(std::bit_cast<f32>(alt)));
+									++s_watch_lines;
+								}
+
+								watcher->words[index] = cur;
+								++changed;
+							}
+						}
+					}
+
+					if (first && s_watch_lines++ < 4096)
+					{
+						MTL_NOTE(5, "Metal 4: literal scan fp %u draw %llu base %u count %u first nonuniform %u ptr %p off %u",
+							id, static_cast<unsigned long long>(s_watch_draws),
+							frame.constants.fragment_constants_index(), count, changed,
+							static_cast<const void*>(image),
+							m_ctx->program.fragment_program.offset);
+					}
+
+					++watcher->samples;
+				}
+			}
+			// EXCISE-END fp-literal-watch
+#endif
+
+#if MTL_DEBUG_LOGS
+			// EXCISE-BEGIN fp-ucode-image allow-control-flow: diagnostic-only range: fp-ucode-image
+			// TODO(excise): level 5; the image the offset map came from against the
+			// image this draw reads.  The fill above hands the *live* RSX program to
+			// the shared writer, so a literal the guest has rewritten since the
+			// compile is read from guest memory at the compiled offset.  Inside a
+			// capture window every distinct live image is reported once, so the
+			// image a black frame was filled from is on disk; outside it one line
+			// per program stands.  A differing hash is the guest rewriting the
+			// program and the tail words are where; an identical hash means the
+			// literals are the guest's own bytes and the question moves to the
+			// offsets or the decode.  Bounded.
+			if (frame.compiled_fragment && frame.compiled_fragment->diagnostic_ucode_length && ::mtl::probe::at_least(5) &&
+				(diagnostic_capture_active() || frame.compiled_fragment->diagnostic_ucode_length >= 3000))
+			{
+				struct image_key
+				{
+					u32 id;
+					u64 hash;
+					u32 count;
+				};
+
+				static image_key s_keys[64] = {};
+				static unsigned s_key_count = 0;
+				static unsigned s_window_reports = 0;
+
+				const auto& compiled_image = *frame.compiled_fragment;
+				const u32 id = compiled_image.id;
+				const u8* live = static_cast<const u8*>(m_ctx->program.fragment_program.get_data());
+				const u32 live_length = m_ctx->program.fragment_program.ucode_length;
+				const u32 words = std::min<u32>(compiled_image.diagnostic_ucode_length / 4, 16);
+				const u64 live_hash = live ? probe::fnv1a(live, live_length) : 0ull;
+
+				image_key* key = nullptr;
+
+				for (unsigned i = 0; i < s_key_count; ++i)
+				{
+					if (s_keys[i].id == id)
+					{
+						key = &s_keys[i];
+						break;
+					}
+				}
+
+				if (!key && s_key_count < std::size(s_keys))
+				{
+					key = &s_keys[s_key_count++];
+					*key = { id, 0, 0 };
+				}
+
+				const bool fresh = key && key->hash != live_hash && key->count < (diagnostic_capture_active() ? 8u : 1u) &&
+					(!diagnostic_capture_active() || s_window_reports < 64);
+
+				if (fresh)
+				{
+					key->hash = live_hash;
+					++key->count;
+
+					if (diagnostic_capture_active())
+					{
+						++s_window_reports;
+					}
+
+					char tail[640];
+
+					// TODO(excise): level 5; the live image, so a diff against the
+					// compile-time fp-<id>.ucode.bin is the answer and not a further
+					// question.  Bounded per program.
+					if (live && live_length)
+					{
+						char path[512];
+
+						std::snprintf(path, sizeof(path), "%s/fp-%u-live-%u.ucode.bin", probe::dump_directory(), id, key->count);
+
+						if (std::FILE* out = std::fopen(path, "wb"))
+						{
+							std::fwrite(live, 1, live_length, out);
+							std::fclose(out);
+						}
+					}
+
+					usz tail_length = std::snprintf(tail, sizeof(tail),
+						"Metal 4: ucode image fp %u, compile offset %u length %u hash %016llx, live offset %u length %u hash %016llx, same %u, tail compile",
+						id, compiled_image.diagnostic_ucode_offset, compiled_image.diagnostic_ucode_length,
+						static_cast<unsigned long long>(compiled_image.diagnostic_ucode_hash),
+						m_ctx->program.fragment_program.offset, live_length,
+						static_cast<unsigned long long>(live_hash),
+						(live && compiled_image.diagnostic_ucode_hash == live_hash) ? 1u : 0u);
+
+					for (u32 i = 0; i < words; ++i)
+					{
+						tail_length += std::snprintf(tail + tail_length, sizeof(tail) - tail_length,
+							" %08x", compiled_image.diagnostic_ucode_tail[i]);
+					}
+
+					tail_length += std::snprintf(tail + tail_length, sizeof(tail) - tail_length, ", live");
+
+					for (u32 i = 0; i < words; ++i)
+					{
+						u32 value = 0;
+						const u32 byte = live_length - (words - i) * 4;
+
+						if (live && (byte + 4) <= live_length)
+						{
+							std::memcpy(&value, live + byte, 4);
+						}
+
+						tail_length += std::snprintf(tail + tail_length, sizeof(tail) - tail_length, " %08x", value);
+					}
+
+					MTL_NOTE(5, "%s", tail);
+				}
+			}
+			// EXCISE-END fp-ucode-image
+#endif
+
+			params->fs_constants_offset = frame.constants.fragment_constants_index();
+
+#if MTL_DEBUG_LOGS
+			// TODO(excise): level 5; the fragment constants of a bounded prefix.
+			if (trace)
+			{
+				const auto& offsets = frame.compiled_fragment->constant_offsets;
+				const auto offset_at = [&](usz index) { return (index < offsets.size()) ? offsets[index] : 0u; };
+				const auto value_at = [&](usz index, usz channel) -> f64 {
+					return (index < fragment_constant_count) ? static_cast<f64>(constants[index].v[channel]) : 0.0;
+				};
+
+				// TODO(excise): level 5; sampled byte dump.
+				MTL_NOTE(5, "Metal 4: fragment constants, count %u, index %u, fp id %u, ucode offsets %u %u %u, values [0] %.4f %.4f %.4f %.4f [1] %.4f %.4f %.4f %.4f [2] %.4f %.4f %.4f %.4f",
+					static_cast<u32>(fragment_constant_count), params->fs_constants_offset,
+					frame.compiled_fragment ? frame.compiled_fragment->id : 0u,
+					offset_at(0), offset_at(1), offset_at(2),
+					value_at(0, 0), value_at(0, 1), value_at(0, 2), value_at(0, 3),
+					value_at(1, 0), value_at(1, 1), value_at(1, 2), value_at(1, 3),
+					value_at(2, 0), value_at(2, 1), value_at(2, 2), value_at(2, 3));
+
+				// TODO(excise): level 5; the car's lighting terms are not in [0]..[2]
+				// (fp 53 has 59 constants), so a capture window writes the whole file.
+				// One block per distinct constant file, because a 59-constant program
+				// on every draw would spend the site's line cap before the race
+				// window opens.
+				if (diagnostic_capture_active())
+				{
+					static constexpr u32 block_capacity = 512;
+					static u64 block_hashes[block_capacity] = {};
+					static u32 block_count = 0;
+
+					const u64 block_hash = probe::fnv1a(constants,
+						static_cast<usz>(fragment_constant_count) * sizeof(vec4_block));
+					bool seen = false;
+
+					for (u32 i = 0; i < block_count; ++i)
+					{
+						if (block_hashes[i] == block_hash)
+						{
+							seen = true;
+							break;
+						}
+					}
+
+					if (!seen && block_count < block_capacity)
+					{
+						block_hashes[block_count++] = block_hash;
+
+						// TODO(excise): level 5; the ucode the ring was filled from,
+						// beside the ring the shader reads.  One line per program in a
+						// window covers the offset map, the bounds, and the first, second
+						// and last two slots from both sides: a word that differs between
+						// the two sides is the fill, and a word that matches the ring and
+						// is still garbage is the guest data or the offset that named it.
+						static constexpr u32 source_capacity = 64;
+						static u64 source_ids[source_capacity] = {};
+						static u32 source_count = 0;
+
+						const u32 source_id = frame.compiled_fragment ? frame.compiled_fragment->id : 0u;
+						bool source_seen = false;
+
+						for (u32 i = 0; i < source_count; ++i)
+						{
+							if (source_ids[i] == source_id)
+							{
+								source_seen = true;
+								break;
+							}
+						}
+
+						if (!source_seen && source_count < source_capacity)
+						{
+							source_ids[source_count++] = source_id;
+
+							const u8* guest = static_cast<const u8*>(m_ctx->program.fragment_program.get_data());
+							const u32 guest_length = m_ctx->program.fragment_program.ucode_length;
+							u32 out_of_bounds = 0;
+
+							for (const u32 offset : offsets)
+							{
+								if ((offset + 16) > guest_length)
+								{
+									++out_of_bounds;
+								}
+							}
+
+							const auto slot_at = [&](usz index) {
+								return index < fragment_constant_count ? static_cast<u32>(index) : static_cast<u32>(fragment_constant_count - 1);
+							};
+							const auto guest_at = [&](const u8* data, u32 size, u32 offset, u32 word) -> u32 {
+								const u32 byte = offset + word * 4;
+								u32 value = 0;
+
+								if (data && (byte + 4) <= size)
+								{
+									std::memcpy(&value, data + byte, 4);
+								}
+
+								return value;
+							};
+							const auto ring_at = [&](u32 index, u32 word) -> u32 {
+								u32 value = 0;
+								std::memcpy(&value, &constants[index].v[word], 4);
+								return value;
+							};
+							const u32 slots[4] = { slot_at(0), slot_at(fragment_constant_count > 1 ? 1 : 0),
+								slot_at(fragment_constant_count > 1 ? fragment_constant_count - 2 : 0), slot_at(fragment_constant_count - 1) };
+							char text[768];
+							usz length = std::snprintf(text, sizeof(text),
+								"Metal 4: fragment constants source fp %u, count %u, guest length %u total length %u program offset %u, map [0] %u [1] %u [last] %u, out of bounds %u",
+								source_id, static_cast<u32>(fragment_constant_count), guest_length,
+								m_ctx->program.fragment_program.total_length, m_ctx->program.fragment_program.offset,
+								offset_at(0), offset_at(1), offset_at(offsets.empty() ? 0 : offsets.size() - 1), out_of_bounds);
+
+							for (u32 slot = 0; slot < 4; ++slot)
+							{
+								const u32 index = slots[slot];
+								length += std::snprintf(text + length, sizeof(text) - length, ", ring[%u] %08x %08x %08x %08x",
+									index, ring_at(index, 0), ring_at(index, 1), ring_at(index, 2), ring_at(index, 3));
+							}
+
+							for (u32 slot = 0; slot < 4; ++slot)
+							{
+								const u32 index = slots[slot];
+								const u32 at = (index < offsets.size()) ? offsets[index] : 0u;
+								length += std::snprintf(text + length, sizeof(text) - length, ", guest[%u] %08x %08x %08x %08x",
+									index,
+									guest_at(guest, guest_length, at, 0), guest_at(guest, guest_length, at, 1),
+									guest_at(guest, guest_length, at, 2), guest_at(guest, guest_length, at, 3));
+							}
+
+							MTL_NOTE(5, "%s", text);
+						}
+
+						for (usz row = 0; row < fragment_constant_count; row += 4)
+						{
+							char text[512];
+							usz length = std::snprintf(text, sizeof(text), "Metal 4: fragment constants fp %u [%u]",
+								frame.compiled_fragment ? frame.compiled_fragment->id : 0u, static_cast<u32>(row));
+
+							for (usz index = row; index < std::min(row + 4, fragment_constant_count); ++index)
+							{
+								length += std::snprintf(text + length, sizeof(text) - length, " %.4f %.4f %.4f %.4f",
+									value_at(index, 0), value_at(index, 1), value_at(index, 2), value_at(index, 3));
+							}
+
+							MTL_NOTE(5, "%s", text);
+						}
+					}
+				}
+			}
+#endif // MTL_DEBUG_LOGS
+
+#if MTL_DEBUG_LOGS
+		// EXCISE-BEGIN freeze-fc-variant
+		// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-fc.  Replay the first fill
+		// of this program over the one just written, so the guest's per-frame patch
+		// cannot reach the shader.  The fill has already logged the live bytes, so
+		// the two sides are both in the archive.
+		if (frame.compiled_fragment && freeze_fc_armed())
+		{
+			freeze_fragment_constants(frame.compiled_fragment->id,
+				static_cast<u32>(fragment_constant_count), constants);
+		}
+		// EXCISE-END freeze-fc-variant
+
+		// EXCISE-BEGIN literal-provenance-fill
+		// TODO(excise): level 5; MTL_PROBE_VARIANT=literal-provenance.  Snapshot the
+		// block the shader will read, its ring identity and the image it came from.
+		// The draw compares against this record.
+		if (frame.compiled_fragment && literal_provenance_armed())
+		{
+			literal_provenance_fill(frame.compiled_fragment->id,
+				static_cast<u32>(fragment_constant_count),
+				frame.fragment_constants_index,
+				frame.constants.fragment_constants_address(),
+				constants,
+				static_cast<const u8*>(m_ctx->program.fragment_program.get_data()),
+				m_ctx->program.fragment_program.ucode_length,
+				frame.compiled_fragment->diagnostic_ucode_tail,
+				std::min<u32>(frame.compiled_fragment->diagnostic_ucode_length / 4, 16));
+		}
+		// EXCISE-END literal-provenance-fill
+#endif // MTL_DEBUG_LOGS
+		}
+
+		params->fs_constants_offset = frame.fragment_constants_index;
+
+		return true;
+	}
+
 	void MTLGSRender::emit_geometry(u32 sub_index)
 	{
 		// TODO(excise): level 1; block timer.
@@ -1586,10 +2058,11 @@ namespace mtl
 
 #if MTL_DEBUG_LOGS
 		// The geometry stream of the run.  Every trace below is a bounded prefix of
-		// it and every deep dump is bounded to it (anti-flood rule).
+		// it and every deep dump is bounded to it (anti-flood rule).  `trace` is a
+		// plain bool so the stages take it in a release build as well.
 		static u32 diagnostic_geometry = 0;
 		static u32 diagnostic_traces = 0;
-		const bool diagnostic_trace = (diagnostic_traces < 20) || ((diagnostic_traces % 200) == 0) || diagnostic_capture_active();
+		const bool trace = (diagnostic_traces < 20) || ((diagnostic_traces % 200) == 0) || diagnostic_capture_active();
 		diagnostic_traces++;
 
 		if (diagnostic_geometry < 20)
@@ -1599,6 +2072,8 @@ namespace mtl
 		}
 
 		diagnostic_geometry++;
+#else
+		const bool trace = false;
 #endif // MTL_DEBUG_LOGS
 
 #if MTL_DEBUG_LOGS
@@ -1924,7 +2399,7 @@ namespace mtl
 		// TODO(excise): level 5; the transform constants of a bounded prefix.  The
 		// block lives in this subdraw's ring, which may be a retired buffer by
 		// now, so the values are printed only while the current ring owns it.
-		if (diagnostic_trace && transform_constants_ring == frame.constants.vertex_constants_address())
+		if (trace && transform_constants_ring == frame.constants.vertex_constants_address())
 		{
 			const vec4_block* block = frame.constants.transform_constants_data() + transform_constants_index;
 			const u32 reloc_count = (frame.compiled_vertex && !frame.compiled_vertex->has_indexed_constants)
@@ -1940,463 +2415,12 @@ namespace mtl
 		}
 #endif // MTL_DEBUG_LOGS
 
-		// The fragment literals, when the program has any
-		// (ProgramStateCache.h:141).  The relocation table is the compiled
-		// program's, not the RSX program's.
-		//
-		// The fill reads the live ucode image, so it follows the same latch as
-		// Vulkan and OpenGL (VKGSRender.cpp:2137, GLGSRender.cpp:937): once per
-		// fragment-constants change, not once per draw.  A draw clause revisits a
-		// program many times and the block is identical for each visit.
-		params->fs_constants_offset = 0;
-		const usz fragment_constant_count = frame.compiled_fragment ? frame.compiled_fragment->constant_offsets.size() : 0;
-		const bool update_fragment_constants = fragment_constant_count &&
-			(!frame.fragment_constants_valid ||
-				frame.fragment_constants_ring != frame.constants.fragment_constants_address() ||
-				m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::fragment_constants));
+		usz fragment_constant_count = 0;
 
-		if (update_fragment_constants)
+		if (!stage_fragment_constants(params, trace, fragment_constant_count))
 		{
-			vec4_block* constants = frame.constants.alloc_fragment_constants(static_cast<u32>(fragment_constant_count));
-			if (!constants)
-			{
-				note_draw_dropped("fragment-constants");
-				return;
-			}
-
-			rsx::write_fragment_constants_to_buffer(
-				{ reinterpret_cast<f32*>(constants), fragment_constant_count * 4 },
-				m_ctx->program.fragment_program,
-				frame.compiled_fragment->constant_offsets,
-				false);
-
-			frame.fragment_constants_index = frame.constants.fragment_constants_index();
-			frame.fragment_constants_ring = frame.constants.fragment_constants_address();
-			frame.fragment_constants_valid = true;
-			m_ctx->draw_state.dirty.clear(rsx::draw_state_t::group::fragment_constants);
-
-#if MTL_DEBUG_LOGS
-			// EXCISE-BEGIN fp-literal-watch allow-control-flow: diagnostic-only range: fp-literal-watch
-			// TODO(excise): level 5; every constant quad the shader will read, at
-			// every draw, for the programs whose literal is not uniform (the family
-			// that renders the world).  `bswap32-all` proved the trailing pair is
-			// family-wide (F24); this asks whether a *non-trailing* constant quad
-			// carries the same byte reversal, which the oracle never visits.  One
-			// line per changed lane, plus a per-program baseline, so a white->black
-			// transition names the exact quad/lane that flipped, and the ring value
-			// is reported next to its byte reversal and the guest image word.
-			// Bounded by per-change, per-id and total line caps.
-			if (fragment_constant_count >= 2 && fragment_constant_count <= 256 && diagnostic_capture_active())
-			{
-				struct literal_watcher
-				{
-					u32 id;
-					u32 count;
-					u32 words[256 * 4];
-					u32 samples;
-				};
-
-				static literal_watcher s_watchers[32] = {};
-				static u32 s_watcher_count = 0;
-				static u64 s_watch_lines = 0;
-				static u64 s_watch_draws = 0;
-				++s_watch_draws;
-
-				const u32 id = frame.compiled_fragment->id;
-				const u8* image = static_cast<const u8*>(m_ctx->program.fragment_program.get_data());
-				const u32 length = m_ctx->program.fragment_program.ucode_length;
-				const u32 count = static_cast<u32>(fragment_constant_count);
-
-				literal_watcher* watcher = nullptr;
-
-				for (u32 i = 0; i < s_watcher_count; ++i)
-				{
-					if (s_watchers[i].id == id)
-					{
-						watcher = &s_watchers[i];
-						break;
-					}
-				}
-
-				if (!watcher && s_watcher_count < 32)
-				{
-					watcher = &s_watchers[s_watcher_count++];
-					watcher->id = id;
-					watcher->count = 0;
-					watcher->samples = 0;
-				}
-
-				if (watcher)
-				{
-					// A count change means the program's constant layout changed;
-					// the stored baseline no longer lines up.
-					if (watcher->count != count)
-					{
-						watcher->count = count;
-						watcher->samples = 0;
-						std::memset(watcher->words, 0, sizeof(watcher->words));
-					}
-
-					const bool first = (watcher->samples == 0);
-					u32 changed = 0;
-
-					for (u32 q = 0; q < count; ++q)
-					{
-						const u32 offset = q < frame.compiled_fragment->constant_offsets.size()
-							? frame.compiled_fragment->constant_offsets[q] : 0;
-
-						for (u32 lane = 0; lane < 4; ++lane)
-						{
-							const u32 index = q * 4 + lane;
-							const u32 cur = std::bit_cast<u32>(constants[q].v[lane]);
-							const u32 old = watcher->words[index];
-
-							if (cur != old)
-							{
-								if (!first && changed < 8 && s_watch_lines < 4096)
-								{
-									u32 guest = 0;
-
-									if (image && offset + 16 <= length)
-									{
-										std::memcpy(&guest, image + offset + lane * 4, 4);
-									}
-
-									const u32 alt = std::byteswap(cur);
-									MTL_NOTE(5, "Metal 4: literal scan fp %u draw %llu base %u count %u sample %u quad %u lane %u guest %08x ring %08x %.6g alt %08x %.6g",
-										id, static_cast<unsigned long long>(s_watch_draws),
-										frame.constants.fragment_constants_index(), count,
-										watcher->samples, q, lane, guest, cur,
-										static_cast<f64>(constants[q].v[lane]), alt,
-										static_cast<f64>(std::bit_cast<f32>(alt)));
-									++s_watch_lines;
-								}
-
-								watcher->words[index] = cur;
-								++changed;
-							}
-						}
-					}
-
-					if (first && s_watch_lines++ < 4096)
-					{
-						MTL_NOTE(5, "Metal 4: literal scan fp %u draw %llu base %u count %u first nonuniform %u ptr %p off %u",
-							id, static_cast<unsigned long long>(s_watch_draws),
-							frame.constants.fragment_constants_index(), count, changed,
-							static_cast<const void*>(image),
-							m_ctx->program.fragment_program.offset);
-					}
-
-					++watcher->samples;
-				}
-			}
-			// EXCISE-END fp-literal-watch
-#endif
-
-#if MTL_DEBUG_LOGS
-			// EXCISE-BEGIN fp-ucode-image allow-control-flow: diagnostic-only range: fp-ucode-image
-			// TODO(excise): level 5; the image the offset map came from against the
-			// image this draw reads.  The fill above hands the *live* RSX program to
-			// the shared writer, so a literal the guest has rewritten since the
-			// compile is read from guest memory at the compiled offset.  Inside a
-			// capture window every distinct live image is reported once, so the
-			// image a black frame was filled from is on disk; outside it one line
-			// per program stands.  A differing hash is the guest rewriting the
-			// program and the tail words are where; an identical hash means the
-			// literals are the guest's own bytes and the question moves to the
-			// offsets or the decode.  Bounded.
-			if (frame.compiled_fragment && frame.compiled_fragment->diagnostic_ucode_length && ::mtl::probe::at_least(5) &&
-				(diagnostic_capture_active() || frame.compiled_fragment->diagnostic_ucode_length >= 3000))
-			{
-				struct image_key
-				{
-					u32 id;
-					u64 hash;
-					u32 count;
-				};
-
-				static image_key s_keys[64] = {};
-				static unsigned s_key_count = 0;
-				static unsigned s_window_reports = 0;
-
-				const auto& compiled_image = *frame.compiled_fragment;
-				const u32 id = compiled_image.id;
-				const u8* live = static_cast<const u8*>(m_ctx->program.fragment_program.get_data());
-				const u32 live_length = m_ctx->program.fragment_program.ucode_length;
-				const u32 words = std::min<u32>(compiled_image.diagnostic_ucode_length / 4, 16);
-				const u64 live_hash = live ? probe::fnv1a(live, live_length) : 0ull;
-
-				image_key* key = nullptr;
-
-				for (unsigned i = 0; i < s_key_count; ++i)
-				{
-					if (s_keys[i].id == id)
-					{
-						key = &s_keys[i];
-						break;
-					}
-				}
-
-				if (!key && s_key_count < std::size(s_keys))
-				{
-					key = &s_keys[s_key_count++];
-					*key = { id, 0, 0 };
-				}
-
-				const bool fresh = key && key->hash != live_hash && key->count < (diagnostic_capture_active() ? 8u : 1u) &&
-					(!diagnostic_capture_active() || s_window_reports < 64);
-
-				if (fresh)
-				{
-					key->hash = live_hash;
-					++key->count;
-
-					if (diagnostic_capture_active())
-					{
-						++s_window_reports;
-					}
-
-					char tail[640];
-
-					// TODO(excise): level 5; the live image, so a diff against the
-					// compile-time fp-<id>.ucode.bin is the answer and not a further
-					// question.  Bounded per program.
-					if (live && live_length)
-					{
-						char path[512];
-
-						std::snprintf(path, sizeof(path), "%s/fp-%u-live-%u.ucode.bin", probe::dump_directory(), id, key->count);
-
-						if (std::FILE* out = std::fopen(path, "wb"))
-						{
-							std::fwrite(live, 1, live_length, out);
-							std::fclose(out);
-						}
-					}
-
-					usz tail_length = std::snprintf(tail, sizeof(tail),
-						"Metal 4: ucode image fp %u, compile offset %u length %u hash %016llx, live offset %u length %u hash %016llx, same %u, tail compile",
-						id, compiled_image.diagnostic_ucode_offset, compiled_image.diagnostic_ucode_length,
-						static_cast<unsigned long long>(compiled_image.diagnostic_ucode_hash),
-						m_ctx->program.fragment_program.offset, live_length,
-						static_cast<unsigned long long>(live_hash),
-						(live && compiled_image.diagnostic_ucode_hash == live_hash) ? 1u : 0u);
-
-					for (u32 i = 0; i < words; ++i)
-					{
-						tail_length += std::snprintf(tail + tail_length, sizeof(tail) - tail_length,
-							" %08x", compiled_image.diagnostic_ucode_tail[i]);
-					}
-
-					tail_length += std::snprintf(tail + tail_length, sizeof(tail) - tail_length, ", live");
-
-					for (u32 i = 0; i < words; ++i)
-					{
-						u32 value = 0;
-						const u32 byte = live_length - (words - i) * 4;
-
-						if (live && (byte + 4) <= live_length)
-						{
-							std::memcpy(&value, live + byte, 4);
-						}
-
-						tail_length += std::snprintf(tail + tail_length, sizeof(tail) - tail_length, " %08x", value);
-					}
-
-					MTL_NOTE(5, "%s", tail);
-				}
-			}
-			// EXCISE-END fp-ucode-image
-#endif
-
-			params->fs_constants_offset = frame.constants.fragment_constants_index();
-
-#if MTL_DEBUG_LOGS
-			// TODO(excise): level 5; the fragment constants of a bounded prefix.
-			if (diagnostic_trace)
-			{
-				const auto& offsets = frame.compiled_fragment->constant_offsets;
-				const auto offset_at = [&](usz index) { return (index < offsets.size()) ? offsets[index] : 0u; };
-				const auto value_at = [&](usz index, usz channel) -> f64 {
-					return (index < fragment_constant_count) ? static_cast<f64>(constants[index].v[channel]) : 0.0;
-				};
-
-				// TODO(excise): level 5; sampled byte dump.
-				MTL_NOTE(5, "Metal 4: fragment constants, count %u, index %u, fp id %u, ucode offsets %u %u %u, values [0] %.4f %.4f %.4f %.4f [1] %.4f %.4f %.4f %.4f [2] %.4f %.4f %.4f %.4f",
-					static_cast<u32>(fragment_constant_count), params->fs_constants_offset,
-					frame.compiled_fragment ? frame.compiled_fragment->id : 0u,
-					offset_at(0), offset_at(1), offset_at(2),
-					value_at(0, 0), value_at(0, 1), value_at(0, 2), value_at(0, 3),
-					value_at(1, 0), value_at(1, 1), value_at(1, 2), value_at(1, 3),
-					value_at(2, 0), value_at(2, 1), value_at(2, 2), value_at(2, 3));
-
-				// TODO(excise): level 5; the car's lighting terms are not in [0]..[2]
-				// (fp 53 has 59 constants), so a capture window writes the whole file.
-				// One block per distinct constant file, because a 59-constant program
-				// on every draw would spend the site's line cap before the race
-				// window opens.
-				if (diagnostic_capture_active())
-				{
-					static constexpr u32 block_capacity = 512;
-					static u64 block_hashes[block_capacity] = {};
-					static u32 block_count = 0;
-
-					const u64 block_hash = probe::fnv1a(constants,
-						static_cast<usz>(fragment_constant_count) * sizeof(vec4_block));
-					bool seen = false;
-
-					for (u32 i = 0; i < block_count; ++i)
-					{
-						if (block_hashes[i] == block_hash)
-						{
-							seen = true;
-							break;
-						}
-					}
-
-					if (!seen && block_count < block_capacity)
-					{
-						block_hashes[block_count++] = block_hash;
-
-						// TODO(excise): level 5; the ucode the ring was filled from,
-						// beside the ring the shader reads.  One line per program in a
-						// window covers the offset map, the bounds, and the first, second
-						// and last two slots from both sides: a word that differs between
-						// the two sides is the fill, and a word that matches the ring and
-						// is still garbage is the guest data or the offset that named it.
-						static constexpr u32 source_capacity = 64;
-						static u64 source_ids[source_capacity] = {};
-						static u32 source_count = 0;
-
-						const u32 source_id = frame.compiled_fragment ? frame.compiled_fragment->id : 0u;
-						bool source_seen = false;
-
-						for (u32 i = 0; i < source_count; ++i)
-						{
-							if (source_ids[i] == source_id)
-							{
-								source_seen = true;
-								break;
-							}
-						}
-
-						if (!source_seen && source_count < source_capacity)
-						{
-							source_ids[source_count++] = source_id;
-
-							const u8* guest = static_cast<const u8*>(m_ctx->program.fragment_program.get_data());
-							const u32 guest_length = m_ctx->program.fragment_program.ucode_length;
-							u32 out_of_bounds = 0;
-
-							for (const u32 offset : offsets)
-							{
-								if ((offset + 16) > guest_length)
-								{
-									++out_of_bounds;
-								}
-							}
-
-							const auto slot_at = [&](usz index) {
-								return index < fragment_constant_count ? static_cast<u32>(index) : static_cast<u32>(fragment_constant_count - 1);
-							};
-							const auto guest_at = [&](const u8* data, u32 size, u32 offset, u32 word) -> u32 {
-								const u32 byte = offset + word * 4;
-								u32 value = 0;
-
-								if (data && (byte + 4) <= size)
-								{
-									std::memcpy(&value, data + byte, 4);
-								}
-
-								return value;
-							};
-							const auto ring_at = [&](u32 index, u32 word) -> u32 {
-								u32 value = 0;
-								std::memcpy(&value, &constants[index].v[word], 4);
-								return value;
-							};
-							const u32 slots[4] = { slot_at(0), slot_at(fragment_constant_count > 1 ? 1 : 0),
-								slot_at(fragment_constant_count > 1 ? fragment_constant_count - 2 : 0), slot_at(fragment_constant_count - 1) };
-							char text[768];
-							usz length = std::snprintf(text, sizeof(text),
-								"Metal 4: fragment constants source fp %u, count %u, guest length %u total length %u program offset %u, map [0] %u [1] %u [last] %u, out of bounds %u",
-								source_id, static_cast<u32>(fragment_constant_count), guest_length,
-								m_ctx->program.fragment_program.total_length, m_ctx->program.fragment_program.offset,
-								offset_at(0), offset_at(1), offset_at(offsets.empty() ? 0 : offsets.size() - 1), out_of_bounds);
-
-							for (u32 slot = 0; slot < 4; ++slot)
-							{
-								const u32 index = slots[slot];
-								length += std::snprintf(text + length, sizeof(text) - length, ", ring[%u] %08x %08x %08x %08x",
-									index, ring_at(index, 0), ring_at(index, 1), ring_at(index, 2), ring_at(index, 3));
-							}
-
-							for (u32 slot = 0; slot < 4; ++slot)
-							{
-								const u32 index = slots[slot];
-								const u32 at = (index < offsets.size()) ? offsets[index] : 0u;
-								length += std::snprintf(text + length, sizeof(text) - length, ", guest[%u] %08x %08x %08x %08x",
-									index,
-									guest_at(guest, guest_length, at, 0), guest_at(guest, guest_length, at, 1),
-									guest_at(guest, guest_length, at, 2), guest_at(guest, guest_length, at, 3));
-							}
-
-							MTL_NOTE(5, "%s", text);
-						}
-
-						for (usz row = 0; row < fragment_constant_count; row += 4)
-						{
-							char text[512];
-							usz length = std::snprintf(text, sizeof(text), "Metal 4: fragment constants fp %u [%u]",
-								frame.compiled_fragment ? frame.compiled_fragment->id : 0u, static_cast<u32>(row));
-
-							for (usz index = row; index < std::min(row + 4, fragment_constant_count); ++index)
-							{
-								length += std::snprintf(text + length, sizeof(text) - length, " %.4f %.4f %.4f %.4f",
-									value_at(index, 0), value_at(index, 1), value_at(index, 2), value_at(index, 3));
-							}
-
-							MTL_NOTE(5, "%s", text);
-						}
-					}
-				}
-			}
-#endif // MTL_DEBUG_LOGS
-
-#if MTL_DEBUG_LOGS
-		// EXCISE-BEGIN freeze-fc-variant
-		// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-fc.  Replay the first fill
-		// of this program over the one just written, so the guest's per-frame patch
-		// cannot reach the shader.  The fill has already logged the live bytes, so
-		// the two sides are both in the archive.
-		if (frame.compiled_fragment && freeze_fc_armed())
-		{
-			freeze_fragment_constants(frame.compiled_fragment->id,
-				static_cast<u32>(fragment_constant_count), constants);
+			return;
 		}
-		// EXCISE-END freeze-fc-variant
-
-		// EXCISE-BEGIN literal-provenance-fill
-		// TODO(excise): level 5; MTL_PROBE_VARIANT=literal-provenance.  Snapshot the
-		// block the shader will read, its ring identity and the image it came from.
-		// The draw compares against this record.
-		if (frame.compiled_fragment && literal_provenance_armed())
-		{
-			literal_provenance_fill(frame.compiled_fragment->id,
-				static_cast<u32>(fragment_constant_count),
-				frame.fragment_constants_index,
-				frame.constants.fragment_constants_address(),
-				constants,
-				static_cast<const u8*>(m_ctx->program.fragment_program.get_data()),
-				m_ctx->program.fragment_program.ucode_length,
-				frame.compiled_fragment->diagnostic_ucode_tail,
-				std::min<u32>(frame.compiled_fragment->diagnostic_ucode_length / 4, 16));
-		}
-		// EXCISE-END literal-provenance-fill
-#endif // MTL_DEBUG_LOGS
-		}
-
-		params->fs_constants_offset = frame.fragment_constants_index;
 
 #if MTL_DEBUG_LOGS
 		// EXCISE-BEGIN freeze-fs-offset-variant
@@ -2867,7 +2891,7 @@ namespace mtl
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 3 and level 5; the bound units and the vertex dump of a
 		// bounded prefix of the geometry stream.
-		if (diagnostic_trace)
+		if (trace)
 		{
 			for (u32 unit = 0; unit < 16; ++unit)
 			{

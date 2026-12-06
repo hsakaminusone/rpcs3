@@ -38,6 +38,7 @@ namespace mtl
 	class device;
 	class command_recorder;
 	class resource_manager;
+	struct draw_parameters;
 	struct present_request;
 	struct present_source;
 
@@ -167,6 +168,12 @@ namespace mtl
 		// pipeline-dependency mask; it decides whether the transform-constant
 		// block is re-uploaded.
 		vertex_upload stage_vertex_upload(const vertex_input_state& input, rsx::flags32_t dependencies);
+
+		// §7.1 stage: the fragment literal block.  Fills the program's constant
+		// offsets into the frame ring once per change and points the draw at the
+		// block.  Reports the count the draw's own traces read back, and returns
+		// false when the ring cannot hold the block so the subdraw is dropped.
+		bool stage_fragment_constants(draw_parameters* params, [[maybe_unused]] bool trace, usz& fragment_constant_count);
 
 		// §7.1 stage: the encode.  Everything the draw needs is already in the
 		// encoder and the argument tables, so this stage only resolves the host
