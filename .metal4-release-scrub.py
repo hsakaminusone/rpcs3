@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import difflib
 import json
 import re
 import subprocess
@@ -1203,6 +1204,118 @@ def find_orphans(original: dict[str, str], transformed: dict[str, str],
     return orphans
 
 
+# ------------------------------------------------- declaration gate (RE-2)
+
+# The mirror image of an orphan: a name **declared** inside an excised unit and
+# **used** by surviving code.  The token gate cannot see it because the use is
+# production code, and the orphan gate cannot see it because the surviving
+# occurrence is a read, not a declaration.  R-1 was exactly this: three members
+# declared inside `fault-witness-wait-target` were read by `commit_slot`.
+
+
+def excised_units(original: str, transformed: str) -> list[str]:
+    """The contiguous runs of lines an excision removed.
+
+    A line-multiset diff loses adjacency, and a type on the last line of one
+    removed run then appears to declare the first word of another.  Running the
+    declaration regex per contiguous run keeps the context that made the line a
+    declaration in the first place.
+    """
+    before = original.splitlines()
+    after = transformed.splitlines()
+    matcher = difflib.SequenceMatcher(None, before, after, autojunk=False)
+    units: list[str] = []
+
+    for tag, i1, i2, _j1, _j2 in matcher.get_opcodes():
+        if tag in ("delete", "replace") and i2 > i1:
+            units.append("\n".join(before[i1:i2]))
+
+    return units
+
+
+def declared_names(code: str) -> set[str]:
+    masked = mask_noncode(code)
+    names = set(DECL_RE.findall(masked))
+    names.update(re.findall(r"#\s*define\s+([A-Za-z_]\w*)", masked))
+    return names
+
+
+def find_declaration_orphans(original: dict[str, str], transformed: dict[str, str],
+                             deleted: set[str]) -> list[tuple[str, int, str, str]]:
+    """Names declared by an excised unit that surviving code still reads.
+
+    A name is exempt when a surviving declaration of it exists anywhere in the
+    tree: that is the normal shared-header case, not a broken excision.
+
+    A use is attributed to the file that held the declaration, because a local
+    variable name is not shared with another translation unit.  Only a header's
+    declaration can be read from a different file, so the global use count is
+    consulted for headers alone.  Without that scope, any common local name
+    (`was`, `hit`, `draw`) that also appears elsewhere in the tree reads as a
+    broken use.
+    """
+    live_by_file: dict[str, collections.Counter[str]] = {}
+    live_all: collections.Counter[str] = collections.Counter()
+
+    for rel, text in transformed.items():
+        if rel in deleted:
+            continue
+        counted = collections.Counter(identifiers(mask_noncode(text)))
+        live_by_file[rel] = counted
+        live_all.update(counted)
+
+    declared: dict[str, set[str]] = {}
+    for rel, before in original.items():
+        if rel in deleted or rel not in transformed:
+            continue
+        for unit in excised_units(before, transformed[rel]):
+            for name in declared_names(unit):
+                if name in KEYWORDS:
+                    continue
+                declared.setdefault(name, set()).add(rel)
+
+    if not declared:
+        return []
+
+    still_declared: set[str] = set()
+    for rel, text in transformed.items():
+        if rel in deleted:
+            continue
+        still_declared |= declared_names(text)
+
+    found: list[tuple[str, int, str, str]] = []
+    for name, files in sorted(declared.items()):
+        if name in still_declared:
+            continue
+
+        if any(live_by_file.get(rel, collections.Counter()).get(name) for rel in files):
+            pass
+        elif any(rel.endswith((".h", ".hpp")) for rel in files) and live_all.get(name):
+            pass
+        else:
+            continue
+
+        # Report the use where it can be seen first: the same file, then any
+        # surviving file for a header declaration.
+        report_rel = ""
+        number = 0
+        candidates = sorted(files) + sorted(rel for rel in transformed if rel not in deleted and rel not in files)
+        for rel in candidates:
+            if rel in deleted or rel not in transformed:
+                continue
+            for idx, line in enumerate(transformed[rel].splitlines(), 1):
+                if re.search(rf"\b{re.escape(name)}\b", line):
+                    report_rel = rel
+                    number = idx
+                    break
+            if report_rel:
+                break
+
+        found.append((report_rel or next(iter(files)), number,
+                      f"excised declaration still used ({name})", name))
+    return found
+
+
 # --------------------------------------------------------- empty bodies
 
 # An excision that removed every statement of an `if` body leaves the branch
@@ -1302,6 +1415,7 @@ def build_plan(root: Path) -> tuple[dict[str, str], dict[str, str], set[str], li
 def print_summary(edit_count: int, deleted: set[str], reviews: list[Review], problems,
                   orphans: list[tuple[str, int, str, str]] | None = None,
                   dead: list[tuple[str, int, str, str]] | None = None,
+                  broken: list[tuple[str, int, str, str]] | None = None,
                   max_lines: int = 40) -> None:
     print(f"files deleted:  {len(deleted)}")
     print(f"units excised:  {edit_count}")
@@ -1309,6 +1423,7 @@ def print_summary(edit_count: int, deleted: set[str], reviews: list[Review], pro
     print(f"residuals:      {len(problems)}")
     print(f"orphans:        {len(orphans or [])}")
     print(f"empty bodies:   {len(dead or [])}")
+    print(f"broken uses:    {len(broken or [])}")
     if reviews:
         print("\nNEEDS REVIEW (not removed; add a marker/range or fix the code):")
         for r in reviews[:max_lines]:
@@ -1335,6 +1450,13 @@ def print_summary(edit_count: int, deleted: set[str], reviews: list[Review], pro
             print(f"  {path}:{line}: {label}: {preview}")
         if len(dead) > max_lines:
             print(f"  ... {len(dead) - max_lines} more")
+    if broken:
+        print("\nBROKEN USES (a name declared by an excised unit is still read by")
+        print("surviving code; move the use into the range or default the state):")
+        for path, line, label, preview in broken[:max_lines]:
+            print(f"  {path}:{line}: {label}: {preview}")
+        if len(broken) > max_lines:
+            print(f"  ... {len(broken) - max_lines} more")
 
 
 def cmd_check(root: Path, json_out: str | None, allow_orphans: bool = False) -> int:
@@ -1342,7 +1464,8 @@ def cmd_check(root: Path, json_out: str | None, allow_orphans: bool = False) -> 
     problems = lint_files(root, tracked_files(root), transformed, deleted)
     orphans = find_orphans(original, transformed, deleted)
     dead = find_empty_bodies(original, transformed, deleted)
-    print_summary(len(edits), deleted, reviews, problems, orphans, dead)
+    broken = find_declaration_orphans(original, transformed, deleted)
+    print_summary(len(edits), deleted, reviews, problems, orphans, dead, broken)
     if json_out:
         payload = {
             "root": str(root),
@@ -1358,11 +1481,14 @@ def cmd_check(root: Path, json_out: str | None, allow_orphans: bool = False) -> 
             "empty_bodies": [
                 {"path": p, "line": l, "label": lab, "preview": s} for p, l, lab, s in dead
             ],
+            "broken_uses": [
+                {"path": p, "line": l, "label": lab, "preview": s} for p, l, lab, s in broken
+            ],
         }
         Path(json_out).write_text(json.dumps(payload, indent=2))
         print(f"\nmanifest: {json_out}")
     leftovers = orphans or dead
-    return 1 if (reviews or problems or (leftovers and not allow_orphans)) else 0
+    return 1 if (reviews or problems or broken or (leftovers and not allow_orphans)) else 0
 
 
 def cmd_apply(root: Path, force: bool, json_out: str | None, allow_orphans: bool = False) -> int:
@@ -1376,11 +1502,15 @@ def cmd_apply(root: Path, force: bool, json_out: str | None, allow_orphans: bool
     problems = lint_files(root, tracked_files(root), transformed, deleted)
     orphans = find_orphans(original, transformed, deleted)
     dead = find_empty_bodies(original, transformed, deleted)
+    broken = find_declaration_orphans(original, transformed, deleted)
     leftovers = orphans or dead
-    if reviews or problems or (leftovers and not allow_orphans):
-        print_summary(len(edits), deleted, reviews, problems, orphans, dead)
+    if reviews or problems or broken or (leftovers and not allow_orphans):
+        print_summary(len(edits), deleted, reviews, problems, orphans, dead, broken)
         if reviews or problems:
             print("\nrefusing to apply: resolve NEEDS REVIEW and RESIDUALS first", file=sys.stderr)
+        elif broken:
+            print("\nrefusing to apply: an excised declaration is still used by surviving\n"
+                  "code, so the scrubbed tree would not compile", file=sys.stderr)
         else:
             print("\nrefusing to apply: fix the orphaned declarations and the emptied\n"
                   "branches (or pass --allow-orphans if every listed line is reviewed)",
@@ -1418,7 +1548,7 @@ def cmd_apply(root: Path, force: bool, json_out: str | None, allow_orphans: bool
             except OSError:
                 pass
 
-    print_summary(len(edits), deleted, reviews, problems, orphans, dead)
+    print_summary(len(edits), deleted, reviews, problems, orphans, dead, broken)
     if json_out:
         payload = {
             "root": str(root),
@@ -1432,6 +1562,7 @@ def cmd_apply(root: Path, force: bool, json_out: str | None, allow_orphans: bool
             "empty_bodies": [
                 {"path": p, "line": l, "label": lab, "preview": s} for p, l, lab, s in dead
             ],
+            "broken_uses": [],
         }
         Path(json_out).write_text(json.dumps(payload, indent=2))
         print(f"manifest: {json_out}")

@@ -56,6 +56,7 @@
 #include "Emu/RSX/Program/program_util.h"
 #include "Emu/RSX/Program/SPIRVCommon.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/RSXOffload.h"
 #include "Emu/RSX/rsx_methods.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
 #include "util/asm.hpp"
@@ -369,6 +370,11 @@ namespace mtl
 			return false;
 		}
 
+		// ST-4: the DMA offloader can fault into a page this renderer protected,
+		// and its fault is serviced by the RSX thread.  The manager is shared with
+		// the other backends; VK registers it for the same reason.
+		g_fxo->need<rsx::dma_manager>();
+
 		// The 16-bool backend contract (RSXThread.h:80; 10 §2.2).
 		m_device->fill_backend_config(m_config);
 
@@ -382,6 +388,8 @@ namespace mtl
 		// (HLD-02 I5, HLD-04 §3.2).
 		m_frame_resources = std::make_unique<frame_resources>();
 		m_flush_queue = std::make_unique<flush_queue>();
+		// ST-4: published only once the caches the guest fault path needs exist.
+		m_frame_published.store(m_frame_resources.get(), std::memory_order_release);
 		m_frame_resources->resources.init(*m_device, active_frame_slot_count());
 
 		// R1-window: a guest range mapped after the window import gets a fresh
@@ -573,6 +581,11 @@ namespace mtl
 
 	void MTLGSRender::on_shutdown()
 	{
+		// ST-4: the guest fault path's handle is withdrawn before anything it can
+		// reach is released, so a late fault fails cleanly instead of racing the
+		// teardown of the caches behind it.
+		m_frame_published.store(nullptr, std::memory_order_release);
+
 		// R6: the present thread stops first, because every teardown path below --
 		// including the ones that leak the backend on a device loss -- leaves the
 		// rings and the layer's residency set behind it.
@@ -607,6 +620,7 @@ namespace mtl
 				rsx_log.error("Metal: shader jobs did not drain; leaking the frame resources and device");
 
 				release_cpu_state_on_loss();
+				rsx::mm_flush();
 
 				// L-14: the present ring is independent of the shader registry, so it
 				// can still be drained here.  Leaving it open alongside the leaked
@@ -630,6 +644,7 @@ namespace mtl
 				MTL_PROBE_LATCH(1, "device/removed at teardown");
 				rsx_log.error("Metal: device removed; leaking the frame resources and device");
 				release_cpu_state_on_loss();
+				rsx::mm_flush();
 				m_frame_resources.release();
 				m_device.release();
 				destroy_frame_context();
@@ -645,6 +660,8 @@ namespace mtl
 			{
 				MTL_PROBE_LATCH(1, "session/present ring did not drain");
 				rsx_log.error("Metal 4: present work still in flight at shutdown; leaking the backend to stay safe");
+				release_cpu_state_on_loss();
+				rsx::mm_flush();
 				m_present_resources.release();
 				m_frame_resources.release();
 				m_device.release();
@@ -663,6 +680,8 @@ namespace mtl
 				// undefined; leak the backend instead.
 				MTL_PROBE_LATCH(1, "session/ring did not drain");
 				rsx_log.error("Metal 4: GPU work still in flight at shutdown; leaking the backend to stay safe");
+				release_cpu_state_on_loss();
+				rsx::mm_flush();
 				m_frame_resources.release();
 				m_device.release();
 				destroy_frame_context();
@@ -727,6 +746,68 @@ namespace mtl
 
 		m_device.reset();
 		destroy_frame_context();
+
+		// ST-4: the deferred mprotect requests must land before the renderer is
+		// replaced, or the guest keeps faulting on pages no backend owns.
+		rsx::mm_flush();
+	}
+
+	void MTLGSRender::recover_gpu_queue()
+	{
+		MTL4::CommandQueue* const old_queue = m_device->queue();
+		MTL4::CommandQueue* const queue = m_device->recreate_queue(false);
+
+		if (!queue)
+		{
+			// The device could not create a queue at all, so the loss path has
+			// already latched and this is teardown, not recovery.
+			release_cpu_state_on_loss();
+			rsx::mm_flush();
+			return;
+		}
+
+		rsx_log.error("Metal 4: the RSX queue stopped accepting submissions; rebuilt it (old %p, new %p)",
+			static_cast<void*>(old_queue), static_cast<void*>(queue));
+
+		frame_resources& frame = *m_frame_resources;
+
+		// The residency set carries every heap the frame suballocates, so it has to
+		// move with the queue or each new allocation faults on first use.
+		frame.resources.replace_residency_queue(old_queue, queue);
+
+		// Drops the encoders and command buffers the dead queue will never run.
+		frame.recorder.adopt_queue(queue);
+
+		// The dropped commit's writes are gone, and a surface it half-wrote would
+		// otherwise be read as complete.  Marking the whole surface set
+		// erase-on-next-use makes each surface reload from guest memory, which is
+		// the content the title itself would observe.
+		frame.cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
+		frame.attachments.reset();
+
+		// The frame was never opened on the new queue, and the present side may hold
+		// a snapshot of the dropped frame.
+		m_frame_open = false;
+	}
+
+	void MTLGSRender::recover_present_queue()
+	{
+		MTL4::CommandQueue* const old_queue = m_device->present_queue();
+		MTL4::CommandQueue* const queue = m_device->recreate_queue(true);
+
+		if (!queue || !m_present_resources)
+		{
+			return;
+		}
+
+		rsx_log.error("Metal 4: the present queue stopped accepting submissions; rebuilt it (old %p, new %p)",
+			static_cast<void*>(old_queue), static_cast<void*>(queue));
+
+		m_present_resources->resources.replace_residency_queue(old_queue, queue);
+		m_present_resources->recorder.adopt_queue(queue);
+
+		// The drawable residency set lives on the presenting queue.
+		m_frame_resources->present.adopt_queue(queue);
 	}
 
 	void MTLGSRender::release_cpu_state_on_loss()
@@ -764,7 +845,7 @@ namespace mtl
 
 			for (flush_queue::request& request : m_flush_queue->pending)
 			{
-				request.processed = true;
+				request.processed.store(true);
 			}
 		}
 
@@ -801,6 +882,31 @@ namespace mtl
 		if (m_frame_open || !m_frame_resources)
 		{
 			return;
+		}
+
+		// ST-1: a lost device never records again.  Without this, every draw
+		// calls open_frame, which waits another timeout on the dead slot.
+		if (m_frame_resources->recorder.device_lost())
+		{
+			return;
+		}
+
+		// ST-3: a GPU fault that the queue can survive is recovered here, on the
+		// thread that owns the queue and the surface cache, before any new work is
+		// recorded against a queue the driver stopped accepting.
+		if (m_frame_resources->recorder.take_queue_fault() != command_recorder::queue_fault::none)
+		{
+			recover_gpu_queue();
+
+			if (m_frame_resources->recorder.device_lost())
+			{
+				return;
+			}
+		}
+
+		if (m_present_resources && m_present_resources->recorder.take_queue_fault() != command_recorder::queue_fault::none)
+		{
+			recover_present_queue();
 		}
 
 		// F-6/A-9: the present side runs on its own queue, so the RSX queue must
@@ -903,10 +1009,22 @@ namespace mtl
 		// predicate; the shader discards the whole region when the count is zero.
 		// No counter (pool exhausted) keeps the region enabled, the conservative
 		// answer, and never reads an unbound argument.
+		//
+		// C-4: two cases must not read the live counter.  Several sources would
+		// otherwise use only the newest one, and a counter whose last draw is
+		// still in the open commit has not resolved, so its word is the zero
+		// written at query begin.  Both bind the all-ones word and keep the
+		// region enabled; a wrong cull loses geometry, a missed cull does not.
 		m_conditional_render_predicate = 0;
 
 		if (!m_frame_resources || sources.empty())
 		{
+			return;
+		}
+
+		if (sources.size() > 1 || m_frame_resources->zcull_control.predicate_pending(sources.front()))
+		{
+			m_conditional_render_predicate = m_frame_resources->zcull_control.predicate_default_address();
 			return;
 		}
 
@@ -1290,6 +1408,16 @@ namespace mtl
 		// reason a draw does: a later sample of the range must resolve to the surface
 		// and not to the value the clear replaced (VKGSRender.cpp:1648-1651).
 		m_frame_resources->cache.on_write({ write_color, write_color, write_color, write_color }, write_depth || write_stencil);
+
+		// C-2: a depth clear changes the stored depth, so the depth-input mirror
+		// must be refilled before the next emulated depth/bounds test.
+		if (write_depth)
+		{
+			if (surface* depth = m_frame_resources->attachments.depth())
+			{
+				depth->note_depth_write();
+			}
+		}
 
 		framebuffer& attachments = m_frame_resources->attachments;
 

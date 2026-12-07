@@ -20,12 +20,15 @@
 #include "Emu/Memory/vm.h"
 #include "Emu/Memory/vm_locking.h"
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
+#include "Emu/RSX/RSXOffload.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
 #include "Emu/system_config.h"
+#include "Emu/System.h"
 #include "util/logs.hpp"
 
 #include <algorithm>
+#include <execinfo.h>
 #include <string>
 #include <vector>
 
@@ -124,7 +127,14 @@ namespace mtl
 		}
 
 		(void)payload;
-		m_frame_resources->recorder.request_commit();
+
+		// PF-1: a hint has no CPU waiter, so it must not force an immediate
+		// commit.  A one-millisecond deadline coalesces every hint of the next few
+		// draws into one commit at the next pass boundary or the next local task,
+		// and still bounds how long a guest poll of the value can go unanswered.
+		constexpr auto hint_commit_deadline = std::chrono::milliseconds(1);
+		mtl::stats::get().hint_commits.fetch_add(1, std::memory_order_relaxed);
+		m_frame_resources->recorder.request_commit(std::chrono::steady_clock::now() + hint_commit_deadline);
 	}
 
 	// Wait for the GPU to write a guest label.  The recorder owns the label
@@ -210,6 +220,17 @@ namespace mtl
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "local task");
+
+		// ST-4: the DMA offloader faulted and is waiting for the RSX thread.  Flush
+		// its range before any other queued work, then release the handshake.
+		if (m_offloader_deadlock.load(std::memory_order_acquire))
+		{
+			// TODO(excise): level 1; the offloader handshake cleared.
+			MTL_PERF_SCOPE(1, "local task/offloader fault");
+			on_invalidate_memory_range(m_offloader_fault_ctx, m_offloader_fault_range, m_offloader_fault_cause);
+			m_offloader_deadlock.store(false, std::memory_order_release);
+		}
+
 		if (m_flush_queue && m_frame_resources)
 		{
 			// TODO(excise): level 1; block timer.
@@ -221,7 +242,7 @@ namespace mtl
 			// RSX thread has serviced it.  A request with no flush work is never
 			// waited on, so its `received` is set at the post; the `processed` term
 			// keeps it until the loop below has applied its sampler flags.
-			m_flush_queue->pending.remove_if([](const flush_queue::request& q) { return q.received && q.processed; });
+			m_flush_queue->pending.remove_if([](const flush_queue::request& q) { return q.received.load() && q.processed.load(); });
 			// TODO(excise): level 1; instantaneous value.
 			MTL_PERF_GAUGE(1, "local task/pending requests", m_flush_queue->pending.size());
 
@@ -259,7 +280,7 @@ namespace mtl
 					MTL_PERF_COUNT(1, "local task/sampler invalidations", 1);
 				}
 
-				request.processed = true;
+				request.processed.store(true);
 			}
 		}
 
@@ -335,9 +356,44 @@ namespace mtl
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "fault");
-		if (ctx != m_ctx || !m_frame_resources)
+
+		// ST-4: the frame resources are published atomically, so a guest thread
+		// sees either the caches the renderer built or nothing at all.  Reading the
+		// unique_ptr from this thread would race the RSX thread's teardown.
+		frame_resources* const frame = m_frame_published.load(std::memory_order_acquire);
+
+		if (ctx != m_ctx || !frame)
 		{
 			return false;
+		}
+
+		// ST-4: the DMA offloader can fault into a page this renderer protected
+		// while the RSX thread is waiting on the offloader.  It cannot encode a
+		// flush and it cannot wait for a local task that only runs once the RSX
+		// thread is free, so it stores the fault and lets the RSX thread service it
+		// (VKGSRender.cpp:1093-1114).
+		if (g_fxo->get<rsx::dma_manager>().is_current_thread())
+		{
+			ensure(!m_offloader_deadlock.load(std::memory_order_relaxed));
+
+			m_offloader_fault_ctx = ctx;
+			m_offloader_fault_range = g_fxo->get<rsx::dma_manager>().get_fault_range(is_writing);
+			m_offloader_fault_cause = is_writing ? rsx::invalidation_cause::write : rsx::invalidation_cause::read;
+
+			g_fxo->get<rsx::dma_manager>().set_mem_fault_flag();
+			m_offloader_deadlock.store(true, std::memory_order_release);
+			RSX(m_ctx)->raise_backend_interrupt();
+
+			// Wait for the RSX thread to clear the handshake.  A lost device stops
+			// servicing it, so observe the loss rather than spin through shutdown.
+			while (m_offloader_deadlock.load(std::memory_order_acquire) &&
+				!m_device->lost_flag().load(std::memory_order_relaxed) && !Emu.IsStopped())
+			{
+				utils::pause();
+			}
+
+			g_fxo->get<rsx::dma_manager>().clear_mem_fault_flag();
+			return true;
 		}
 
 		// TODO: the RSX thread faults on this page while it owns it, every frame,
@@ -371,6 +427,14 @@ namespace mtl
 		const rsx::invalidation_cause cause = is_writing
 			? (can_flush ? rsx::invalidation_cause::write : rsx::invalidation_cause::deferred_write)
 			: (can_flush ? rsx::invalidation_cause::read : rsx::invalidation_cause::deferred_read);
+
+		if (!can_flush)
+		{
+			// ST-8: the count that says whether the deferred path is the normal
+			// path or the exception.  The RSX thread's own in-place fault is not
+			// deferred and is counted by the trace instead.
+			stats::get().deferred_faults.fetch_add(1, std::memory_order_relaxed);
+		}
 
 		// EXCISE-BEGIN fault-kind-counters
 		if (can_flush)
@@ -410,7 +474,16 @@ namespace mtl
 		auto result = [&] {
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "fault/invalidate address");
-			return m_frame_resources->textures.invalidate_address(m_frame_resources->recorder, address, cause);
+
+			if (!can_flush)
+			{
+				// ST-4: a guest thread never encodes.  The deferred causes only
+				// classify the sections; the RSX thread flushes them from the queued
+				// request below, so this thread cannot split or open a pass.
+				return frame->textures.invalidate_address_deferred(address, cause);
+			}
+
+			return frame->textures.invalidate_address(frame->recorder, address, cause);
 		}();
 
 		if (!result.violation_handled)
@@ -423,12 +496,80 @@ namespace mtl
 
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "fault/handled", 1);
+
+		// EXCISE-BEGIN fault-census
+		// ST-8: the deferred faults are the readback storm's input; note the
+		// address so the census says whether they concentrate on one target.
+		if (!can_flush && probe::at_least(5))
+		{
+			probe::census_note_fault(address);
+
+			// The first 32 deferred faults carry the shape of the section set,
+			// because the address count alone cannot say whether a fault walks a
+			// texture alias or re-faults one page it should have re-locked.
+			static std::atomic<u32> traced{0};
+			const u32 index = traced.fetch_add(1, std::memory_order_relaxed);
+
+			if (index < 32)
+			{
+				rsx_log.notice("Metal 4: deferred fault %u addr 0x%x writing %u read %u deferred %u range 0x%x+0x%x flush %zu unprotect %zu",
+					index, address, is_writing ? 1u : 0u, result.cause.is_read() ? 1u : 0u,
+					result.cause.deferred_flush() ? 1u : 0u,
+					result.fault_range.start, result.fault_range.length(),
+					result.sections_to_flush.size(), result.sections_to_unprotect.size());
+
+				for (const auto* section : result.sections_to_flush)
+				{
+					rsx_log.notice("Metal 4:   section 0x%x+0x%x class %u context %u flushable %u locked %u",
+						section->get_section_base(), section->get_section_size(),
+						static_cast<u32>(section->get_format_class()), static_cast<u32>(section->get_context()),
+						section->is_flushable() ? 1u : 0u, section->is_locked() ? 1u : 0u);
+				}
+			}
+		}
+		// EXCISE-END fault-census
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "fault/flushable sections", result.num_flushable);
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "fault/sections to flush", result.sections_to_flush.size());
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "fault/sections to unprotect", result.sections_to_unprotect.size());
+
+		// EXCISE-BEGIN fault-rsx-thread-trace
+		// ST-6: the RSX thread faulting on a page it owns is traced in place,
+		// because the remaining question is which access reaches it.  Bounded to
+		// the first 32 occurrences; each carries the call chain so the CPU copy,
+		// hash read or vertex window is named rather than guessed.
+		if (can_flush)
+		{
+			static std::atomic<u32> traced{0};
+			const u32 index = traced.fetch_add(1, std::memory_order_relaxed);
+
+			if (index < 32)
+			{
+				void* frames[8]{};
+				const int depth = backtrace(frames, static_cast<int>(std::size(frames)));
+
+				rsx_log.notice("Metal 4: RSX-thread fault %u addr 0x%x writing %u, range 0x%x+0x%x, flush %zu, unprotect %zu",
+					index, address, is_writing ? 1u : 0u,
+					result.fault_range.start, result.fault_range.length(),
+					result.sections_to_flush.size(), result.sections_to_unprotect.size());
+
+				for (int i = 2; i < depth && i < 5; ++i)
+				{
+					rsx_log.notice("Metal 4:   fault frame %p", frames[i]);
+				}
+
+				for (const auto* section : result.sections_to_flush)
+				{
+					rsx_log.notice("Metal 4:   section 0x%x+0x%x context %u flushable %u locked %u",
+						section->get_section_base(), section->get_section_size(),
+						static_cast<u32>(section->get_context()), section->is_flushable() ? 1u : 0u,
+						section->is_locked() ? 1u : 0u);
+				}
+			}
+		}
+		// EXCISE-END fault-rsx-thread-trace
 
 		if (can_flush)
 		{
@@ -468,7 +609,7 @@ namespace mtl
 			auto& queued = m_flush_queue->pending.emplace_back();
 			queued.sections = std::move(result);
 			queued.invalidate_samplers = should_invalidate_samplers;
-			queued.received = !flush_pending;
+			queued.received.store(!flush_pending);
 			request = &queued;
 
 			// TODO(excise): level 1; instantaneous value.
@@ -485,7 +626,7 @@ namespace mtl
 			// completes (GLGSRender.cpp:1298-1307).
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "fault/producer wait");
-			request->producer_wait();
+			request->producer_wait(m_device->lost_flag());
 		}
 		// EXCISE-BEGIN fault-not-waited
 		else

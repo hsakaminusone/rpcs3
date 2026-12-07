@@ -23,8 +23,11 @@
 #include "MTLGSRender.h"
 #include "MTLTextureCache.h"
 
+#include "Emu/System.h"
+
 #include <list>
 #include <mutex>
+#include <thread>
 
 namespace mtl
 {
@@ -35,13 +38,36 @@ namespace mtl
 			texture_cache::thrashed_set sections;
 			bool invalidate_samplers = false;
 
+			// ST-4: both flags cross threads, so both are atomic.  `received` was a
+			// volatile bool written outside the lock and read under it, which is a
+			// data race.
 			atomic_t<bool> processed = false;
-			volatile bool received = false;
+			atomic_t<bool> received = false;
 
-			void producer_wait()
+			// Wait for the RSX thread to service the flush.  A lost device never
+			// services it, so the wait must observe the loss and give up instead of
+			// spinning a guest thread forever.
+			bool producer_wait(const std::atomic<bool>& lost)
 			{
-				utils::spin_wait(processed, [](bool v) { return v; });
-				received = true;
+				for (u32 spin = 0; !processed.load(); ++spin)
+				{
+					if (lost.load(std::memory_order_relaxed) || Emu.IsStopped())
+					{
+						return false;
+					}
+
+					if (spin < 4096)
+					{
+						utils::pause();
+					}
+					else
+					{
+						std::this_thread::yield();
+					}
+				}
+
+				received.store(true);
+				return true;
 			}
 		};
 

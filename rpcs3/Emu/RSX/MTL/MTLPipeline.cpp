@@ -11,21 +11,22 @@ namespace mtl
 {
 	namespace
 	{
-		// `blend_state` has no operator==, so compare it field by field; a memcmp
-		// would read padding (MTLBlendState.h:15-40).
+		// PF-13: `blend_state` has no operator==, so compare it field by field; a
+		// memcmp would read padding (MTLBlendState.h:15-40).  The comparison is on
+		// the canonical key, so state that does not reach the descriptor cannot
+		// build a second pipeline.
 		bool same_blend_state(const blend_state& a, const blend_state& b)
 		{
-			return a.enable_mask == b.enable_mask
-				&& a.source_rgb == b.source_rgb
-				&& a.source_a == b.source_a
-				&& a.destination_rgb == b.destination_rgb
-				&& a.destination_a == b.destination_a
-				&& a.equation_rgb == b.equation_rgb
-				&& a.equation_a == b.equation_a
-				&& a.alpha_test_enabled == b.alpha_test_enabled
-				&& a.logic_op_enabled == b.logic_op_enabled
-				&& a.logic_operation == b.logic_operation
-				&& a.shade_mode == b.shade_mode;
+			const blend_key ka = make_blend_key(a);
+			const blend_key kb = make_blend_key(b);
+			return ka.enable_mask == kb.enable_mask
+				&& ka.source_rgb == kb.source_rgb
+				&& ka.source_a == kb.source_a
+				&& ka.destination_rgb == kb.destination_rgb
+				&& ka.destination_a == kb.destination_a
+				&& ka.equation_rgb == kb.equation_rgb
+				&& ka.equation_a == kb.equation_a
+				&& ka.logic_op_enabled == kb.logic_op_enabled;
 		}
 	}
 

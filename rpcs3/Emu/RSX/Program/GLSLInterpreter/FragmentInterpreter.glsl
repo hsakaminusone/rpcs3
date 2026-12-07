@@ -287,9 +287,13 @@ vec4 read_src(const in int index)
 	case RSX_FP_REGISTER_TYPE_CONSTANT:
 	{
 		inst_length = 2;
-		uvr0 =
-			((fp_instructions[ip + 1] << 8) & uvec4(0xFF00FF00)) |
-			((fp_instructions[ip + 1] >> 8) & uvec4(0x00FF00FF));
+		// ST-2: the literal lives at ip+1.  At the end of the block that index is
+		// out of bounds, so a malformed program reads zero instead of the next
+		// allocation.
+		uvr0 = (uint(ip) + 1u < instruction_count)
+			? (((fp_instructions[ip + 1] << 8) & uvec4(0xFF00FF00)) |
+				((fp_instructions[ip + 1] >> 8) & uvec4(0x00FF00FF)))
+			: uvec4(0u);
 		vr0 = uintBitsToFloat(uvr0);
 		break;
 	}
@@ -300,7 +304,10 @@ vec4 read_src(const in int index)
 
 	if (GET_INST_BITS(2, 19 + index * 3, 3) == RSX_FP_PRECISION_SATURATE)
 	{
-		vr0 = clamp(select(vr0, vr_zero, isnan(vr0)), 0., 1.);
+		// C-25: fast/relaxed math may fold isnan(), so the NaN test is the raw
+		// exponent comparison.  Identical semantics for every backend.
+		const bvec4 nan = greaterThan(floatBitsToUint(vr0) & 0x7fffffffu, uvec4(0x7f800000u));
+		vr0 = clamp(select(vr0, vr_zero, nan), 0., 1.);
 	}
 
 	// abs
@@ -480,12 +487,14 @@ vec4 _texture(in vec4 coord, float bias)
 	}
 #endif
 
+#ifdef _METAL_INTERPRETER
 	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_RENORMALIZE_BIT))
 	{
 		// Renormalize to the PS3's 8-bit readout accuracy.  This runs before
 		// the instruction's normal-expand, as the compiled path does.
 		vr0 = floor(vr0 * 255.) / 255.;
 	}
+#endif
 
 	if (TEST_INST_BIT(0, 21))
 	{
@@ -561,11 +570,13 @@ vec4 _textureLod(in vec4 coord, float lod)
 	}
 #endif
 
+#ifdef _METAL_INTERPRETER
 	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_RENORMALIZE_BIT))
 	{
 		// Renormalize to the PS3's 8-bit readout accuracy.
 		vr0 = floor(vr0 * 255.) / 255.;
 	}
+#endif
 
 	if (TEST_INST_BIT(0, 21))
 	{
@@ -714,7 +725,19 @@ void main()
 	}
 #endif
 
+	// ST-2: an instruction-count guard alone does not bound a program.  A loop in
+	// the guest ucode can revisit the same addresses forever, and a jump can land
+	// one past the measured block.  Cap both, and discard once after the loop so
+	// a discarded fragment never writes its outputs first (the stipple path does
+	// the same).  4096 is eight passes over the 512-instruction block: long enough
+	// for a legitimate 255-iteration loop with a small body, short enough to fit
+	// the per-draw watchdog.
+#ifndef MTL_INTERPRETER_MAX_STEPS
+#define MTL_INTERPRETER_MAX_STEPS 4096u
+#endif
+
 	uint instruction_guard = 0u;
+	bool instruction_aborted = false;
 
 	while (!inst.end)
 	{
@@ -723,13 +746,15 @@ void main()
 
 		// The block holds the instruction count measured when the program was
 		// prefetched.  A guest that rewrites the ucode after that measurement can
-		// leave the copy without an END bit, and control flow can also jump
-		// outside the block.  Bound both the address and the iteration count, so
-		// the shader always terminates.
-		if (uint(ip) >= instruction_count || ++instruction_guard > 65536u)
+		// leave the copy without an END bit, control flow can also jump outside the
+		// block, and a guest loop can revisit the same instructions forever.  Bound
+		// the address and the iteration count, and defer the discard until after the
+		// loop.  A final instruction at index count-1 is still valid; only the
+		// literal read at ip+1 is guarded, in read_src.
+		if (uint(ip) >= instruction_count || ++instruction_guard > MTL_INTERPRETER_MAX_STEPS)
 		{
-			discard;
-			return;
+			instruction_aborted = true;
+			break;
 		}
 
 #ifdef WITH_FLOW_CTRL
@@ -1008,6 +1033,15 @@ void main()
 		//case RSX_FP_OPCODE_TIMESWTEX:
 #endif
 		write_dst(vrr);
+	}
+
+	// ST-2: a bounded exit (address past the block or the step budget) discards
+	// here, after the loop, so the guarded iteration did not already write an
+	// output.  `return` is the only exit and the discard is not inside the loop.
+	if (instruction_aborted)
+	{
+		discard;
+		return;
 	}
 
 #ifdef WITH_HALF_OUTPUT_REGISTER

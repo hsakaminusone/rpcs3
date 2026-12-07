@@ -645,14 +645,23 @@ namespace mtl
 
 			// A shared buffer's contents are undefined too, so the fill is
 			// explicit rather than an assumption about the allocator.  MR2: the
-			// block comes from the slot's upload ring.
+			// block comes from the slot's upload ring.  PF-2: a zero clear is a
+			// GPU fill, so the common case does not memset the ring on the CPU;
+			// only a non-zero poison pattern still needs the word loop.
 			const command_recorder::upload_allocation staging = cmd.alloc_upload(size, 4);
 			if (!staging.data)
 			{
 				return;
 			}
 
-			fill_staging_words(staging.data, size, fill_word);
+			if (fill_word == 0)
+			{
+				encoder->fillBuffer(staging.buffer, NS::Range::Make(staging.offset, size), 0);
+			}
+			else
+			{
+				fill_staging_words(staging.data, size, fill_word);
+			}
 
 			// A cube keeps its six faces in the slice dimension.  A 3-D volume
 			// carries its depth in the copy size.  Only the cube repeats the copy.
@@ -1192,29 +1201,72 @@ namespace mtl
 
 	void cached_texture_section::publish_readback(command_recorder& cmd)
 	{
+		// PF-1: record the value the open buffer will signal when it is committed,
+		// but do not commit.  A read-back nobody maps is speculative and must not
+		// split the frame; `ensure_readback_committed` commits at the map.
 		m_readback_cmd = &cmd;
-		m_readback_value = cmd.commit_readback_copy();
-
-		// A copy always runs in a buffer the recorder opened, so a zero value
-		// means the commit could not name one (a lost device).  The map treats a
-		// zero value as "nothing to wait for"; that is correct on a lost device
-		// because no GPU write will ever arrive.
+		m_readback_value = cmd.open_commit_value();
+		m_readback_committed = false;
 	}
 
-	void cached_texture_section::flush_deferred_readback()
+	void cached_texture_section::ensure_readback_committed()
+	{
+		if (!m_readback_cmd || m_readback_committed)
+		{
+			return;
+		}
+
+		// The copy is still in the open buffer when the value that buffer will
+		// signal is the one recorded at publish time.  A larger value means an
+		// earlier commit already carried the copy, so the recorded value is the
+		// right one to wait for and no new commit is needed.
+		if (m_readback_cmd->open_commit_value() == m_readback_value)
+		{
+			const u64 value = m_readback_cmd->commit_readback_copy();
+
+			if (value)
+			{
+				m_readback_value = value;
+			}
+		}
+
+		m_readback_committed = true;
+	}
+
+	bool cached_texture_section::flush_deferred_readback()
 	{
 		if (m_readback_cmd)
 		{
-			// P-3: the copy was committed at encode time, so this wait covers the
-			// copy and the work before it, never the draws encoded after it.  A
-			// value that a later commit already passes is a read of the event and
-			// costs nothing.
-			m_readback_cmd->await_readback_value(m_readback_value, "readback");
+			// PF-1: a speculative copy was recorded but never committed; commit it
+			// now, then wait for the copy and the work before it, never the draws
+			// encoded after it.  A value that a later commit already passes is a
+			// read of the event and costs nothing.
+			ensure_readback_committed();
+
+			if (!m_readback_cmd->await_readback_value(m_readback_value, "readback"))
+			{
+				// C-6: a timeout or a lost device leaves the staging plane
+				// undefined.  Applying the CPU transform or handing the bytes to
+				// the guest would publish stale memory, so drop the transaction
+				// and report the failure to the caller.
+				rsx_log.error("Metal 4: read-back for 0x%x timed out; guest memory left unchanged",
+					get_section_base());
+				// The deferred CPU transform must not run against a plane the GPU
+				// never filled.
+				m_readback_encode = readback_encode::none;
+				m_readback_cmd = nullptr;
+				m_readback_value = 0;
+				m_readback_committed = false;
+				return false;
+			}
+
 			m_readback_cmd = nullptr;
 			m_readback_value = 0;
+			m_readback_committed = false;
 		}
 
 		apply_deferred_encode();
+		return true;
 	}
 
 	void* cached_texture_section::map_synchronized(u32 offset, u32 size)
@@ -1223,6 +1275,10 @@ namespace mtl
 		MTL_PERF_SCOPE(1, "texture/readback wait");
 		ensure(m_staging);
 		ensure(offset + size <= m_staging->value()->length());
+
+		// ST-8: the guest read-backs per frame.  This is the site a title's
+		// exposure probe reaches, so the counter names the reader directly.
+		stats::get().readbacks.fetch_add(1, std::memory_order_relaxed);
 
 		if (m_readback_cmd || m_readback_encode != readback_encode::none)
 		{
@@ -1234,7 +1290,11 @@ namespace mtl
 			// flight costs a usually-already-signalled wait, not a new full-buffer
 			// commit and a wait for later draws.  The deferred CPU transform then
 			// runs against the plane the copy filled.
-			flush_deferred_readback();
+			if (!flush_deferred_readback())
+			{
+				// C-6: never publish a staging plane the GPU did not fill.
+				return nullptr;
+			}
 		}
 
 		if (m_deferred_swap_element)

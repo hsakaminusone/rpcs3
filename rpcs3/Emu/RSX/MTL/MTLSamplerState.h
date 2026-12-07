@@ -9,6 +9,8 @@
 #include "Emu/RSX/gcm_enums.h"
 #include "Emu/RSX/Utils/color_utils.hpp"
 
+#include <cmath>
+#include <list>
 #include <unordered_map>
 
 namespace rsx
@@ -106,6 +108,19 @@ namespace mtl
 	// Build the immutable object.  The caller owns the result.
 	MTL::SamplerState* create_sampler_state(MTL::Device* device, const sampler_state& state);
 
+	// C-29: the guest LOD values are floats but the sampler only distinguishes
+	// them at 1/256, so the key is quantised there rather than on every distinct
+	// float.  A NaN is folded to zero so it can never poison a hash.
+	inline f32 sampler_key_lod(f32 value)
+	{
+		if (!std::isfinite(value))
+		{
+			return 0.0f;
+		}
+
+		return std::round(value * 256.0f) / 256.0f;
+	}
+
 	// The value semantics of the latch, so it can key the cache.  A memcmp would
 	// read the padding the members leave behind.
 	bool operator==(const sampler_state& a, const sampler_state& b);
@@ -116,6 +131,11 @@ namespace mtl
 	// once and reused.  The object is never released while the cache lives, because
 	// a Metal 4 command buffer holds no strong reference to what it binds
 	// (HLD-02 I7).
+	//
+	// C-29: the key is the full float LOD/bias and the table had no bound.  The
+	// device's sampler count is finite (~2048), past which newSamplerState returns
+	// nil and the unit silently reads nothing.  The cache is now an LRU capped well
+	// below that, and a nil build falls back to a default sampler.
 	class sampler_cache
 	{
 	public:
@@ -125,13 +145,24 @@ namespace mtl
 		MTL::SamplerState* get(const sampler_state& state);
 
 	private:
+		static constexpr usz max_samplers = 1024;
+
 		struct hasher
 		{
 			usz operator()(const sampler_state& state) const { return hash_sampler_state(state); }
 		};
 
+		struct entry
+		{
+			MTL::SamplerState* object = nullptr;
+			std::list<sampler_state>::iterator position;
+		};
+
 		MTL::Device* m_device = nullptr;
-		std::unordered_map<sampler_state, MTL::SamplerState*, hasher> m_cache;
+		MTL::SamplerState* m_fallback = nullptr;
+		bool m_failure_logged = false;
+		std::list<sampler_state> m_order;
+		std::unordered_map<sampler_state, entry, hasher> m_cache;
 	};
 }
 

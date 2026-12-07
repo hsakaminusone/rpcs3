@@ -32,6 +32,77 @@ namespace mtl
 	// FRAME_PRESENT_TIMEOUT, ten seconds (VKPresent.cpp:250).
 	static constexpr u32 recorder_feedback_timeout = 10;
 
+	// ST-5 A/B: the upload ring doubles under a heavy frame, and a 2x growth to
+	// the measured ~390 MB costs 16-64 ms of commit CPU when the new buffer is
+	// published.  A dev run can pre-size every slot's ring instead, which
+	// separates "growth is the stall" from the rest of the upload volume.  The
+	// setting is an environment variable because it is a measurement switch, not
+	// a shipping option; zero keeps the adaptive ring.
+	static u64 upload_ring_presize()
+	{
+		static const u64 value = []() -> u64
+		{
+			const char* env = std::getenv("MTL_UPLOAD_RING_PRESIZE_MB");
+
+			if (!env || !*env)
+			{
+				return 0;
+			}
+
+			const u64 mb = std::strtoull(env, nullptr, 10);
+			return utils::align<u64>(mb * 0x100000, 0x1000);
+		}();
+
+		return value;
+	}
+
+	// ST-3: a queue fault is not one condition.  An ignored queue fails every
+	// later commit in microseconds while a fresh queue works; a hang is one bad
+	// commit; a revoked/removed device or an allocation failure is final.  The
+	// top-level error code alone cannot tell a hang from an ignored queue: both
+	// arrive as a timeout, so the underlying error is read too.
+	enum class gpu_fault : u8 { none, hang, ignored, access_revoked, removed, oom, other };
+
+	static gpu_fault classify_gpu_fault(NS::Error* error, std::string& detail)
+	{
+		if (!error)
+		{
+			return gpu_fault::none;
+		}
+
+		const auto top = static_cast<MTL4::CommandQueueError>(error->code());
+
+		if (top == MTL4::CommandQueueErrorAccessRevoked) return gpu_fault::access_revoked;
+		if (top == MTL4::CommandQueueErrorDeviceRemoved) return gpu_fault::removed;
+		if (top == MTL4::CommandQueueErrorOutOfMemory) return gpu_fault::oom;
+
+		if (NS::Dictionary* info = error->userInfo())
+		{
+			if (auto* underlying = static_cast<NS::Error*>(info->object(NS::UnderlyingErrorKey)))
+			{
+				if (auto* text = underlying->localizedDescription())
+				{
+					detail = text->utf8String() ? text->utf8String() : "";
+				}
+
+				// macOS reports an ignored queue as underlying domain code 5 with
+				// "...SubmissionsIgnored", and a hang as "...Hang".  Match the text
+				// as well as the code so the classification survives a code change.
+				if (underlying->code() == 5 || detail.find("SubmissionsIgnored") != std::string::npos)
+				{
+					return gpu_fault::ignored;
+				}
+
+				if (detail.find("Hang") != std::string::npos)
+				{
+					return gpu_fault::hang;
+				}
+			}
+		}
+
+		return top == MTL4::CommandQueueErrorTimeout ? gpu_fault::hang : gpu_fault::other;
+	}
+
 #if MTL_DIAGNOSTICS
 	// TODO(excise): level 1; the wall clock the commit feedback is measured against.
 	// The level-1 feedback gauges need it, so it sits under the wider switch.
@@ -125,6 +196,21 @@ namespace mtl
 			{
 				rsx_log.error("Metal 4: the command-recorder ring could not be created");
 				return false;
+			}
+
+			// ST-5: the A/B ring.  A failed pre-size is not fatal; the ring then
+			// grows adaptively exactly as before.
+			if (const u64 presize = upload_ring_presize())
+			{
+				slot.upload_buffer = resources.new_buffer(presize, MTL::StorageModeShared);
+				if (slot.upload_buffer)
+				{
+					slot.upload_capacity = presize;
+				}
+				else
+				{
+					rsx_log.warning("Metal 4: the presized upload ring could not be created; using the adaptive ring");
+				}
 			}
 		}
 
@@ -2246,7 +2332,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.completion_value <= m_completion_event->signaledValue();
 	}
 
-	bool command_recorder::await_value(u64 value, const char* what, u32 timeout_seconds)
+	bool command_recorder::await_value(u64 value, const char* what, u32 timeout_seconds, u32 max_timeouts)
 	{
 		if (!value || !m_completion_event || m_completion_event->signaledValue() >= value)
 		{
@@ -2261,9 +2347,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return false;
 		}
 
-		// The wait is bounded, because a signal that never arrives must not stop
-		// the RSX thread.  The policy -- loss check, deadline, and the sliced
-		// event wait -- is the shared timeline's, so there is one place to
+		// The wait is bounded per slice, because a signal that never arrives must
+		// not stop the RSX thread.  The policy -- loss check, deadline, and the
+		// sliced event wait -- is the shared timeline's, so there is one place to
 		// reason about it and the same rules serve every caller.
 		// R7: the only place the RSX thread waits on the GPU, so the wait count and
 		// the time spent here are the submission cost a profile should show.
@@ -2279,30 +2365,65 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			[] { return std::chrono::steady_clock::now(); },
 		};
 
-		switch (wait_for_value(backend, value, timeout_seconds))
+		// G-1: a timeout is a late commit, not a dead device.  Keep waiting, report
+		// it as a long wait, and escalate the warning at 10, 30 and 60 seconds.
+		// Only the lost status ends the wait.
+		constexpr u32 escalation_seconds[] = { 10, 30, 60 };
+		u32 escalations = 0;
+		u32 timeouts = 0;
+
+		for (;;)
 		{
-		case wait_status::signaled:
+			switch (wait_for_value(backend, value, timeout_seconds))
+			{
+			case wait_status::signaled:
+				break;
+			case wait_status::lost:
+			{
+				// The present queue or the driver can declare the loss while this
+				// recorder is the one holding the scene work.  A dead timeline will
+				// never signal, so stop the doomed wait.  This is production behaviour,
+				// not diagnostics: a release build must not wait the full timeout for a
+				// value that can never arrive.
+				rsx_log.error("Metal 4: %s wait stopped at value %llu (event %llu): the device is lost",
+					what, static_cast<unsigned long long>(value),
+					static_cast<unsigned long long>(m_completion_event->signaledValue()));
+				// EXCISE-BEGIN fault-witness-wait-dump
+				dump_hang_witness(what);
+				// EXCISE-END fault-witness-wait-dump
+				return false;
+			}
+			case wait_status::timeout:
+			{
+				counters.long_waits.fetch_add(1, std::memory_order_relaxed);
+				++timeouts;
+
+				const f64 elapsed = std::chrono::duration<f64>(std::chrono::steady_clock::now() - wait_start).count();
+				const u32 limit = static_cast<u32>(std::min<f64>(elapsed, 3600.0));
+
+				while (escalations < std::size(escalation_seconds) && limit >= escalation_seconds[escalations])
+				{
+					rsx_log.warning("Metal 4: %s has waited %u s for completion value %llu (event %llu); still waiting",
+						what, escalation_seconds[escalations], static_cast<unsigned long long>(value),
+						static_cast<unsigned long long>(m_completion_event->signaledValue()));
+					++escalations;
+				}
+
+				if (max_timeouts && timeouts >= max_timeouts)
+				{
+					rsx_log.error("Metal 4: %s waited %u s for completion value %llu, the event is at %llu",
+						what, std::max<u32>(timeout_seconds, 1u) * timeouts, value, m_completion_event->signaledValue());
+					// EXCISE-BEGIN fault-witness-wait-timeout
+					dump_hang_witness(what);
+					// EXCISE-END fault-witness-wait-timeout
+					return false;
+				}
+
+				continue;
+			}
+			}
+
 			break;
-		case wait_status::lost:
-			// The present queue or the driver can declare the loss while this
-			// recorder is the one holding the scene work.  A dead timeline will
-			// never signal, so stop the doomed wait.  This is production behaviour,
-			// not diagnostics: a release build must not wait the full timeout for a
-			// value that can never arrive.
-			rsx_log.error("Metal 4: %s wait stopped at value %llu (event %llu): the device is lost",
-				what, static_cast<unsigned long long>(value),
-				static_cast<unsigned long long>(m_completion_event->signaledValue()));
-			// EXCISE-BEGIN fault-witness-wait-dump
-			dump_hang_witness(what);
-			// EXCISE-END fault-witness-wait-dump
-			return false;
-		case wait_status::timeout:
-			rsx_log.error("Metal 4: %s waited %u s for completion value %llu, the event is at %llu",
-				what, std::max<u32>(timeout_seconds, 1u), value, m_completion_event->signaledValue());
-			// EXCISE-BEGIN fault-witness-wait-timeout
-			dump_hang_witness(what);
-			// EXCISE-END fault-witness-wait-timeout
-			return false;
 		}
 
 		counters.wait_microseconds.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2332,6 +2453,18 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	command_recorder::~command_recorder()
 	{
+		// G-3: the loss branch of shutdown skips command_recorder::shutdown(), and a
+		// present feedback block can arrive seconds later.  Null the recorder under
+		// the same lock the handler takes, so a late block skips it instead of
+		// dereferencing freed memory.  A handler that is already running holds the
+		// lock, so this waits for it to finish, which is bounded by one callback.
+		if (m_feedback)
+		{
+			std::lock_guard lock(m_feedback->lock);
+			m_feedback->recorder = nullptr;
+			m_feedback.reset();
+		}
+
 		// EXCISE-BEGIN fault-witness-dtor-unregister
 		// A recorder that is destroyed outside shutdown (the device-lost path
 		// leaves the present side to its owner) must leave the peer registry, or
@@ -2351,6 +2484,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// Drain the ring before the objects go away (HLD-04 §2.4).  The wait is
 		// bounded: a commit whose signal never arrives must not hold the shutdown
 		// for ever, because the window close that owns this call would never return.
+		// G-1: unlike a renderer wait, this one may give up after the deadline.
 		u64 target = 0;
 
 		for (const frame_slot& slot : m_slots)
@@ -2358,7 +2492,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			target = std::max(target, slot.completion_value);
 		}
 
-		const bool idle = await_value(target, "shutdown");
+		const bool idle = await_value(target, "shutdown", 10, 1);
 
 		if (!idle)
 		{
@@ -2558,7 +2692,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// EXCISE-BEGIN fault-witness-begin-frame
 			dump_hang_witness("begin frame slot wait");
 			// EXCISE-END fault-witness-begin-frame
-			mark_device_lost("a frame slot did not complete");
+			mark_device_lost("a frame slot did not complete", 0, loss_source::cpu_timeout);
 			return false;
 		}
 
@@ -2657,16 +2791,94 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_queue->wait(event, value);
 	}
 
-	void command_recorder::mark_device_lost(const char* why, u64 waited_value)
+	void command_recorder::retain_pipeline(NS::Object* pipeline)
 	{
-		// S-6: a CPU wait can time out while the present queue, not the RSX queue,
-		// is the one that has not finished.  The frame-open wait is GPU-side and
-		// already orders the two timelines; declaring the device lost here turns a
-		// slow drawable into a permanent freeze.  Keep recording and let the next
-		// wait decide once the present fence has settled.
-		if (m_resources && !m_resources->external_fence_ready())
+		if (!pipeline)
 		{
-			rsx_log.warning("Metal 4: %s timed out while the present fence is pending; deferring the loss", why);
+			return;
+		}
+
+		frame_slot& slot = m_slots[m_slot];
+
+		if (slot.last_retained == pipeline)
+		{
+			return;
+		}
+
+		pipeline->retain();
+		slot.retained_pipelines.push_back(pipeline);
+		slot.last_retained = pipeline;
+	}
+
+	void command_recorder::advance_completion(u64 value)
+	{
+		if (!m_completion_event || !value)
+		{
+			return;
+		}
+
+		// The event is monotone and shared with the present queue's waits, so only
+		// a forward step is legal and only a dropped commit needs one.
+		if (m_completion_event->signaledValue() < value)
+		{
+			m_completion_event->setSignaledValue(value);
+		}
+	}
+
+	void command_recorder::adopt_queue(MTL4::CommandQueue* queue)
+	{
+		if (!queue || queue == m_queue)
+		{
+			return;
+		}
+
+		m_queue = queue;
+
+		// Every encoder and command buffer of this frame belongs to the old queue,
+		// which will never run them.  They are dropped rather than closed: a
+		// close would emit barriers and store plans into a submission that cannot
+		// happen.  The slot's command buffers stay allocated; the next begin_frame
+		// resets the allocator that owns them.
+		m_encoder = nullptr;
+		m_compute_encoder = nullptr;
+		m_pass_encoder = nullptr;
+		m_pending_next_pass = nullptr;
+		m_encoder_writes = MTL::StageAll;
+		m_encoder_used = 0;
+		m_carried_producers = 0;
+		m_copy_write_count = 0;
+		m_copy_read_count = 0;
+		m_copy_writes_overflow = false;
+		m_copy_reads_overflow = false;
+		m_debug_group_open = false;
+		m_pending_count = 0;
+		m_pass_graph.begin_segment();
+
+		for (frame_slot& slot : m_slots)
+		{
+			// The failed commit never ran and every older one is on the dead queue.
+			// Nothing in flight can still be referencing the slot's rings.
+			slot.completion_value = 0;
+			slot.buffer_index = 0;
+			slot.upload_offset = 0;
+			slot.upload_idle_frames = 0;
+			slot.labels.clear();
+		}
+
+		m_last_hang_ns.store(0, std::memory_order_relaxed);
+	}
+
+	void command_recorder::mark_device_lost(const char* why, u64 waited_value, loss_source source)
+	{
+		// G-1: a CPU wait that times out is a late commit, not a lost device.  A
+		// stuck drawable, a closed lid or a thermally throttled frame makes the
+		// present queue late; await_value() keeps waiting and reports the long
+		// wait.  Only Metal signals -- GPU feedback or the removal notification --
+		// may latch the loss.  ST-3's GPU feedback is authoritative and is still
+		// never deferred.
+		if (classify_loss(source, true, 0) == loss_action::wait)
+		{
+			rsx_log.warning("Metal 4: %s is late, not lost; the wait continues", why);
 			return;
 		}
 
@@ -2778,7 +2990,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			const u64 submitted_ns = recent.submitted_ns.load(std::memory_order_relaxed);
 			if (submitted_ns && now_ns >= submitted_ns && (now_ns - submitted_ns) >= limit_ns)
 			{
-				mark_device_lost("a submit did not complete within the probe watchdog");
+				mark_device_lost("a submit did not complete within the probe watchdog", 0, loss_source::watchdog);
 			}
 
 			return;
@@ -2809,9 +3021,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// boundary or a read-back.
 		if (slot.buffer_index >= max_slot_command_buffers)
 		{
+			// PF-1: this is a full slot drain, so it is a counter, not a hidden
+			// cost.  The cap is high enough that reaching it means the frame really
+			// did commit 64 times.
+			stats::get().pool_waits.fetch_add(1, std::memory_order_relaxed);
+
 			if (!await_value(slot.completion_value, "command buffer pool"))
 			{
-				mark_device_lost("a command-buffer pool reset did not complete");
+				mark_device_lost("a command-buffer pool reset did not complete", 0, loss_source::cpu_timeout);
 				return false;
 			}
 
@@ -2852,7 +3069,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (!slot_idle(slot) && !await_slot(slot, what))
 		{
-			mark_device_lost("a frame slot did not complete");
+			mark_device_lost("a frame slot did not complete", 0, loss_source::cpu_timeout);
 			return false;
 		}
 
@@ -2866,7 +3083,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// The slot is idle, so the old buffer can be released on the timeline.
 		slot.upload_high_water = std::max(slot.upload_high_water, slot.upload_offset);
 
-		if (++slot.upload_idle_frames >= 4 && slot.upload_buffer)
+		if (++slot.upload_idle_frames >= 4 && slot.upload_buffer && !upload_ring_presize())
 		{
 			constexpr u64 initial_capacity = 1u << 20;
 			const u64 target = utils::align<u64>(std::max<u64>(initial_capacity, slot.upload_high_water * 2), 0x1000);
@@ -2892,6 +3109,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		slot.transient_uploads.clear();
 		slot.upload_offset = 0;
+
+		// C-27: the slot's last commit has completed, so no command buffer it
+		// handed out can still name a retained pipeline.
+		for (NS::Object* pipeline : slot.retained_pipelines)
+		{
+			pipeline->release();
+		}
+
+		slot.retained_pipelines.clear();
+		slot.last_retained = nullptr;
 		slot.labels.clear();
 		slot.committed_label_count = 0;
 		// EXCISE-BEGIN fault-witness-summary-reset
@@ -2967,6 +3194,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (value)
 		{
+			stats::get().readback_commits.fetch_add(1, std::memory_order_relaxed);
 			// A read materialised the attachments that the copy reads, so a store
 			// elision from the segment that just ended cannot apply to the next
 			// one (A-5).  `flush_for_readback` applies the same rule after its
@@ -3041,7 +3269,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (!await_value(target, "read-back"))
 		{
-			mark_device_lost("a read-back commit did not complete");
+			mark_device_lost("a read-back commit did not complete", 0, loss_source::cpu_timeout);
 			return;
 		}
 
@@ -3282,6 +3510,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// A pass writes its attachments through the fragment/tile stages, and a
 		// vertex-stage image write is still a pass write (R3).
 		m_encoder_writes = MTL::StageVertex | MTL::StageFragment | MTL::StageTile;
+		m_encoder_used = 0;
 		// EXCISE-BEGIN encoder-provenance-open-pass
 		note_encoder_event(encoder_event::open_pass, encoder, __builtin_return_address(0));
 		// EXCISE-END encoder-provenance-open-pass
@@ -3491,6 +3720,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_compute_encoder = encoder;
 		stats::get().compute_encoders.fetch_add(1, std::memory_order_relaxed);
 		m_encoder_writes = MTL::StageBlit | MTL::StageDispatch;
+		// A compute encoder is opened to carry a copy or a dispatch, so its work is
+		// always present; this also means a carried producer reaches a real
+		// consumer instead of being dropped on it.
+		m_encoder_used = MTL::StageBlit | MTL::StageDispatch;
 
 		// A fresh encoder carries no reads or writes.
 		m_copy_write_count = 0;
@@ -3701,7 +3934,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 				if (!await_value(target, "label wait"))
 				{
-					mark_device_lost("a label commit did not complete");
+					mark_device_lost("a label commit did not complete", 0, loss_source::cpu_timeout);
 				}
 				else
 				{
@@ -3717,7 +3950,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 				if (!await_slot(slot, "label wait"))
 				{
-					mark_device_lost("a label commit did not complete");
+					mark_device_lost("a label commit did not complete", 0, loss_source::cpu_timeout);
 				}
 				else
 				{
@@ -3963,16 +4196,29 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// tile stage, so a stored attachment is ordered even when the producer was
 			// a render pass's tile flush (L202 question (a); KK does the same in
 			// end_encoder, kk_cmd_buffer.c:266).  A-5 names the producer: only the
-			// stages this encoder actually wrote.  P-8 names the consumer too: a
-			// render pass follows with vertex and fragment work, while a copy or
-			// dispatch follows with blit/dispatch.  StageAll on the consumer stopped
-			// the next pass's vertex work overlapping the current pass's fragment
-			// work for no ordering reason.
+			// stages this encoder actually wrote.
+			//
+			// C-1: the consumer can only be narrowed when the successor is known.
+			// A submit, readback, label commit or compute open sets no pending pass,
+			// and the render pass in the next command buffer or frame would then have
+			// no edge at all.  Unknown therefore takes the full backstop; a known
+			// render pass takes vertex, fragment and the tile load/store stage.
 			const MTL::Stages consumer_stages = next_is_render_pass
-				? (MTL::StageVertex | MTL::StageFragment)
-				: (MTL::StageBlit | MTL::StageDispatch);
+				? (MTL::StageVertex | MTL::StageFragment | MTL::StageTile)
+				: MTL::StageAll;
+			// C-5: Metal drops a barrier for a consumer stage with no work.  If this
+			// encoder recorded no draw or copy, carry its producer set (and anything
+			// already carried) to the next boundary.  The next consumer then sees an
+			// edge even when this encoder was an empty pass between two dispatches.
+			const MTL::Stages producers = m_encoder_writes | m_carried_producers;
 			emit_producer_barrier(m_encoder,
-				barrier_spec{ m_encoder_writes, consumer_stages, MTL4::VisibilityOptionDevice, true });
+				barrier_spec{ producers, consumer_stages, MTL4::VisibilityOptionDevice, true });
+
+			// A known render pass may be empty, so keep the set for its close.  A
+			// consumer with work, or an unknown successor (already covered by the
+			// full StageAll backstop), ends the carry.
+			m_carried_producers = (next_is_render_pass && !m_encoder_used) ? producers : 0;
+			m_encoder_used = 0;
 
 			if (m_debug_group_open)
 			{
@@ -4011,10 +4257,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// not written the record yet.  That is why a failed present commit appeared
 		// as "0 pending" and its wait target's work was never dumped.
 		const u64 completion = m_completion_sequence + 1;
+		// EXCISE-BEGIN fault-witness-wait-commit
 		const u64 wait_value = m_pending_wait_value.exchange(0, std::memory_order_relaxed);
 		auto* const wait_event = m_pending_wait_event.exchange(nullptr, std::memory_order_relaxed);
 		const u64 wait_signaled_issue = m_pending_wait_signaled.exchange(0, std::memory_order_relaxed);
 		const u64 wait_signaled_commit = wait_event ? wait_event->signaledValue() : 0;
+		// EXCISE-END fault-witness-wait-commit
 		// EXCISE-BEGIN fault-witness-drawable-wait
 		const u64 drawable = m_pending_drawable.exchange(0, std::memory_order_relaxed);
 		const u64 drawable_id = m_pending_drawable_id.exchange(0, std::memory_order_relaxed);
@@ -4058,10 +4306,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.buffer_heaviest_vp = 0;
 			slot.buffer_heaviest_fp = 0;
 			// EXCISE-END fault-witness-summary-commit
+			// EXCISE-BEGIN fault-witness-wait-commit
 			recent.wait_value.store(wait_value, std::memory_order_relaxed);
 			recent.wait_signaled_issue.store(wait_signaled_issue, std::memory_order_relaxed);
 			recent.wait_signaled_commit.store(wait_signaled_commit, std::memory_order_relaxed);
 			recent.wait_event.store(wait_event, std::memory_order_relaxed);
+			// EXCISE-END fault-witness-wait-commit
 			// EXCISE-BEGIN fault-witness-drawable-wait
 			recent.drawable.store(drawable, std::memory_order_relaxed);
 			recent.drawable_id.store(drawable_id, std::memory_order_relaxed);
@@ -4214,6 +4464,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			const char* message = (error->localizedDescription()) ? error->localizedDescription()->utf8String() : "no description";
 			const NS::Integer code = error->code();
 
+			// ST-3: classify the fault from the underlying error, not only the
+			// top-level timeout, and put the classification and the underlying text
+			// in the fatal line.  A GPU fault is never deferred.
+			std::string underlying_detail;
+			const gpu_fault fault = classify_gpu_fault(error, underlying_detail);
+			static constexpr const char* fault_names[] = { "none", "hang", "ignored", "revoked", "removed", "oom", "other" };
+			const char* fault_name = fault_names[static_cast<u32>(fault)];
+
 			// L3: a GPU error is a lost device, not a completed commit.  The
 			// completion counter must not advance, or the query gate would read a
 			// result the GPU never produced.  Metal's own text goes into the reason:
@@ -4232,6 +4490,19 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			reason += " reported a GPU error (code " + std::to_string(static_cast<long long>(code)) + "): ";
 			reason += message;
 
+			// ST-3: the classification and the underlying error, so an ignored
+			// queue is distinguishable from a hang in the fatal line.
+			reason += " [fault ";
+			reason += fault_name;
+			reason += "]";
+
+			if (!underlying_detail.empty())
+			{
+				reason += " [underlying: ";
+				reason += underlying_detail;
+				reason += "]";
+			}
+
 			// MTL4CommandQueueErrorTimeout is 1 (MTL4CommandQueue.h).  A timeout is
 			// not a bad resource: the commit ran past the system's GPU time limit,
 			// which on a present queue that waits on another queue means the waited
@@ -4241,16 +4512,21 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				reason += " [timeout: the GPU did not finish this commit within the system limit]";
 			}
 
+			u64 loss_wait_value = 0;
 			// EXCISE-BEGIN fault-witness-wait-target-report
 			// The exact wait this commit carried, and the waited event's progress
 			// when the wait was issued, when the commit was made, and when the error
 			// arrived.  The three values distinguish a stale wait from one that was
 			// still ahead at commit, which the old single "last wait" line could not.
-			u64 wait_value = m_last_wait_value.load(std::memory_order_relaxed);
+			//
+			// `loss_wait_value` is declared outside the range: the loss call
+			// below is production and still takes the value as its witness argument,
+			// which is zero in a release build.
+			loss_wait_value = m_last_wait_value.load(std::memory_order_relaxed);
 
 			if (recent)
 			{
-				wait_value = recent->wait_value.load(std::memory_order_relaxed);
+				loss_wait_value = recent->wait_value.load(std::memory_order_relaxed);
 				MTL::SharedEvent* const event = recent->wait_event.load(std::memory_order_relaxed);
 				const u64 issue = recent->wait_signaled_issue.load(std::memory_order_relaxed);
 				const u64 commit = recent->wait_signaled_commit.load(std::memory_order_relaxed);
@@ -4258,13 +4534,13 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 				reason += " [commit " + std::to_string(static_cast<unsigned long long>(completion));
 
-				if (wait_value)
+				if (loss_wait_value)
 				{
-					reason += " waited for " + std::to_string(static_cast<unsigned long long>(wait_value));
+					reason += " waited for " + std::to_string(static_cast<unsigned long long>(loss_wait_value));
 					reason += ", waited event issue/commit/now " + std::to_string(static_cast<unsigned long long>(issue));
 					reason += "/" + std::to_string(static_cast<unsigned long long>(commit));
 					reason += "/" + std::to_string(static_cast<unsigned long long>(now));
-					reason += (commit >= wait_value) ? " (already reached at commit)" : " (still ahead at commit)";
+					reason += (commit >= loss_wait_value) ? " (already reached at commit)" : " (still ahead at commit)";
 				}
 
 				// EXCISE-BEGIN fault-witness-drawable-wait
@@ -4313,10 +4589,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 				reason += "]";
 			}
-			else if (wait_value)
+			else if (loss_wait_value)
 			{
 				reason += " [no submit record for the failed commit; last cross-queue wait for value " +
-					std::to_string(static_cast<unsigned long long>(wait_value)) + "]";
+					std::to_string(static_cast<unsigned long long>(loss_wait_value)) + "]";
 			}
 			// EXCISE-END fault-witness-wait-target-report
 
@@ -4325,7 +4601,56 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// EXCISE-BEGIN fault-witness-dump
 			dump_fault_witness(index);
 			// EXCISE-END fault-witness-dump
-			mark_device_lost(reason.c_str(), wait_value);
+
+			// ST-3: the fault policy.  A hang kills one commit; a second hang inside
+			// the window is the driver's own escalation, and after two or three of
+			// them a queue rejects every commit in microseconds.  An ignored queue
+			// therefore has to be replaced, not the device.  A revoked or removed
+			// device, and an allocation failure, are final.  In every recoverable
+			// case the completion event is advanced past the dropped commit, because
+			// the dead queue never signals it and every waiter would block for ever.
+			bool latch = false;
+
+			switch (fault)
+			{
+			case gpu_fault::hang:
+			{
+				const u64 now_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+				const u64 previous = m_last_hang_ns.exchange(now_ns, std::memory_order_acq_rel);
+				constexpr u64 repeat_window_ns = 5'000'000'000ull;
+				const bool repeated = previous && now_ns > previous && (now_ns - previous) < repeat_window_ns;
+
+				advance_completion(completion);
+				m_queue_fault.store(repeated ? queue_fault::ignored : queue_fault::hang, std::memory_order_release);
+				rsx_log.error("%s", reason.c_str());
+				break;
+			}
+			case gpu_fault::ignored:
+				advance_completion(completion);
+				m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
+				rsx_log.error("%s", reason.c_str());
+				break;
+			case gpu_fault::access_revoked:
+			case gpu_fault::removed:
+			case gpu_fault::oom:
+				rsx_log.error("%s", reason.c_str());
+				latch = true;
+				break;
+			default:
+				// An unclassified error is still a dropped commit and still leaves a
+				// waiter behind, so it takes the recoverable path.
+				advance_completion(completion);
+				m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
+				rsx_log.error("%s", reason.c_str());
+				break;
+			}
+
+			if (latch)
+			{
+				mark_device_lost(reason.c_str(), loss_wait_value, loss_source::gpu_feedback);
+			}
+
 			return;
 		}
 

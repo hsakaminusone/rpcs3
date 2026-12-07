@@ -82,6 +82,10 @@ namespace mtl
 		: VertexProgramDecompiler(prog)
 		, m_shader(shader)
 	{
+		// ST-7: bound the generated branch loop for every Metal program.  The
+		// shared decompiler keeps upstream's unbounded `while (true)` unless a
+		// backend asks for the bound.
+		properties.bounded_branch_loop = true;
 	}
 
 	std::string MTLVertexDecompilerThread::getFloatTypeName(usz elementCount)

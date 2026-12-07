@@ -144,4 +144,22 @@ TEST(MTLDeviceLifecycle, ConcurrentLossHasOneWinner)
 	EXPECT_EQ(lifecycle.get(), mtl::device_state::lost);
 }
 
+TEST(MTLDeviceLifecycle, FeedbackIsNeverDeferred)
+{
+	// ST-1: a GPU error is authoritative even while the present fence is pending.
+	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::gpu_feedback, false, 0), mtl::loss_action::latch);
+	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::gpu_feedback, true, 0), mtl::loss_action::latch);
+	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::device_removed, false, 0), mtl::loss_action::latch);
+	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::watchdog, false, 0), mtl::loss_action::latch);
+}
+
+TEST(MTLDeviceLifecycle, CpuTimeoutIsNeverALoss)
+{
+	// G-1: a CPU wait that times out is a late commit, not a dead device.  The
+	// renderer keeps waiting whatever the present fence is doing.
+	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::cpu_timeout, false, 0), mtl::loss_action::wait);
+	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::cpu_timeout, false, 1), mtl::loss_action::wait);
+	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::cpu_timeout, true, 0), mtl::loss_action::wait);
+}
+
 #endif // RSX_ENABLE_METAL4

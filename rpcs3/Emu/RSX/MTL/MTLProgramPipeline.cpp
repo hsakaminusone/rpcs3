@@ -628,6 +628,7 @@ namespace mtl
 		// A link is background work and competes with the emulated PPU/SPU threads
 		// for the few performance cores, so it runs at utility QoS rather than the
 		// thread's inherited interactive class.
+		pthread_setname_np("Metal Link");
 		pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #endif
 

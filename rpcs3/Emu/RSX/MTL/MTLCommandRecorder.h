@@ -63,11 +63,12 @@ namespace mtl
 	struct frame_slot
 	{
 		MTL4::CommandAllocator* allocator = nullptr;
-		// A1: the pool is bounded by `max_slot_command_buffers`.  A title that
+		// A1/PF-1: the pool is bounded by `max_slot_command_buffers`.  A title that
 		// commits more than that in one frame awaits its own completion and resets
-		// the allocator, rather than growing an unbounded pool; a frame that reaches
-		// the cap is already deep enough that the wait is the cheaper failure mode
-		// (N26).
+		// the allocator, rather than growing an unbounded pool.  PF-1 raised the cap
+		// from 16 to 64 because the pool's wait drains the newest buffer and thus
+		// the whole slot; with speculative read-backs no longer committing and
+		// hints coalescing, a frame that still reaches 64 is pathological (N26).
 		std::vector<MTL4::CommandBuffer*> buffers;
 		// The object the next buffer uses.  Every entry below it has been
 		// allocated at least once; a reset reuses them from zero.
@@ -116,6 +117,14 @@ namespace mtl
 		// A single upload larger than the ring cap lives here until the slot is
 		// recycled; it is not allowed to grow the ring without bound.
 		std::vector<MTL::Buffer*> transient_uploads;
+		// C-27: an MTL4 encoder does not retain the pipeline state it is set to.
+		// The program cache and the interpreter cache may evict or replace a
+		// pipeline while the frame's command buffers are still recorded, so the
+		// slot holds its own reference to every pipeline a draw binds until the
+		// slot's last commit has completed.  `last_retained` deduplicates the
+		// common case of consecutive draws sharing one pipeline.
+		std::vector<NS::Object*> retained_pipelines;
+		NS::Object* last_retained = nullptr;
 		// True when the slot's command buffer has been begun since its last end.
 		bool buffer_open = false;
 		// The number of label addresses in `labels` that belong to a command
@@ -175,6 +184,23 @@ namespace mtl
 		{
 			return m_device_lost || (m_lost && m_lost->load(std::memory_order_acquire));
 		}
+
+		// ST-3: a GPU fault the queue can survive.  A hang kills one commit; an
+		// ignored queue fails every later commit in microseconds.  Neither is a
+		// lost device: the renderer recreates the queue and keeps playing.  The
+		// fault is raised from the feedback thread and consumed on the RSX thread,
+		// which owns the queue and the surface cache.
+		enum class queue_fault : u8 { none, hang, ignored };
+
+		queue_fault take_queue_fault()
+		{
+			return m_queue_fault.exchange(queue_fault::none, std::memory_order_acq_rel);
+		}
+
+		// Swap in a fresh queue and drop everything recorded against the old one.
+		// The caller has already advanced the completion timeline past the failed
+		// commit, so no waiter is blocked on work the dead queue will never run.
+		void adopt_queue(MTL4::CommandQueue* queue);
 
 		// Wait for the slot to come back from the GPU, recycle its frame resources,
 		// then open the slot's command buffer (HLD-04 §3.2).  Returns false when the
@@ -540,6 +566,16 @@ namespace mtl
 		// at the frame boundary).
 		u32 table_generation() const { return m_table_generation; }
 
+		// C-5: the render encoder received at least one draw.  The boundary
+		// barrier for an encoder with no work is dropped by Metal, so its producer
+		// stages must travel to the next consumer instead.
+		void note_render_work() { m_encoder_used |= MTL::StageVertex | MTL::StageFragment; }
+
+		// C-27: keep a bound pipeline state alive until this slot's commits have
+		// completed.  The recorder owns the reference, so a cache eviction cannot
+		// free an object a recorded draw still names.
+		void retain_pipeline(NS::Object* pipeline);
+
 		MTL4::ArgumentTable* vertex_table() const { return m_slots[m_slot].vertex_table; }
 		MTL4::ArgumentTable* fragment_table() const { return m_slots[m_slot].fragment_table; }
 		MTL4::ArgumentTable* interpreter_vertex_table() const { return m_slots[m_slot].interpreter_vertex_table; }
@@ -586,7 +622,7 @@ namespace mtl
 		// already far past a normal frame (a mid-frame commit exists for a label
 		// acquire or a read-back), so the cap bounds a pathological title without
 		// making a normal one wait.
-		static constexpr u32 max_slot_command_buffers = 16;
+		static constexpr u32 max_slot_command_buffers = 64;
 
 		void release_slot(frame_slot& slot);
 		// L32: a resolve parameter block, either from the slot's region or, when the
@@ -611,7 +647,11 @@ namespace mtl
 		// The feedback handler is not on this path: the event is the GPU's own
 		// signal, and a condition variable would add a lock and a wake-up to a
 		// check that is almost always already true.
-		bool await_value(u64 value, const char* what, u32 timeout_seconds = 10);
+		//
+		// G-1: a CPU timeout is not a loss, so the wait keeps going and reports the
+		// long wait.  `max_timeouts` bounds it where teardown must return (zero
+		// means wait until the value is signalled or the lifecycle reports a loss).
+		bool await_value(u64 value, const char* what, u32 timeout_seconds = 10, u32 max_timeouts = 0);
 		bool await_slot(const frame_slot& slot, const char* what);
 
 		// Begin the slot's next command buffer.  This normally never waits: the
@@ -631,7 +671,10 @@ namespace mtl
 		// Latch device loss.  Recording stops; nothing in flight is freed.
 		// `waited_value` is the cross-queue value the failing commit waited on,
 		// when the reporter knows it, so the peer dump prints that commit's work.
-		void mark_device_lost(const char* why, u64 waited_value = 0);
+		// A CPU timeout while the present fence is pending may be a slow drawable
+		// rather than a fault, so it is deferred once; GPU feedback is
+		// authoritative and is never deferred (ST-1).
+		void mark_device_lost(const char* why, u64 waited_value, loss_source source);
 
 		// EXCISE-BEGIN submit-watchdog-decl
 		// Report a submit that has not completed within the probe watchdog.  This
@@ -757,6 +800,20 @@ namespace mtl
 		// advances it, and the feedback/loss path reads it from another thread, so
 		// it is atomic like the submit ring beside it.
 		std::atomic<u64> m_completion_sequence{0};
+
+		// ST-3: the fault the feedback thread classified, and the instant of the
+		// previous hang.  A queue that hangs twice inside the window is treated as
+		// ignored, because the driver's own escalation is what makes a hung queue
+		// reject everything (measured: after two to three hangs a queue commits in
+		// microseconds and runs nothing).
+		std::atomic<queue_fault> m_queue_fault{queue_fault::none};
+		std::atomic<u64> m_last_hang_ns{0};
+
+		// Advance the completion event past a commit the GPU dropped, so a waiter
+		// on that value is released instead of waiting for ever.  Called from the
+		// feedback thread; the event is monotone, so a larger value is the only
+		// write it accepts.
+		void advance_completion(u64 value);
 
 		// The last submits, kept so a lost device can name them.  A trace line per
 		// submit is capped per call site, so a long run silences exactly the
@@ -928,6 +985,12 @@ namespace mtl
 		// side is the stages this encoder wrote, and the consumer side stays
 		// StageAll; A-5 deleted the all-stages A/B switch.
 		MTL::Stages m_encoder_writes = MTL::StageAll;
+		// C-5: the stages this encoder actually received work for.  A render pass
+		// with no draw, or a compute encoder that only carried a barrier, has no
+		// work for its declared stages, and Metal then drops the boundary barrier
+		// for those stages.  The producer set is carried to the next real consumer.
+		MTL::Stages m_encoder_used = 0;
+		MTL::Stages m_carried_producers = 0;
 
 		// MR1: the copy write set of the open compute encoder (open_copy_encoder).
 		static constexpr usz copy_write_capacity = 64;

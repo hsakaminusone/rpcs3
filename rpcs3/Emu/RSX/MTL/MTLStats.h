@@ -21,7 +21,23 @@ namespace mtl
 		std::atomic<u64> render_encoders{0};
 		std::atomic<u64> compute_encoders{0};
 		std::atomic<u64> commits{0};
+		// PF-1: where the commits came from.  A pool wait means the slot hit the
+		// command-buffer cap mid-frame; a readback commit splits the frame for a
+		// copy a guest read waits on; a hint commit is the deadline-coalesced
+		// request a ZCULL sync raises.
+		std::atomic<u64> pool_waits{0};
+		std::atomic<u64> readback_commits{0};
+		std::atomic<u64> hint_commits{0};
+		// ST-8: guest faults serviced by the deferred path (the fault could not
+		// flush on the faulting thread) and texture read-backs a guest read
+		// waited on.  A read-back count that grows without a new target means the
+		// same section is being re-read every frame.
+		std::atomic<u64> deferred_faults{0};
+		std::atomic<u64> readbacks{0};
 		std::atomic<u64> gpu_waits{0};
+		// G-1: a bounded wait slice expired while the timeline could still advance.
+		// A growing count is a slow GPU or a stuck drawable, not a lost device.
+		std::atomic<u64> long_waits{0};
 		std::atomic<u64> wait_microseconds{0};
 		std::atomic<u64> pass_restarts{0};
 		std::atomic<u64> draws_skipped{0};
@@ -49,9 +65,11 @@ namespace mtl
 		void reset()
 		{
 			for (std::atomic<u64>* counter : {&render_encoders, &compute_encoders, &commits, &gpu_waits,
+					 &long_waits,
 					 &wait_microseconds, &pass_restarts, &draws_skipped, &ring_drops, &draws_skipped_compiling,
 					 &interpreter_draws, &interpreter_refusals, &latched_failures, &upload_bytes, &readback_bytes,
-					 &memory_pressure_events, &section_evictions, &surfaces_freed, &guest_import_evictions})
+					 &memory_pressure_events, &section_evictions, &surfaces_freed, &guest_import_evictions,
+					 &pool_waits, &readback_commits, &hint_commits, &deferred_faults, &readbacks})
 			{
 				counter->store(0, std::memory_order_relaxed);
 			}

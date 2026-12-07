@@ -85,6 +85,11 @@ namespace mtl
 		// needs the same set attached, or its commits can see evicted heaps.
 		void attach(MTL4::CommandQueue* queue);
 
+		// ST-3: a replaced queue inherits the set, so the heaps that were resident
+		// on the old queue stay resident on the new one.  The dead queue is detached
+		// first: it will never submit again, and a set attached to it is a leak.
+		void replace_queue(MTL4::CommandQueue* old_queue, MTL4::CommandQueue* new_queue);
+
 		void make_persistent(MTL::Allocation* allocation);
 		// Publish what make_persistent added since the last commit.  The additions
 		// are batched, and the flush runs before a command buffer is committed, so
@@ -107,6 +112,10 @@ namespace mtl
 		// owner can be released before the removal reaches it.
 		std::vector<MTL::Allocation*> m_removals;
 		bool m_dirty = false;
+		// G-13: a set that was committed but never requested leaves its heaps out
+		// of residency until something else requests it.  Request after each commit
+		// that added allocations.
+		bool m_request_pending = false;
 	};
 
 	class resource_manager;
@@ -130,6 +139,12 @@ namespace mtl
 
 		// Attach this manager's residency set to another queue (N40).
 		void attach_residency(MTL4::CommandQueue* queue);
+
+		// ST-3: move the persistent residency set onto a replacement queue.
+		void replace_residency_queue(MTL4::CommandQueue* old_queue, MTL4::CommandQueue* new_queue)
+		{
+			m_residency.replace_queue(old_queue, new_queue);
+		}
 
 		MTL::Buffer* new_buffer(u64 length, MTL::StorageMode storage);
 		MTL::Texture* new_texture(MTL::TextureDescriptor* descriptor, MTL::StorageMode storage);
@@ -205,7 +220,7 @@ namespace mtl
 		u64 open_commit_value() const { return m_open_commit_value; }
 		bool rsx_complete(u64 value) const;
 		bool present_complete(u64 value) const;
-		u64 present_value() const { return m_external_value.load(std::memory_order_acquire); }
+		u64 present_value() const { return load_external_fence().value; }
 
 		// Deferred release (HLD-02 I7).  A Metal 4 command buffer holds no strong
 		// reference, so an object must survive until every commit that can reference
@@ -251,8 +266,7 @@ namespace mtl
 		// collect must not read it (A-3).
 		void clear_external_fence()
 		{
-			m_external_event.store(nullptr, std::memory_order_release);
-			m_external_value.store(0, std::memory_order_release);
+			store_external_fence(nullptr, 0);
 		}
 
 		// Release every queued object whose stamp the completion timeline has
@@ -263,11 +277,24 @@ namespace mtl
 		void garbage_collect();
 
 	private:
-		// F-6's external fence.  The counters are read by the present thread's
-		// commit callback, so they are atomic; the event itself outlives both.
+		// F-6's external fence.  C-20: the event and its value are one tuple.  Storing
+		// them as two atomics let a reader pair the new event with the old value,
+		// which can report a fence reached before the composition has finished.  A
+		// seqlock keeps the pair consistent: the odd sequence marks a write in
+		// progress and the reader retries on a changed sequence.
+		struct external_fence
+		{
+			MTL::SharedEvent* event = nullptr;
+			u64 value = 0;
+		};
+
+		external_fence load_external_fence() const;
+		void store_external_fence(MTL::SharedEvent* event, u64 value);
+
 		std::atomic<u32> m_external_holds{0};
-		std::atomic<MTL::SharedEvent*> m_external_event{nullptr};
-		std::atomic<u64> m_external_value{0};
+		std::atomic<u32> m_external_sequence{0};
+		MTL::SharedEvent* m_external_event = nullptr;
+		u64 m_external_value = 0;
 
 		// The heap span of one allocation, so a release returns it to its pool.  The
 		// block index is the pool's own list entry, which outlives the allocation.

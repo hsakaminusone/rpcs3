@@ -74,7 +74,7 @@ namespace mtl
 	// layer that cannot carry a display link falls back to nextDrawable on the same
 	// thread, so acquisition still works without the display's pacing.
 	void metal_display_link_run(void* layer, void (*deliver)(void* ctx, void* drawable), void* ctx,
-		std::atomic<bool>* stop);
+		std::atomic<bool>* stop, double guest_hz);
 
 	// TODO(excise): temporary diagnostic declaration; remove with the MTL diagnostics.
 	// The layer-state walk of one acquire stall.  It runs at level 4.

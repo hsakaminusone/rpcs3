@@ -55,7 +55,12 @@ namespace mtl
 		// A live query's counter is its 64-bit visibility word; the low 32 bits are
 		// the count.  Zero when the query has no counter, which makes the caller
 		// fall back to the all-ones word and keep the region enabled.
-		MTL::GPUAddress predicate_address(const rsx::reports::occlusion_query_info* query) const;
+		MTL::GPUAddress predicate_address(const rsx::reports::occlusion_query_info* query);
+
+		// C-4: true when the query's counter has not been resolved to guest-visible
+		// memory yet.  A draw in the same pass would read its zeroed word and cull
+		// itself, so the caller binds the all-ones word instead.
+		bool predicate_pending(const rsx::reports::occlusion_query_info* query) const;
 
 		// The all-ones word bound when no conditional region is active, so every
 		// vertex shader can declare the predicate slot unconditionally.
@@ -87,6 +92,9 @@ namespace mtl
 			// stopped counting.  The gate passes when the timeline reaches it, with
 			// no feedback round trip (N25).
 			u64 end_value = 0;
+			// C-4: the last commit that could read this counter as a conditional
+			// predicate.  Reuse must wait for the later of the two gates.
+			u64 last_predicate_value = 0;
 			bool owned = false;
 			bool counted = false;
 			bool gated = false;

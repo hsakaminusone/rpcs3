@@ -144,6 +144,12 @@ namespace mtl
 			m_buffer = next;
 			m_view = next_view;
 			m_capacity = reservation.capacity;
+
+			// C-3: the vertex cache stores ring offsets, and every offset into the
+			// replaced buffer is meaningless in the new one.  The generation is what
+			// purges it; without this bump a grow mid-frame handed the draw stale
+			// offsets into the reallocated ring.
+			++m_generation;
 		}
 
 		m_count = reservation.end;

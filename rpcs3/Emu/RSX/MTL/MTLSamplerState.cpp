@@ -403,7 +403,7 @@ namespace mtl
 
 	bool operator==(const sampler_state& a, const sampler_state& b)
 	{
-		return a.wrap_s == b.wrap_s && a.wrap_t == b.wrap_t && a.wrap_r == b.wrap_r && a.min_filter == b.min_filter && a.mag_filter == b.mag_filter && a.min_lod == b.min_lod && a.max_lod == b.max_lod && a.lod_bias == b.lod_bias && a.max_aniso == b.max_aniso && a.unnormalized_coords == b.unnormalized_coords && a.border_color == b.border_color && a.border_axis_mask == b.border_axis_mask && a.depth_compare == b.depth_compare && a.compare == b.compare && a.force_nearest == b.force_nearest;
+		return a.wrap_s == b.wrap_s && a.wrap_t == b.wrap_t && a.wrap_r == b.wrap_r && a.min_filter == b.min_filter && a.mag_filter == b.mag_filter && sampler_key_lod(a.min_lod) == sampler_key_lod(b.min_lod) && sampler_key_lod(a.max_lod) == sampler_key_lod(b.max_lod) && sampler_key_lod(a.lod_bias) == sampler_key_lod(b.lod_bias) && a.max_aniso == b.max_aniso && a.unnormalized_coords == b.unnormalized_coords && a.border_color == b.border_color && a.border_axis_mask == b.border_axis_mask && a.depth_compare == b.depth_compare && a.compare == b.compare && a.force_nearest == b.force_nearest;
 	}
 
 	u64 hash_sampler_state(const sampler_state& state)
@@ -424,19 +424,27 @@ namespace mtl
 		hash = rpcs3::hash64(hash, static_cast<u8>(state.force_nearest));
 		hash = rpcs3::hash64(hash, static_cast<u8>(state.unnormalized_coords));
 		hash = rpcs3::hash64(hash, state.max_aniso);
-		hash = rpcs3::hash64(hash, std::bit_cast<u32>(state.min_lod));
-		hash = rpcs3::hash64(hash, std::bit_cast<u32>(state.max_lod));
-		return rpcs3::hash64(hash, std::bit_cast<u32>(state.lod_bias));
+		hash = rpcs3::hash64(hash, std::bit_cast<u32>(sampler_key_lod(state.min_lod)));
+		hash = rpcs3::hash64(hash, std::bit_cast<u32>(sampler_key_lod(state.max_lod)));
+		return rpcs3::hash64(hash, std::bit_cast<u32>(sampler_key_lod(state.lod_bias)));
 	}
 
 	void sampler_cache::shutdown()
 	{
-		for (const auto& [key, object] : m_cache)
+		for (const auto& [key, value] : m_cache)
 		{
-			object->release();
+			value.object->release();
 		}
 
 		m_cache.clear();
+		m_order.clear();
+
+		if (m_fallback)
+		{
+			m_fallback->release();
+			m_fallback = nullptr;
+		}
+
 		m_device = nullptr;
 	}
 
@@ -445,15 +453,54 @@ namespace mtl
 		const auto found = m_cache.find(state);
 		if (found != m_cache.end())
 		{
-			return found->second;
+			// C-29: promote to most-recently-used.
+			m_order.splice(m_order.begin(), m_order, found->second.position);
+			return found->second.object;
 		}
 
-		MTL::SamplerState* object = create_sampler_state(m_device, state);
-		if (object)
+		MTL::SamplerState* object = nullptr;
+
+		if (m_cache.size() >= max_samplers)
 		{
-			m_cache.emplace(state, object);
+			// C-29: evict the least-recently-used object.  The cache is capped below
+			// the device's sampler limit, so a nil build below only happens for a
+			// genuinely impossible state.
+			const sampler_state& victim = m_order.back();
+			const auto victim_it = m_cache.find(victim);
+
+			if (victim_it != m_cache.end())
+			{
+				victim_it->second.object->release();
+				m_cache.erase(victim_it);
+			}
+
+			m_order.pop_back();
 		}
 
+		object = create_sampler_state(m_device, state);
+
+		if (!object)
+		{
+			// C-29: a nil sampler binds an empty unit.  Build one default sampler and
+			// keep serving it, so the unit reads as clamp-to-edge nearest instead of
+			// reading nothing.
+			if (!m_failure_logged)
+			{
+				rsx_log.error("Metal 4: a sampler could not be created; using the fallback sampler");
+				m_failure_logged = true;
+			}
+
+			if (!m_fallback)
+			{
+				sampler_state fallback;
+				m_fallback = create_sampler_state(m_device, fallback);
+			}
+
+			return m_fallback;
+		}
+
+		m_order.push_front(state);
+		m_cache.emplace(state, entry{ object, m_order.begin() });
 		return object;
 	}
 }

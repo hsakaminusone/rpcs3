@@ -258,13 +258,35 @@ namespace mtl
 			// compatible, which an arbitrary pair is not.  The bytes go through a
 			// buffer instead, which is a plain memory copy on both sides.
 			const u32 row_pitch = utils::align<u32>(convert_width * pixel_size, 256);
-			MTL::Buffer* staging = resources.resources.new_buffer(
-				static_cast<u64>(row_pitch) * convert_height, MTL::StorageModeShared);
+			const u64 staging_bytes = static_cast<u64>(row_pitch) * convert_height;
+			const u8 staging_eye = eye < m_flip_staging.size() ? eye : 0;
 
-			if (!staging)
+			if (!m_flip_staging[staging_eye] || m_flip_staging_capacity[staging_eye] < staging_bytes)
 			{
-				return;
+				// PF-15: the conversion runs every flip, so the staging buffer is
+				// owned by the renderer and grows in place instead of being allocated
+				// and returned every frame.  The RSX queue is serialized, so the next
+				// flip's copy cannot overtake this one's read.
+				if (MTL::Buffer* previous = m_flip_staging[staging_eye])
+				{
+					resources.resources.defer_release(previous);
+					m_flip_staging[staging_eye] = nullptr;
+					m_flip_staging_capacity[staging_eye] = 0;
+				}
+
+				MTL::Buffer* buffer = resources.resources.new_buffer(staging_bytes, MTL::StorageModeShared);
+
+				if (!buffer)
+				{
+					return;
+				}
+
+				resources.resources.make_persistent(buffer);
+				m_flip_staging[staging_eye] = buffer;
+				m_flip_staging_capacity[staging_eye] = staging_bytes;
 			}
+
+			MTL::Buffer* staging = m_flip_staging[staging_eye];
 
 			MTL4::ComputeCommandEncoder* encoder = resources.recorder.open_compute();
 
@@ -293,7 +315,6 @@ namespace mtl
 				convert, 0, 0, MTL::Origin::Make(0, 0, 0));
 
 			resources.recorder.close_encoder();
-			resources.resources.defer_release(staging);
 
 			tex = convert;
 		};
@@ -1445,7 +1466,9 @@ namespace mtl
 				mtl::stats& counters = mtl::stats::get();
 				rsx_log.notice("Metal 4 stats: renders %llu, computes %llu, commits %llu, waits %llu (%llu us), restarts %llu, "
 							   "ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B, readback %llu B, "
-							   "pressure %llu evictions %llu, freed surfaces %llu, allocated %llu B",
+							   "pressure %llu evictions %llu, freed surfaces %llu, allocated %llu B, "
+							   "pool waits %llu, readback commits %llu, hint commits %llu, "
+							   "deferred faults %llu, readbacks %llu",
 					static_cast<unsigned long long>(counters.render_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.compute_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.commits.load(std::memory_order_relaxed)),
@@ -1462,7 +1485,12 @@ namespace mtl
 					static_cast<unsigned long long>(counters.memory_pressure_events.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.section_evictions.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.surfaces_freed.load(std::memory_order_relaxed)),
-					static_cast<unsigned long long>(m_device->dev()->currentAllocatedSize()));
+					static_cast<unsigned long long>(m_device->dev()->currentAllocatedSize()),
+					static_cast<unsigned long long>(counters.pool_waits.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.readback_commits.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.hint_commits.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.deferred_faults.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.readbacks.load(std::memory_order_relaxed)));
 			}
 		}
 

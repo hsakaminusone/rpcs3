@@ -554,6 +554,17 @@ namespace mtl
 		// The census keys against the frame the draws of this frame land in.
 		probe::census_note_frame(diagnostic_frame_index);
 
+		// ST-8: the fault census is only useful as a rate, so it prints on the
+		// probe's 300-frame cadence as well as when a capture window closes.  The
+		// print itself is level-5 gated, so a normal diagnostic run stays quiet.
+		if (diagnostic_frame_index % MTL_PROBE_INTERVAL == 0)
+		{
+			char reason[96];
+			std::snprintf(reason, sizeof(reason), "periodic window at frame %llu",
+				static_cast<unsigned long long>(diagnostic_frame_index));
+			probe::census_print(reason);
+		}
+
 		// A finished window disarms.  The limit is per run and the gap is
 		// between windows, so a window that stayed armed would spend the whole
 		// run's five windows on the first scene it met (the title screen or the
@@ -1278,8 +1289,27 @@ u32 diagnostic_sampled_count = 0;
 			return false;
 		}
 
+		// ST-1: if begin_frame failed to recycle the slot (a lost device or a
+		// present fence that never settled) the frame was never opened, and a
+		// draw must not encode into command buffers that were not reset.
+		if (!m_frame_open)
+		{
+			return false;
+		}
+
 		frame_resources& frame = *m_frame_resources;
 		auto& draw_call = m_ctx->register_state->current_draw_clause;
+
+		// C-2: a draw that can write depth invalidates the depth-input mirror.
+		// The shared write serial only bumps once per framebuffer bind, so it
+		// cannot serve as a depth generation.  Bump per depth-writing draw.
+		if (m_ctx->draw_state.depth_stencil.depth_write_enabled)
+		{
+			if (mtl::surface* depth = frame.attachments.depth())
+			{
+				depth->note_depth_write();
+			}
+		}
 
 		// end_draw owns the draw clause's state machine for this frame: every
 		// range-relative query below (the F6 pre-invalidation, the probe
@@ -1762,11 +1792,6 @@ u32 diagnostic_sampled_count = 0;
 			shadermode == shader_mode::async_with_interpreter;
 		const bool interpreter_only = shadermode == shader_mode::interpreter_only;
 
-		// A-1: how long a covered miss waits for its interpreter link.  The link is
-		// a device-side compile of a library that is already built, so a healthy
-		// one returns in well under this; the bound is one frame, so a link that
-		// is not ready skips the draw instead of stalling the FIFO (P-4).
-		constexpr std::chrono::milliseconds interpreter_link_wait_ms{ 16 };
 
 		interpreter_request interpreted_request;
 		std::shared_ptr<const interpreter_pipeline> interpreted;
@@ -1897,39 +1922,18 @@ u32 diagnostic_sampled_count = 0;
 			}
 		}
 
-		// A-1: the interpreter is the fallback for every miss, so a link that is
-		// still in flight is waited for instead of the draw being dropped.  The
-		// link compiles a library that is already built on the device, so the wait
-		// is milliseconds, and only the first draw that needs a variant pays it.
-		// The yielded frame this replaces dropped the whole clause's geometry.
-		if (!interpreter_only && interpreter_enabled && interpreter_requested &&
-			interpreter_state == interpreter_status::pending && !(program && program->state))
-		{
-			// TODO(excise): level 2; a covered miss that had to wait for its link.
-			MTL_PROBE_LATCH(2, "interpreter/waited for link");
-
-			interpreter_state = frame.interpreter.wait(interpreted_request, interpreter_properties,
-				interpreted, std::chrono::milliseconds(interpreter_link_wait_ms));
-		}
-
+		// PF-3: the RSX thread never waits for an interpreter link.  A link that is
+		// still in flight leaves `interpreted` null, and the miss is covered by the
+		// asynchronous real compile that the cache miss already queued: the draw is
+		// skipped for this frame and drawn once the link publishes.  The 16 ms
+		// bound this replaces still stalled the FIFO reader at spawn, when every
+		// draw of a heavy frame is a first-use miss.
 		if (interpreter_only && !(program && program->state) && interpreter_state != interpreter_status::ready)
 		{
-			// LLD §10.4: interpreter-only keeps the no-skip guarantee.  B-9: the
-			// prebuild (M-20) has already compiled the variant, so a pending link
-			// here is a miss the 16 ms bound covers; the old 2 s wait stalled the
-			// RSX thread for every first-use miss.  A request that is still pending
-			// after the bound falls through to the synchronous build, as a refusal
-			// does, rather than dropping the draw.
-			if (interpreter_requested && interpreter_state == interpreter_status::pending)
-			{
-				interpreter_state = frame.interpreter.wait(interpreted_request, interpreter_properties,
-					interpreted, interpreter_link_wait_ms);
-			}
-
-			if (interpreter_state != interpreter_status::ready)
-			{
-				build_real(false);
-			}
+			// LLD §10.4: interpreter-only has no real pipeline to fall back to, so it
+			// keeps its no-skip guarantee with the one synchronous build the mode
+			// exists to avoid in the other modes.
+			build_real(false);
 		}
 
 		// P-4: a program the interpreter refused must not be compiled on the RSX
@@ -2198,10 +2202,13 @@ u32 diagnostic_sampled_count = 0;
 			m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled) && frame.attachments.has_depth())
 		{
 			const MTL::ResourceID mirror = frame.attachments.depth()->mirror_depth(frame.recorder);
-			MTL::SamplerState* sampler = frame.samplers.get(stencil_mirror_sampler());
-			if (sampler && mirror._impl)
+			// C-8: the read is a `texelFetch`, so no sampler is needed.  Requiring
+			// one could leave slot 50 unbound while the shader still emitted the
+			// fetch, which reads unit 0 or zero.
+			if (mirror._impl)
 			{
-				frame.depth_input = { mirror, sampler->gpuResourceID() };
+				MTL::SamplerState* sampler = frame.samplers.get(stencil_mirror_sampler());
+				frame.depth_input = { mirror, sampler ? sampler->gpuResourceID() : MTL::ResourceID{} };
 			}
 		}
 
@@ -2435,6 +2442,12 @@ u32 diagnostic_sampled_count = 0;
 		{
 			encoder->setRenderPipelineState(pipeline);
 			frame.last_pipeline = pipeline;
+
+			// C-27: an MTL4 encoder holds no reference to the pipeline it is set
+			// to, and the cache that owns this state may evict or replace it while
+			// this frame's command buffers are still recorded.  The slot retains it
+			// until its last commit completes.
+			frame.recorder.retain_pipeline(pipeline);
 		}
 
 		auto encoder_state = capture_encoder_state(*m_ctx, !!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE), &RSX(m_ctx)->resolution_scaling_config);

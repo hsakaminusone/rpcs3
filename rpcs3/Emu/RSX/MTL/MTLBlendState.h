@@ -46,6 +46,41 @@ namespace mtl
 		bool blend_enabled(u32 index) const;
 	};
 
+	// PF-13: the PSO's blend descriptor is the enable mask, the factors and the
+	// equations that reach `apply_blend_state`.  When no attachment blends, or
+	// when the logic op replaces the blender, those factors and equations are
+	// not encoded, so two states that differ only there describe the same
+	// pipeline.  The key canonicalises them, and both equality and hashing use
+	// it.  `logic_operation`, `shade_mode` and `alpha_test_enabled` are shader
+	// material and are deliberately absent.
+	struct blend_key
+	{
+		u32 enable_mask = 0;
+		rsx::blend_factor source_rgb = rsx::blend_factor::one;
+		rsx::blend_factor source_a = rsx::blend_factor::one;
+		rsx::blend_factor destination_rgb = rsx::blend_factor::zero;
+		rsx::blend_factor destination_a = rsx::blend_factor::zero;
+		rsx::blend_equation equation_rgb = rsx::blend_equation::add;
+		rsx::blend_equation equation_a = rsx::blend_equation::add;
+		bool logic_op_enabled = false;
+	};
+
+	inline blend_key make_blend_key(const blend_state& state)
+	{
+		if (!state.enable_mask || state.logic_op_enabled)
+		{
+			// The factors and equations are dead; the one/zero/add defaults are
+			// what the descriptor holds anyway.
+			return blend_key{state.enable_mask, rsx::blend_factor::one, rsx::blend_factor::one,
+				rsx::blend_factor::zero, rsx::blend_factor::zero,
+				rsx::blend_equation::add, rsx::blend_equation::add, state.logic_op_enabled};
+		}
+
+		return blend_key{state.enable_mask, state.source_rgb, state.source_a,
+			state.destination_rgb, state.destination_a,
+			state.equation_rgb, state.equation_a, state.logic_op_enabled};
+	}
+
 	// Reads the decoded blend cluster; the alpha-test enable, alpha reference and
 	// shade mode are raw because the core does not decode them.
 	blend_state capture_blend_state(const rsx::context& ctx);

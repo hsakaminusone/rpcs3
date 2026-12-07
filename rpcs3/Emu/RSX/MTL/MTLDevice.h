@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -72,7 +73,7 @@ namespace mtl
 	// collision.
 	// Bump when a shader-control bit or the generated program key changes shape,
 	// so a stale shaders_cache/metal cannot keep an incompatible program (R3-10).
-	constexpr u32 MTL_GENERATOR_VERSION = 4;
+	constexpr u32 MTL_GENERATOR_VERSION = 5;
 
 	// The part of a cache key that changes the generated code: the generator
 	// version, the math mode, and whether vertex position invariance is on.  A
@@ -102,6 +103,13 @@ namespace mtl
 		// thread's commits, and the present side waits on the RSX completion event
 		// for the frame it composes.
 		MTL4::CommandQueue* present_queue() const { return m_present_queue; }
+
+		// ST-3: replace a queue the GPU stopped accepting.  An ignored queue fails
+		// every later commit in microseconds while a fresh one in the same process
+		// works, so the backend recovers by rebuilding the queue, never the device.
+		// The old queue is kept until teardown because Metal may still reference it
+		// from feedback already in flight.  Null means the device itself is gone.
+		MTL4::CommandQueue* recreate_queue(bool present);
 		MTL4::Compiler* compiler() const { return m_compiler; }
 		MTL4::CompilerTaskOptions* pipeline_task_options() const { return m_task_options; }
 		const features& f() const { return m_features; }
@@ -195,6 +203,9 @@ namespace mtl
 		MTL::Device* m_device = nullptr;
 		MTL4::CommandQueue* m_queue = nullptr;
 		MTL4::CommandQueue* m_present_queue = nullptr;
+		// ST-3: queues replaced after a GPU fault.  They are released at teardown,
+		// not at replacement, because their feedback blocks may still arrive.
+		std::vector<MTL4::CommandQueue*> m_retired_queues;
 		// The generation new work uses.  Generation zero stays current until the
 		// first rotation and is never retired, because the interpreter holds it.
 		std::vector<archive_generation> m_generations;
@@ -213,7 +224,7 @@ namespace mtl
 		std::thread m_flush_worker;
 		std::mutex m_flush_mutex;
 		std::condition_variable m_flush_wake;
-		std::vector<flush_task> m_flush_queue;
+		std::deque<flush_task> m_flush_queue;
 		bool m_flush_stop = false;
 
 		// Aliases of the current generation, kept so the hot accessors stay one

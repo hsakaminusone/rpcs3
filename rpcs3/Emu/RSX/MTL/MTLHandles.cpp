@@ -1,4 +1,5 @@
 #include "MTLHandles.h"
+#include "util/logs.hpp"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -69,6 +70,14 @@ namespace mtl
 			NS::Range::Make(0, value()->mipmapLevelCount()),
 			NS::Range::Make(0, slices),
 			channels));
+
+		if (!view->value())
+		{
+			// G-2: a failed view allocation must not become a nil image the shader
+			// reads.  Fall back to the unswizzled base image, which is valid.
+			rsx_log.error("Metal 4: a texture view could not be created; using the base image");
+			return this;
+		}
 
 		texture* result = view.get();
 		m_views.emplace(remap.encoded, std::move(view));

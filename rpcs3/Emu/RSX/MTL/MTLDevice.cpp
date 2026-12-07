@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <pthread.h>
 #include <string>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -100,12 +101,15 @@ namespace mtl
 
 	bool metal4_supported()
 	{
-		if (__builtin_available(macOS 26.0, *))
+		// G-12: KosmicKrisp refuses allocations on macOS 26 that can trigger a
+		// known kernel panic (WA20), and WA12/WA18 apply there too.  The product
+		// floor is 27, so the backend follows it rather than the raw API floor.
+		if (__builtin_available(macOS 27.0, *))
 		{
 			return true;
 		}
 
-		rsx_log.error("Metal 4 requires macOS %u or newer on Apple silicon. Host reported: %u", metal4_api_floor, macos_major());
+		rsx_log.error("Metal 4 requires macOS %u or newer on Apple silicon. Host reported: %u", metal4_offer_floor, macos_major());
 		return false;
 	}
 
@@ -181,9 +185,70 @@ namespace mtl
 
 		release(m_window.buffer);
 		m_window.gpu_address = 0;
+
+		// ST-3: a replaced queue is released only here, so a feedback block that
+		// was delivered from it has finished by the time the device goes.
+		for (MTL4::CommandQueue* retired : m_retired_queues)
+		{
+			release(retired);
+		}
+
+		m_retired_queues.clear();
+
+		// A present fallback aliases the RSX queue, so it is released once.
+		if (m_present_queue == m_queue)
+		{
+			m_present_queue = nullptr;
+		}
+
 		release(m_present_queue);
 		release(m_queue);
 		release(m_device);
+	}
+
+	MTL4::CommandQueue* device::recreate_queue(bool present)
+	{
+		if (!m_device)
+		{
+			return nullptr;
+		}
+
+		MTL4::CommandQueue* const queue = m_device->newMTL4CommandQueue();
+
+		if (!queue)
+		{
+			// The device itself can no longer create a queue, which is the one case
+			// that is a real loss.
+			rsx_log.error("Metal 4: the replacement command queue could not be created");
+			note_lost();
+			return nullptr;
+		}
+
+		if (present)
+		{
+			if (m_present_queue && m_present_queue != m_queue)
+			{
+				m_retired_queues.push_back(m_present_queue);
+			}
+
+			m_present_queue = queue;
+			return queue;
+		}
+
+		if (m_queue)
+		{
+			m_retired_queues.push_back(m_queue);
+		}
+
+		// A present queue that fell back to the RSX queue follows the replacement;
+		// otherwise the present side keeps its own queue and is untouched.
+		if (m_present_queue == m_queue)
+		{
+			m_present_queue = queue;
+		}
+
+		m_queue = queue;
+		return queue;
 	}
 
 	// TODO(excise): whole-unit; level 1; one warning for each user setting this backend does not
@@ -677,6 +742,12 @@ namespace mtl
 		m_flush_stop = false;
 		m_flush_worker = std::thread([this]
 		{
+#ifdef __APPLE__
+			// PF-9: archive flushes are pure background I/O, so they must not
+			// compete with the emulated threads for the performance cores.
+			pthread_setname_np("Metal Archive");
+			pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#endif
 			for (;;)
 			{
 				flush_task task;
@@ -695,8 +766,11 @@ namespace mtl
 						continue;
 					}
 
-					task = std::move(m_flush_queue.back());
-					m_flush_queue.pop_back();
+					// N-14/PF-9: flush in submission order.  The pop used to take
+					// the newest task, so a backlog drained backwards and the
+					// archive a draw waited on could be the last one written.
+					task = std::move(m_flush_queue.front());
+					m_flush_queue.pop_front();
 				}
 
 				run_flush_task(task);

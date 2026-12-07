@@ -321,17 +321,17 @@ namespace mtl
 				mix(props.alpha_to_coverage ? 1ull : 0ull);
 				mix(props.alpha_to_one ? 1ull : 0ull);
 				mix(props.raster_enabled ? 1ull : 0ull);
-				mix(static_cast<seed_t>(props.blend.enable_mask));
-				mix(static_cast<seed_t>(props.blend.source_rgb));
-				mix(static_cast<seed_t>(props.blend.source_a));
-				mix(static_cast<seed_t>(props.blend.destination_rgb));
-				mix(static_cast<seed_t>(props.blend.destination_a));
-				mix(static_cast<seed_t>(props.blend.equation_rgb));
-				mix(static_cast<seed_t>(props.blend.equation_a));
-				mix(props.blend.alpha_test_enabled ? 1ull : 0ull);
-				mix(props.blend.logic_op_enabled ? 1ull : 0ull);
-				mix(static_cast<seed_t>(props.blend.logic_operation));
-				mix(static_cast<seed_t>(props.blend.shade_mode));
+				// PF-13: the same canonical blend key the PSO equality uses, so a
+				// dead factor cannot produce a second identical pipeline.
+				const blend_key blend = make_blend_key(props.blend);
+				mix(static_cast<seed_t>(blend.enable_mask));
+				mix(static_cast<seed_t>(blend.source_rgb));
+				mix(static_cast<seed_t>(blend.source_a));
+				mix(static_cast<seed_t>(blend.destination_rgb));
+				mix(static_cast<seed_t>(blend.destination_a));
+				mix(static_cast<seed_t>(blend.equation_rgb));
+				mix(static_cast<seed_t>(blend.equation_a));
+				mix(blend.logic_op_enabled ? 1ull : 0ull);
 
 				for (const auto& mask : props.write_mask)
 				{

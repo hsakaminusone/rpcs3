@@ -89,6 +89,13 @@ namespace mtl
 			std::stringstream out;
 			decompiler.emitInterpreterPrelude(out);
 
+			// C-4: the shared vertex body is also VK/GL source, so the Metal-only
+			// predicate is tested behind the backend define.  The prologue above
+			// already declares `cr_predicate_value`; without it an interpreted
+			// draw ignored conditional render while the core had already
+			// disabled its CPU skip.
+			out << "#define _METAL_INTERPRETER 1\n\n";
+
 			// The interpreter body writes this payload, and the fragment interpreter
 			// reads it.  The RSX unit array occupies locations 0..15, so the payload
 			// is location 16 (VKShaderInterpreter.cpp:196).
@@ -294,6 +301,11 @@ namespace mtl
 			{
 				out << "#define WITH_FLOW_CTRL\n";
 			}
+
+			// ST-2: the interpreter loop budget.  The shared body defaults to
+			// 4096; the fragment stage names it here so the budget the shader uses
+			// is visible next to the other per-program switches.
+			out << "#define MTL_INTERPRETER_MAX_STEPS 4096u\n";
 
 			if (key.options & COMPILER_OPT_ENABLE_PACKING)
 			{

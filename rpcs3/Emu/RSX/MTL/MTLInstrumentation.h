@@ -569,6 +569,7 @@ namespace mtl::probe
 		u64 upload_bytes = 0;
 		u64 samples = 0;
 		u64 hazard_target = 0;
+		u64 faults = 0;
 		u64 bc_blocks = 0;
 		u64 bc_zero_blocks = 0;
 		u32 uploads = 0;
@@ -685,6 +686,31 @@ namespace mtl::probe
 		++entry.samples;
 	}
 
+	// ST-8: a guest fault the deferred path had to queue for the RSX thread
+	// because the faulting thread could not flush.  The address map says whether
+	// the read-backs are spread over many aliases or concentrated on one target.
+	inline void census_note_fault(u32 address)
+	{
+		if (!address)
+		{
+			return;
+		}
+
+		std::lock_guard<std::mutex> guard(census_guard());
+
+		if (census_map().size() >= census_address_limit && !census_map().count(address))
+		{
+			++census_suppressed();
+			return;
+		}
+
+		census_entry& entry = census_map()[address];
+		const u64 frame = census_frame();
+		entry.first_frame = std::min(entry.first_frame, frame);
+		entry.last_frame = std::max(entry.last_frame, frame);
+		++entry.faults;
+	}
+
 	// The bound-unit-as-target flag: a unit that samples an address the same
 	// draw is rendering into is the paint/reflection identity-split class.
 	inline void census_note_hazard(u32 address)
@@ -722,7 +748,7 @@ namespace mtl::probe
 		std::lock_guard<std::mutex> guard(census_guard());
 
 		u64 uploads = 0, upload_bytes = 0, samples = 0, hazards = 0;
-		u64 bc_blocks = 0, bc_zero = 0;
+		u64 bc_blocks = 0, bc_zero = 0, faults = 0;
 
 		for (const auto& pair : census_map())
 		{
@@ -733,6 +759,7 @@ namespace mtl::probe
 			hazards += entry.hazard_target;
 			bc_blocks += entry.bc_blocks;
 			bc_zero += entry.bc_zero_blocks;
+			faults += entry.faults;
 
 			if (entry.samples && !entry.uploads)
 			{
@@ -741,14 +768,23 @@ namespace mtl::probe
 					static_cast<unsigned long long>(entry.first_frame == ~0ull ? 0 : entry.first_frame),
 					static_cast<unsigned long long>(entry.last_frame));
 			}
+
+			if (entry.faults)
+			{
+				sink().write("Metal 4: census fault target 0x%x, faults %llu, frames %llu..%llu",
+					pair.first, static_cast<unsigned long long>(entry.faults),
+					static_cast<unsigned long long>(entry.first_frame == ~0ull ? 0 : entry.first_frame),
+					static_cast<unsigned long long>(entry.last_frame));
+			}
 		}
 
-		sink().write("Metal 4: census %s: %zu entries, uploads %llu, bytes %llu, samples %llu, bc zero %llu/%llu blocks, hazards %llu, suppressed %llu",
+		sink().write("Metal 4: census %s: %zu entries, uploads %llu, bytes %llu, samples %llu, bc zero %llu/%llu blocks, hazards %llu, faults %llu, suppressed %llu",
 			reason, census_map().size(),
 			static_cast<unsigned long long>(uploads), static_cast<unsigned long long>(upload_bytes),
 			static_cast<unsigned long long>(samples),
 			static_cast<unsigned long long>(bc_zero), static_cast<unsigned long long>(bc_blocks),
-			static_cast<unsigned long long>(hazards), static_cast<unsigned long long>(census_suppressed()));
+			static_cast<unsigned long long>(hazards), static_cast<unsigned long long>(faults),
+			static_cast<unsigned long long>(census_suppressed()));
 
 		std::vector<u32> keys;
 		keys.reserve(census_map().size());

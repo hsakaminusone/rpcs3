@@ -1131,8 +1131,14 @@ namespace rsx
 
 		//Invalidate range base implementation
 		template <typename ...Args>
+		// ST-4: the command buffer is a pointer because the deferred causes do not
+		// encode at all.  A guest thread's fault must never reach an encoder, and a
+		// nullable parameter makes that a property of the code rather than of the
+		// caller's discipline.  The type is spelled out rather than named through
+		// an alias: an alias of a dependent type is not a deducible context, so the
+		// prototype would not compile.
 		thrashed_set invalidate_range_impl_base(
-			commandbuffer_type& cmd,
+			std::remove_reference_t<commandbuffer_type>* cmd,
 			const address_range32 &fault_range_in,
 			invalidation_cause cause,
 			std::function<void()> on_data_transfer_completed = {},
@@ -1342,7 +1348,10 @@ namespace rsx
 				// or there is nothing to flush but we have something to unprotect
 				if (has_flushables && !cause.skip_flush())
 				{
-					flush_set(cmd, result, on_data_transfer_completed, std::forward<Args>(extras)...);
+					// Only a non-deferred cause flushes here, and every such caller
+					// supplies the RSX thread's command buffer.
+					ensure(cmd != nullptr);
+					flush_set(*cmd, result, on_data_transfer_completed, std::forward<Args>(extras)...);
 				}
 
 				unprotect_set(result);
@@ -1389,7 +1398,7 @@ namespace rsx
 			if (!region.is_locked() || region.get_context() != texture_upload_context::framebuffer_storage)
 			{
 				// Invalidate sections from surface cache occupying same address range
-				invalidate_range_impl_base(cmd, rsx_range, invalidation_cause::superseded_by_fbo);
+				invalidate_range_impl_base(&cmd, rsx_range, invalidation_cause::superseded_by_fbo);
 			}
 
 			if (!region.is_locked() || region.can_be_reused())
@@ -1644,10 +1653,18 @@ namespace rsx
 
 					lock.upgrade();
 
-					cache->invalidate_range_impl_base(cmd, rsx_range, invalidation_cause::read, {}, std::forward<Args>(extras)...);
+					cache->invalidate_range_impl_base(&cmd, rsx_range, invalidation_cause::read, {}, std::forward<Args>(extras)...);
 
 					cached_src = cache->upload_image_from_cpu(cmd, rsx_range, image_width, image_height, 1, 1, src.pitch, gcm_format, texture_upload_context::blit_engine_src,
 						subresource_layout, rsx::texture_dimension_extended::texture_dimension_2d, dst.swizzled);
+
+					if (!cached_src)
+					{
+						// G-2: the upload could not allocate; the caller reports the
+						// failed transfer instead of dereferencing a nil section.
+						vram_texture = nullptr;
+						return;
+					}
 
 					typeless_info.src_gcm_format = gcm_format;
 				}
@@ -1734,7 +1751,7 @@ namespace rsx
 				{
 					// NOTE: Write flag set to remove all other overlapping regions (e.g shader_read or blit_src)
 					// NOTE: This step can potentially invalidate the newly created src image as well.
-					cache->invalidate_range_impl_base(cmd, rsx_range, invalidation_cause::cause_is_write | invalidation_cause::cause_uses_strict_data_bounds, {}, std::forward<Args>(extras)...);
+					cache->invalidate_range_impl_base(&cmd, rsx_range, invalidation_cause::cause_is_write | invalidation_cause::cause_uses_strict_data_bounds, {}, std::forward<Args>(extras)...);
 
 					bool force_dma_load = false;
 					if ((dst_w * dst_bpp) != dst.pitch)
@@ -2044,7 +2061,7 @@ namespace rsx
 				return;
 
 			std::lock_guard lock(m_cache_mutex);
-			invalidate_range_impl_base(cmd, rsx_range, invalidation_cause::committed_as_fbo, {}, std::forward<Args>(extras)...);
+			invalidate_range_impl_base(&cmd, rsx_range, invalidation_cause::committed_as_fbo, {}, std::forward<Args>(extras)...);
 		}
 
 		template <typename ...Args>
@@ -2142,7 +2159,23 @@ namespace rsx
 				return{};
 
 			std::lock_guard lock(m_cache_mutex);
-			return invalidate_range_impl_base(cmd, range, cause, on_data_transfer_completed, std::forward<Args>(extras)...);
+			return invalidate_range_impl_base(&cmd, range, cause, on_data_transfer_completed, std::forward<Args>(extras)...);
+		}
+
+		// ST-4: the guest-thread fault path.  A fault raised by a guest thread cannot
+		// encode: the encoders belong to the RSX thread, and the flush is deferred to
+		// the request queue that thread drains.  This overload therefore takes no
+		// command buffer, so a guest fault can never open or split a pass.
+		thrashed_set invalidate_address_deferred(u32 address, invalidation_cause cause)
+		{
+			AUDIT(cause.deferred_flush());
+
+			const auto range = page_for(address);
+			if (!region_intersects_cache(range, !cause.is_read()))
+				return {};
+
+			std::lock_guard lock(m_cache_mutex);
+			return invalidate_range_impl_base(nullptr, range, cause);
 		}
 
 		template <typename ...Args>
@@ -2158,7 +2191,7 @@ namespace rsx
 				return {};
 
 			std::lock_guard lock(m_cache_mutex);
-			return invalidate_range_impl_base(cmd, range, cause, on_data_transfer_completed, std::forward<Args>(extras)...);
+			return invalidate_range_impl_base(&cmd, range, cause, on_data_transfer_completed, std::forward<Args>(extras)...);
 		}
 
 		template <typename ...Args>
@@ -2180,7 +2213,7 @@ namespace rsx
 			else
 			{
 				// The cache contents have changed between the two readings. This means the data held is useless
-				invalidate_range_impl_base(cmd, data.fault_range, data.cause.undefer(), on_data_transfer_completed, std::forward<Args>(extras)...);
+				invalidate_range_impl_base(&cmd, data.fault_range, data.cause.undefer(), on_data_transfer_completed, std::forward<Args>(extras)...);
 			}
 
 			return true;
@@ -3330,11 +3363,19 @@ namespace rsx
 
 			// Invalidate
 			const address_range32 tex_range = address_range32::start_length(attributes.address, tex_size);
-			invalidate_range_impl_base(cmd, tex_range, invalidation_cause::read, {}, std::forward<Args>(extras)...);
+			invalidate_range_impl_base(&cmd, tex_range, invalidation_cause::read, {}, std::forward<Args>(extras)...);
 
 			// Upload from CPU. Note that sRGB conversion is handled in the FS
 			auto uploaded = upload_image_from_cpu(cmd, tex_range, attributes.width, attributes.height, attributes.depth, tex.get_exact_mipmap_count(), attributes.pitch, attributes.gcm_format,
 				texture_upload_context::shader_read, subresources_layout, extended_dimension, attributes.swizzled);
+
+			if (!uploaded)
+			{
+				// G-2: the backend could not allocate the image.  The shared cache
+				// reports no view for this read instead of dereferencing a nil
+				// section.
+				return {};
+			}
 
 			return
 			{
@@ -3658,6 +3699,11 @@ namespace rsx
 				{
 					interpolate = false;
 				}
+
+				if (!vram_texture)
+				{
+					return blit_op_result(false);
+				}
 			}
 			else
 			{
@@ -3777,7 +3823,7 @@ namespace rsx
 					if (require_range_flush && !skip_data_load)
 					{
 						invalidate_range_impl_base(
-							cmd,
+							&cmd,
 							dst_subres.surface->get_memory_range(),
 							invalidation_cause::cause_is_write | invalidation_cause::cause_uses_strict_data_bounds,
 							{},

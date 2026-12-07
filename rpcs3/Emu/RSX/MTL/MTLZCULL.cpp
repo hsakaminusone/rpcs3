@@ -95,17 +95,24 @@ namespace mtl
 		return m_visibility;
 	}
 
-	MTL::GPUAddress zcull::predicate_address(const rsx::reports::occlusion_query_info* query) const
+	MTL::GPUAddress zcull::predicate_address(const rsx::reports::occlusion_query_info* query)
 	{
 		if (!query || !m_visibility || query->slot_index >= counter_capacity)
 		{
 			return 0;
 		}
 
-		const query_counter& entry = m_counters[query->slot_index];
+		query_counter& entry = m_counters[query->slot_index];
 		if (!entry.owned || entry.index >= counter_capacity)
 		{
 			return 0;
+		}
+
+		// C-4: the draw that binds this counter can still be in the open commit,
+		// so the index may not be reused until that commit has also completed.
+		if (m_recorder)
+		{
+			entry.last_predicate_value = std::max(entry.last_predicate_value, m_recorder->open_commit_value());
 		}
 
 		// The counter is a uint64_t; the predicate shader reads its low word, and
@@ -116,6 +123,25 @@ namespace mtl
 	MTL::GPUAddress zcull::predicate_default_address() const
 	{
 		return m_predicate_default ? m_predicate_default->gpuAddress() : 0;
+	}
+
+	bool zcull::predicate_pending(const rsx::reports::occlusion_query_info* query) const
+	{
+		if (!query || !m_recorder || query->slot_index >= counter_capacity)
+		{
+			return false;
+		}
+
+		const query_counter& entry = m_counters[query->slot_index];
+		if (!entry.owned || !entry.gated)
+		{
+			return false;
+		}
+
+		// The counter becomes readable once the commit that carries its last draw
+		// is submitted.  While that value is still the open one, a same-pass or
+		// same-commit predicate would see the zero written at query begin.
+		return entry.end_value >= m_recorder->open_commit_value();
 	}
 
 	bool zcull::open_query_pending() const
@@ -398,22 +424,30 @@ namespace mtl
 		{
 			// Nothing ever counted into it, so no frame can write it.
 			push_free(entry.index);
+			entry.last_predicate_value = 0;
 			return;
 		}
 
-		if (entry.gated && query_ready(entry))
+		// C-4: a counter is safe to reuse only after every commit that could
+		// write it (the query's end) and every commit that could read it as a
+		// predicate has completed.  Gating on the write alone let a later
+		// predicate read a counter that a new query had already zeroed.
+		const u64 gate = std::max(entry.end_value, entry.last_predicate_value);
+
+		if (gate && m_recorder && m_recorder->signaled_value() >= gate)
 		{
 			// The gate already passed, so the value is final and the index is safe.
 			push_free(entry.index);
+			entry.last_predicate_value = 0;
 			return;
 		}
 
 		// The gate has not passed.  Defer the free until the timeline reaches the
-		// commit that can still write the counter, so a reuse cannot corrupt the
-		// read (A-3).
+		// commit that can still write or read the counter, so a reuse cannot
+		// corrupt either use (A-3, C-4).
 		deferred_release pending;
 		pending.index = entry.index;
-		pending.value = entry.end_value;
+		pending.value = gate;
 
 		if (!pending.value && m_recorder)
 		{
@@ -422,6 +456,11 @@ namespace mtl
 			pending.value = m_recorder->open_commit_value();
 		}
 
+		entry.last_predicate_value = 0;
+
+		// G-20: the deferred list is sized for every counter, and a release only
+		// queues a counter that is not already deferred, so the push must fit.
+		ensure(m_deferred_count < counter_capacity);
 		m_deferred[m_deferred_count++] = pending;
 	}
 }

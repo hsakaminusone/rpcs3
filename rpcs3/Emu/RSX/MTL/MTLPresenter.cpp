@@ -15,7 +15,9 @@
 #include "util/logs.hpp"
 
 #include <mach/mach_time.h>
+#include <pthread.h>
 
+#include <algorithm>
 #include <chrono>
 
 #include <Foundation/NSAutoreleasePool.hpp>
@@ -83,9 +85,40 @@ namespace mtl
 		return true;
 	}
 
+	void presenter::adopt_queue(MTL4::CommandQueue* queue)
+	{
+		if (!queue || queue == m_queue)
+		{
+			return;
+		}
+
+		// ST-3: the drawable set lives on the queue that presents, so a replacement
+		// queue has to carry it or every drawable becomes a residency miss.
+		if (m_drawables)
+		{
+			if (m_queue)
+			{
+				m_queue->removeResidencySet(m_drawables);
+			}
+
+			queue->addResidencySet(m_drawables);
+			m_drawables->requestResidency();
+		}
+
+		m_queue = queue;
+	}
+
 	void presenter::acquire_worker()
 	{
-		metal_display_link_run(m_layer, &presenter::deliver_drawable, this, &m_acquire_stop);
+#ifdef __APPLE__
+		// PF-9: this thread paces acquisition on the display cadence and must wake
+		// ahead of the RSX work that waits on a drawable, so it runs interactive
+		// and carries a name a profile can show.
+		pthread_setname_np("Metal Acquire");
+		pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+		metal_display_link_run(m_layer, &presenter::deliver_drawable, this, &m_acquire_stop,
+			std::max<f64>(1.0, static_cast<f64>(g_cfg.video.vblank_rate.get())));
 	}
 
 	void presenter::deliver_drawable(void* ctx, void* drawable)
@@ -95,6 +128,20 @@ namespace mtl
 
 	void presenter::on_delivered_drawable(MTL::Drawable* drawable)
 	{
+		// PF-16: an unrequested drawable is returned to the pool at once.  Holding
+		// the newest idle drawable while one is being composed and one is on screen
+		// leaves only one of three for the next frame, which starves nextDrawable.
+		// The RSX flip asks for one just before it waits.
+		if (!m_acquire_request.load(std::memory_order_acquire))
+		{
+			if (drawable)
+			{
+				drawable->release();
+			}
+
+			return;
+		}
+
 		std::lock_guard lock(m_acquire_mutex);
 
 		if (m_acquired)
@@ -105,6 +152,7 @@ namespace mtl
 		}
 
 		m_acquired = drawable;
+		m_acquire_request.store(false, std::memory_order_release);
 		m_acquire_cv.notify_all();
 	}
 
@@ -207,6 +255,9 @@ namespace mtl
 #endif
 		CA::MetalDrawable* drawable = nullptr;
 
+		// PF-16: ask the display link for a drawable only for the wait below.
+		m_acquire_request.store(true, std::memory_order_release);
+
 		{
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "present/acquire/take drawable");
@@ -226,6 +277,10 @@ namespace mtl
 			m_acquired = nullptr;
 			lock.unlock();
 		}
+
+		// A tick that arrived after the timeout is not a held drawable for the
+		// next frame; drop the request so it is released instead.
+		m_acquire_request.store(false, std::memory_order_release);
 
 #if MTL_DEBUG_LOGS
 		const f64 acquire_ms = (debug_now_seconds() - debug_start) * 1000.0;

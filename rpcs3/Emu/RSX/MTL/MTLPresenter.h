@@ -32,6 +32,10 @@ namespace mtl
 		// always the device's present queue (N40/A-9), so the drawable is signalled
 		// by the present recorder and never by the RSX queue.
 		bool init(const device& dev, void* view, MTL4::CommandQueue* queue);
+
+		// ST-3: move to a replacement presentation queue, carrying the drawable
+		// residency set with it.
+		void adopt_queue(MTL4::CommandQueue* queue);
 		void shutdown();
 
 		// Stop the display-link thread and release the drawables it holds, without
@@ -101,6 +105,9 @@ namespace mtl
 		std::mutex m_acquire_mutex;
 		std::condition_variable m_acquire_cv;
 		std::atomic<bool> m_acquire_stop{false};
+		// PF-16: the display link keeps a delivered drawable only while the flip
+		// is waiting for one; otherwise it is returned to the pool immediately.
+		std::atomic<bool> m_acquire_request{false};
 		MTL::Drawable* m_acquired = nullptr;
 
 		void acquire_worker();

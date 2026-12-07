@@ -70,11 +70,22 @@ namespace mtl
 		// first use because most depth surfaces never need it.
 		texture* depth_mirror();
 
-		// The write serial the mirror was filled from, and the mirror's id.  A
-		// mirror that already holds the current write skips the copy and the
+		// The depth generation the mirror was filled from, and the mirror's id.
+		// A mirror that already holds the current write skips the copy and the
 		// pass split it opens (P-6).
+		//
+		// C-2: the shared write_serial is not a depth generation.  surface_store
+		// returns early once write_tag >= cache_tag, so only the first write after
+		// a framebuffer bind bumps it; a later draw that writes depth with the
+		// same bound framebuffer would leave the mirror stale.  This counter is
+		// bumped by every draw and clear that can write depth.
 		u64 m_depth_mirror_serial = ~0ull;
 		MTL::ResourceID m_depth_mirror_id{};
+		u64 m_depth_generation = 0;
+
+		// A draw with depth writes enabled, or a depth clear, may change the
+		// stored depth after the mirror was copied.
+		void note_depth_write() { ++m_depth_generation; }
 
 		// Copy the depth surface into its mirror and return the mirror's resource
 		// id.  The copy runs in its own encoder, so both edges are queue-scope: the
@@ -134,7 +145,7 @@ namespace mtl
 		bool can_scale_typeless(command_recorder& cmd, const surface* source,
 			const command_recorder::typeless_region& src, const command_recorder::typeless_region& dst) const;
 		void clear_memory(command_recorder& cmd, texture* target);
-		void load_background(command_recorder& cmd);
+		bool load_background(command_recorder& cmd);
 		bool resolve(command_recorder& cmd);
 		bool unresolve(command_recorder& cmd);
 

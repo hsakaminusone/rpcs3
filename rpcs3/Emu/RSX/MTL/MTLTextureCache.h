@@ -115,6 +115,9 @@ namespace mtl
 		// committed at encode time, so the map waits for this copy alone rather
 		// than for every draw the open buffer holds after it.
 		u64 m_readback_value = 0;
+		// PF-1: the copy is in the open buffer and no commit has happened since it
+		// was recorded.  A speculative read-back that no map follows never commits.
+		bool m_readback_committed = false;
 
 		// P-13 fallback: the GPU exchange can be unavailable (a missing shuffle
 		// kernel).  The copy's bytes are only valid after the read-back wait, so
@@ -156,12 +159,18 @@ namespace mtl
 		// Apply the pending CPU transform after its copy's wait.  Called by the
 		// map and by readback_plane when a second read-back arrives early.
 		void apply_deferred_encode();
-		void flush_deferred_readback();
+		bool flush_deferred_readback();
 
 		// P-3: commit the copy as its own completion unit and record the value the
 		// map will wait for.  Called at the end of each copy branch, after the
 		// encode, so nothing the frame records afterwards shares the wait.
 		void publish_readback(command_recorder& cmd);
+
+		// PF-1: `publish_readback` records the value the open buffer will signal
+		// but does not commit it.  A speculative read-back (one no guest read
+		// follows) therefore costs nothing.  This commits only if the copy is
+		// still in the open buffer, and the map calls it right before waiting.
+		void ensure_readback_committed();
 
 		MTL::PixelFormat format = MTL::PixelFormat::PixelFormatBGRA8Unorm;
 
@@ -313,6 +322,7 @@ namespace mtl
 			{
 				m_readback_cmd = nullptr;
 				m_readback_value = 0;
+				m_readback_committed = false;
 				m_readback_encode = readback_encode::none;
 				m_readback_plane.reset();
 				m_readback_plane_capacity = 0;
@@ -385,6 +395,9 @@ namespace mtl
 		// M-5(c): one line per refused source/destination format pair, not one per
 		// draw.  A refusal persists for the session, so repeating it is a log storm.
 		mutable std::unordered_set<u64> m_scale_refusals;
+		// G-2: one line per (format, width, height) whose allocation failed, so a
+		// title that exhausts an 8 GB machine does not print for every draw.
+		std::unordered_set<u64> m_failed_allocations;
 		const u32 max_cached_image_pool_size = 256;
 
 		// The pending cyclic-reference barrier (I4).  The sampler resolves before the
@@ -439,12 +452,35 @@ namespace mtl
 				(static_cast<u64>(format) << 45);
 		}
 
-		texture* create_image(command_recorder& cmd, MTL::PixelFormat format, MTL::TextureType type, u16 width, u16 height, u16 depth, u8 mipmaps) const
+		texture* create_image(command_recorder& cmd, MTL::PixelFormat format, MTL::TextureType type, u16 width, u16 height, u16 depth, u8 mipmaps)
 		{
 			MTL::TextureDescriptor* descriptor = make_descriptor(format, type, width, height, depth, mipmaps);
 
 			auto* result = new texture(&cmd.resources());
 			result->assign(cmd.resources().new_texture(descriptor, MTL::StorageModePrivate));
+
+			if (!result->value())
+			{
+				// G-2: an allocation that fails on an 8 GB machine used to crash
+				// later at every use of the nil image.  Trim the cache and retry
+				// once before reporting the failure to the shared cache.
+				handle_memory_pressure(rsx::problem_severity::severe);
+				result->assign(cmd.resources().new_texture(descriptor, MTL::StorageModePrivate));
+
+				if (!result->value())
+				{
+					const u64 key = (static_cast<u64>(width) << 32) | (static_cast<u64>(height) << 8) | static_cast<u64>(format);
+					if (m_failed_allocations.insert(key).second)
+					{
+						rsx_log.error("Metal 4: a %ux%u texture (format %u, %u mips) could not be allocated", width, height, static_cast<u32>(format), static_cast<u32>(mipmaps));
+					}
+
+					descriptor->release();
+					delete result;
+					return nullptr;
+				}
+			}
+
 			descriptor->release();
 			return result;
 		}
@@ -843,6 +879,13 @@ namespace mtl
 				ensure(!cached.exists());
 				image = create_image(cmd, get_texture_format(gcm_format, m_supports_bc), get_texture_type(type), width, height, depth, static_cast<u8>(mipmaps));
 
+				if (!image)
+				{
+					// G-2: the allocation still failed after the retry.  Report it
+					// to the shared cache instead of crashing at the first use.
+					return nullptr;
+				}
+
 				// TODO(excise): level 5; MTL_PROBE_VARIANT=poison, the fresh allocation.
 				if (diagnostic_poison)
 				{
@@ -914,13 +957,23 @@ namespace mtl
 			auto* section = create_new_texture(cmd, rsx_range, width, height, depth, mipmaps, pitch, gcm_format, context, type, input_swizzled,
 				rsx::component_order::default_, 0);
 
+			if (!section)
+			{
+				// G-2: the shared cache returns an empty result when the upload
+				// could not allocate, instead of dereferencing a nil section.
+				return nullptr;
+			}
+
 			// The subresource coverage of the upload against the chain the section
 			// declares.  A chain that stops early leaves every minified fetch
 			// reading the tail of the allocation, which is black on a freshly
 			// created private texture.
+			// C-14: the shared layout walks mip levels only for a 3D texture: the
+			// depth of a 3D image is part of each mip's subresource, not a layer
+			// index.  Multiplying by depth counted slices that were never supplied,
+			// so every 3D upload looked partial and took the clear path.
 			const u32 layer_count =
-				(type == rsx::texture_dimension_extended::texture_dimension_cubemap) ? 6u :
-				(type == rsx::texture_dimension_extended::texture_dimension_3d) ? static_cast<u32>(depth) : 1u;
+				(type == rsx::texture_dimension_extended::texture_dimension_cubemap) ? 6u : 1u;
 			const u32 expected = static_cast<u32>(mipmaps) * layer_count;
 			const u32 supplied = static_cast<u32>(subresource_layout.size());
 

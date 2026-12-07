@@ -257,7 +257,10 @@ namespace mtl
 			// The guest output is opaque and fills the whole drawable, and an opaque layer
 			// is what the direct-to-display path requires (Apple, presenting metal
 			// drawables); a non-opaque layer is always composited by the window server.
-			layer.opaque = YES;
+			// C-30: KosmicKrisp sets this NO to work around a Metal 4 presentation bug,
+			// so the switch exists to A/B that behaviour against the direct path.
+			const char* opaque_env = getenv("MTL_LAYER_OPAQUE");
+			layer.opaque = !(opaque_env && opaque_env[0] == '0');
 			layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 			// One drawable per frame slot, so the ring never starves the pool; a vsynced
 			// present; and a bounded acquire, because a nil drawable is a dropped frame
@@ -458,7 +461,7 @@ namespace mtl
 	}
 
 	void metal_display_link_run(void* layer, void (*deliver)(void* ctx, void* drawable), void* ctx,
-		std::atomic<bool>* stop)
+		std::atomic<bool>* stop, double guest_hz)
 	{
 		if (!layer || !deliver || !stop)
 		{
@@ -483,6 +486,17 @@ namespace mtl
 				// queue.  The display link replaces the blocking nextDrawable, so
 				// acquisition follows the display's cadence rather than a timeout.
 				link.preferredFrameLatency = 2.0f;
+
+				// PF-8: the display link is a pacing source of its own, and without
+				// a preferred range it ticks at the panel's maximum (120 Hz on
+				// ProMotion) while the guest produces 60 or 50.  Match the guest's
+				// rate so the two pacing sources agree and the fanless machine is
+				// not woken twice per frame.
+				if (guest_hz >= 1.0)
+				{
+					link.preferredFrameRateRange = CAFrameRateRangeMake(guest_hz, guest_hz, guest_hz);
+				}
+
 				[link addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
 
 				while (!stop->load(std::memory_order_acquire))

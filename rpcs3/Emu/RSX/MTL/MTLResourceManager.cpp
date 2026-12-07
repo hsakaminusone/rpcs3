@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace mtl
@@ -325,6 +326,36 @@ namespace mtl
 		m_extra_queues.push_back(queue);
 	}
 
+	void residency_manager::replace_queue(MTL4::CommandQueue* old_queue, MTL4::CommandQueue* new_queue)
+	{
+		if (!new_queue || !m_persistent || !old_queue || old_queue == new_queue)
+		{
+			return;
+		}
+
+		if (m_queue == old_queue)
+		{
+			m_queue = new_queue;
+		}
+		else
+		{
+			const auto found = std::find(m_extra_queues.begin(), m_extra_queues.end(), old_queue);
+
+			if (found == m_extra_queues.end())
+			{
+				return;
+			}
+
+			*found = new_queue;
+		}
+
+		old_queue->removeResidencySet(m_persistent);
+		new_queue->addResidencySet(m_persistent);
+
+		// The set's contents are unchanged; only the queue that carries it moved.
+		m_request_pending = true;
+	}
+
 	void residency_manager::shutdown()
 	{
 		if (!m_queue)
@@ -359,11 +390,17 @@ namespace mtl
 			return;
 		}
 
+		// C-11: a removal queued for this pointer would evict the allocation that
+		// is being re-added, and a GPU write through the new owner would then be
+		// dropped.  The address is live again, so cancel the pending removal.
+		std::erase(m_removals, allocation);
+
 		// The commit is deferred: a run of heap creations is one driver call, and the
 		// flush before the next command buffer commit publishes them all (P6).
 		m_persistent->addAllocation(allocation);
 		m_published.insert(allocation);
 		m_dirty = true;
+		m_request_pending = true;
 	}
 
 	void residency_manager::flush()
@@ -383,6 +420,15 @@ namespace mtl
 		m_removals.clear();
 		m_persistent->commit();
 		m_dirty = false;
+
+		// G-13: commit only stages the change; requestResidency is what makes the
+		// driver account for it.  KosmicKrisp requests on every submit for this
+		// reason.  A set with no new allocations keeps its existing residency.
+		if (m_request_pending)
+		{
+			m_persistent->requestResidency();
+			m_request_pending = false;
+		}
 	}
 
 	void residency_manager::remove(MTL::Allocation* allocation)
@@ -951,6 +997,49 @@ namespace mtl
 		return value <= m_rsx_signaled;
 	}
 
+	resource_manager::external_fence resource_manager::load_external_fence() const
+	{
+		// C-20: a seqlock read.  The writer increments to an odd value before the
+		// pair changes and to an even one after, so a reader that sees the same
+		// even value on both sides has a consistent tuple.
+		external_fence result;
+
+		for (u32 spin = 0;; ++spin)
+		{
+			const u32 before = m_external_sequence.load(std::memory_order_acquire);
+			if (before & 1u)
+			{
+				continue;
+			}
+
+			result.event = m_external_event;
+			result.value = m_external_value;
+
+			std::atomic_thread_fence(std::memory_order_acquire);
+			const u32 after = m_external_sequence.load(std::memory_order_relaxed);
+
+			if (before == after)
+			{
+				return result;
+			}
+
+			if ((spin & 0x3ffu) == 0x3ffu)
+			{
+				std::this_thread::yield();
+			}
+		}
+	}
+
+	void resource_manager::store_external_fence(MTL::SharedEvent* event, u64 value)
+	{
+		const u32 sequence = m_external_sequence.load(std::memory_order_relaxed);
+		m_external_sequence.store(sequence + 1, std::memory_order_release);
+		std::atomic_thread_fence(std::memory_order_release);
+		m_external_event = event;
+		m_external_value = value;
+		m_external_sequence.store(sequence + 2, std::memory_order_release);
+	}
+
 	bool resource_manager::present_complete(u64 value) const
 	{
 		if (!value)
@@ -958,12 +1047,14 @@ namespace mtl
 			return true;
 		}
 
-		if (MTL::SharedEvent* const event = m_external_event.load(std::memory_order_acquire))
+		const external_fence fence = load_external_fence();
+
+		if (fence.event)
 		{
-			return event->signaledValue() >= value;
+			return fence.event->signaledValue() >= value;
 		}
 
-		return value <= m_external_value.load(std::memory_order_acquire);
+		return value <= fence.value;
 	}
 
 	void resource_manager::check_residency(MTL::Heap* heap)
@@ -1044,8 +1135,7 @@ namespace mtl
 
 	void resource_manager::settle_external(MTL::SharedEvent* event, u64 value)
 	{
-		m_external_event.store(event, std::memory_order_release);
-		m_external_value.store(value, std::memory_order_release);
+		store_external_fence(event, value);
 
 		// The composition is committed; its timeline value is what the collects
 		// below test.  A failed composition commits nothing, so the value it
@@ -1065,9 +1155,11 @@ namespace mtl
 			return false;
 		}
 
-		if (MTL::SharedEvent* const event = m_external_event.load(std::memory_order_acquire))
+		const external_fence fence = load_external_fence();
+
+		if (fence.event)
 		{
-			return event->signaledValue() >= m_external_value.load(std::memory_order_acquire);
+			return fence.event->signaledValue() >= fence.value;
 		}
 
 		return true;

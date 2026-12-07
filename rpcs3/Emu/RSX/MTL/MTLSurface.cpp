@@ -247,9 +247,10 @@ namespace mtl
 		}
 
 		// The mirror is only stale when something wrote the depth surface since
-		// the copy.  Several draws in one pass share one mirror; a new depth
-		// write bumps the serial and the next depth-bounds draw copies again.
-		if (m_depth_mirror_serial == write_serial && m_depth_mirror_id._impl)
+		// the copy.  Several draws in one pass share one mirror; a depth-writing
+		// draw or a clear bumps the generation and the next depth-bounds draw
+		// copies again (C-2).
+		if (m_depth_mirror_serial == m_depth_generation && m_depth_mirror_id._impl)
 		{
 			return m_depth_mirror_id;
 		}
@@ -267,7 +268,7 @@ namespace mtl
 			MTL::Origin::Make(0, 0, 0), MTL::Size::Make(width(), height(), 1),
 			mirror->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
 
-		m_depth_mirror_serial = write_serial;
+		m_depth_mirror_serial = m_depth_generation;
 		m_depth_mirror_id = mirror->resource_id();
 		return m_depth_mirror_id;
 	}
@@ -783,7 +784,22 @@ namespace mtl
 		MTL_PERF_SCOPE(1, "surface/init memory");
 		if (needs_cpu_upload())
 		{
-			load_background(cmd);
+			// C-15: a load that could not read or decode the guest range used to
+			// fall through, and this function then marked the surface ready over
+			// whatever the freshly allocated image held.  Clear to the format
+			// default instead, so a failed load serves defined contents.
+			if (!load_background(cmd))
+			{
+				rsx_log.warning("Metal 4: background load for 0x%x failed; clearing the surface", base_addr);
+				clear_memory(cmd, this);
+
+				if (sample_count() > 1 && access.is_transfer_or_read())
+				{
+					clear_memory(cmd, resolve_surface.get());
+				}
+
+				msaa_flags = rsx::surface_state_flags::ready;
+			}
 		}
 		else
 		{
@@ -848,14 +864,14 @@ namespace mtl
 		descriptor->release();
 	}
 
-	void surface::load_background(command_recorder& cmd)
+	bool surface::load_background(command_recorder& cmd)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "surface/load background");
 		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute();
 		if (!encoder)
 		{
-			return;
+			return false;
 		}
 
 		texture* target = get_surface(rsx::surface_access::transfer_read);
@@ -904,8 +920,7 @@ namespace mtl
 
 					if (target_w > guest_w || target_h > guest_h)
 					{
-						initialize_memory(cmd, rsx::surface_access::memory_write);
-						return;
+						return false;
 					}
 				}
 			}
@@ -928,7 +943,7 @@ namespace mtl
 			if (!staging.data)
 			{
 				rsx_log.error("Metal 4: the depth background staging buffer could not be created");
-				return;
+				return false;
 			}
 
 			const u64 guest_bytes = static_cast<u64>(rsx_pitch) * target_h;
@@ -937,7 +952,7 @@ namespace mtl
 			if (!guest)
 			{
 				// A range no import and no window covers cannot be decoded.
-				return;
+				return false;
 			}
 
 			decode_depth_plane(staging.data, guest,
@@ -959,14 +974,14 @@ namespace mtl
 				if (!stencil_staging.data)
 				{
 					rsx_log.error("Metal 4: the stencil background staging buffer could not be created");
-					return;
+					return false;
 				}
 
 				const u8* guest_stencil = m_resources->guest_contents_for(base_addr, guest_bytes);
 
 				if (!guest_stencil)
 				{
-					return;
+					return false;
 				}
 
 				decode_stencil_plane(stencil_staging.data, guest_stencil,
@@ -975,7 +990,7 @@ namespace mtl
 				if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
 				{
 					rsx_log.error("Metal 4: the stencil background barrier was refused");
-					return;
+					return false;
 				}
 
 				encoder->copyFromBuffer(stencil_staging.buffer, stencil_staging.offset, stencil_pitch, static_cast<u64>(stencil_pitch) * target_h,
@@ -999,14 +1014,14 @@ namespace mtl
 			if (!staging.data)
 			{
 				rsx_log.error("Metal 4: the packed colour background staging buffer could not be created");
-				return;
+				return false;
 			}
 
 			const u8* guest = m_resources->guest_contents_for(base_addr, static_cast<u64>(rsx_pitch) * target_h);
 
 			if (!guest)
 			{
-				return;
+				return false;
 			}
 
 			decode_packed16_plane(staging.data, guest,
@@ -1036,7 +1051,7 @@ namespace mtl
 				if (!staging.data)
 				{
 					rsx_log.error("Metal 4: the surface background staging buffer could not be created");
-					return;
+					return false;
 				}
 
 				{
@@ -1103,8 +1118,7 @@ namespace mtl
 				{
 					// The temporary holds the only complete copy; the host image cannot
 					// take it, so clear it rather than leave scaled garbage behind.
-					initialize_memory(cmd, rsx::surface_access::memory_write);
-					return;
+					return false;
 				}
 			}
 			else
@@ -1123,6 +1137,7 @@ namespace mtl
 			// encoder samples or loads it.
 			emit_content_barrier(encoder, *this, "background");
 		}
+		return true;
 	}
 
 	bool surface::resolve(command_recorder& cmd)

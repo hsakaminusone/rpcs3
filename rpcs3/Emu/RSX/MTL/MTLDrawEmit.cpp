@@ -373,10 +373,15 @@ namespace mtl
 					return {};
 				}
 
+				// C-24: a split clause draws each subrange from its own byte
+				// offset, and an odd 16-bit count moves the next subrange to a
+				// 2-byte offset.  Metal's 16-bit out-of-bounds guarantee is not
+				// documented for an offset that is not 32-bit aligned, so a u16
+				// clause with subranges is widened like the strip case.
 				const bool widen = type == rsx::index_array_type::u16 &&
 					!ctx.register_state->restart_index_enabled() &&
 					!expand &&
-					strip_topology(clause.primitive);
+					(strip_topology(clause.primitive) || !clause.is_single_draw());
 
 				// D5: a u32 strip with restart disabled keeps 0xFFFFFFFF as a real
 				// index, but Metal restarts a strip at its maximum index.  A strip
@@ -1273,6 +1278,10 @@ namespace mtl
 		const u64 index_address = encode.index_address;
 		const u32 vertex_base = encode.vertex_base;
 		const u32 vertex_count = encode.vertex_count;
+
+		// C-5: this pass has real vertex/fragment work, so the boundary barrier
+		// into it is not dropped and a carried producer need not travel further.
+		m_frame_resources->recorder.note_render_work();
 
 		// 7.1 resolve stage: the host topology and the encode mode are a pure
 		// decision, so they live beside the flat-rotation predicate and are

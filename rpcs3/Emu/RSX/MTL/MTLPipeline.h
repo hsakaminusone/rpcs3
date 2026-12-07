@@ -97,17 +97,18 @@ namespace rpcs3
 		seed = hash64(seed, hash_struct(properties.alpha_to_one));
 		seed = hash64(seed, hash_struct(properties.raster_enabled));
 
-		seed = hash64(seed, hash_struct(properties.blend.enable_mask));
-		seed = hash64(seed, hash_struct(properties.blend.source_rgb));
-		seed = hash64(seed, hash_struct(properties.blend.source_a));
-		seed = hash64(seed, hash_struct(properties.blend.destination_rgb));
-		seed = hash64(seed, hash_struct(properties.blend.destination_a));
-		seed = hash64(seed, hash_struct(properties.blend.equation_rgb));
-		seed = hash64(seed, hash_struct(properties.blend.equation_a));
-		seed = hash64(seed, hash_struct(properties.blend.alpha_test_enabled));
-		seed = hash64(seed, hash_struct(properties.blend.logic_op_enabled));
-		seed = hash64(seed, hash_struct(properties.blend.logic_operation));
-		seed = hash64(seed, hash_struct(properties.blend.shade_mode));
+		// PF-13: hash the canonical blend key, not the raw latched state.  The
+		// descriptor a disabled or logic-op state produces is the same whatever
+		// the dead factors say, and hashing them built duplicate pipelines.
+		const mtl::blend_key blend = mtl::make_blend_key(properties.blend);
+		seed = hash64(seed, hash_struct(blend.enable_mask));
+		seed = hash64(seed, hash_struct(blend.source_rgb));
+		seed = hash64(seed, hash_struct(blend.source_a));
+		seed = hash64(seed, hash_struct(blend.destination_rgb));
+		seed = hash64(seed, hash_struct(blend.destination_a));
+		seed = hash64(seed, hash_struct(blend.equation_rgb));
+		seed = hash64(seed, hash_struct(blend.equation_a));
+		seed = hash64(seed, hash_struct(blend.logic_op_enabled));
 
 		seed = hash64(seed, hash_struct(properties.write_mask));
 		seed = hash64(seed, hash_struct(properties.input_primitive_topology));

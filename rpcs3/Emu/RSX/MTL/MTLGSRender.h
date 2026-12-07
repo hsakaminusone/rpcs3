@@ -26,6 +26,7 @@
 namespace MTL
 {
 	class Texture;
+	class Buffer;
 }
 
 namespace MTL4
@@ -199,6 +200,12 @@ namespace mtl
 		// after its previous frame has completed (HLD-04 §3.2).
 		void open_frame();
 
+		// ST-3: rebuild the queue a GPU fault made unusable, without touching the
+		// device, and drop the frame's recorded work with the queue that held it.
+		// Only the device's own loss signals end the renderer.
+		void recover_gpu_queue();
+		void recover_present_queue();
+
 		// Resolve the image that carries the frame's RSX output.  The surface store
 		// answers first, then the texture cache, then a CPU upload
 		// (GLPresent.cpp:57-139).  `width`/`height` come back as the image's extent.
@@ -295,6 +302,10 @@ namespace mtl
 
 		std::unique_ptr<device> m_device;
 		std::unique_ptr<frame_resources> m_frame_resources;
+		// ST-4: a guest thread faults on the RSX thread's pages and needs the
+		// texture cache, but it must never read the unique_ptr while the RSX thread
+		// tears it down.  The published pointer is the guest side's only handle.
+		std::atomic<frame_resources*> m_frame_published{nullptr};
 
 		// P-2: the counter the vertex stage reads while a conditional region is
 		// active.  Zero selects zcull's all-ones word.
@@ -306,6 +317,16 @@ namespace mtl
 		std::unique_ptr<present_resources> m_present_resources;
 		std::unique_ptr<flush_queue> m_flush_queue;
 
+		// ST-4: the DMA offloader can fault on a page it is about to write.  It
+		// cannot encode a flush itself and the RSX thread may be waiting on it, so
+		// the fault is stored here and the RSX thread services it at the next local
+		// task.  `m_offloader_deadlock` is the handshake: set by the offloader, the
+		// RSX thread clears it once the range is invalidated.
+		rsx::context* m_offloader_fault_ctx = nullptr;
+		utils::address_range32 m_offloader_fault_range{};
+		rsx::invalidation_cause m_offloader_fault_cause = rsx::invalidation_cause::read;
+		std::atomic<bool> m_offloader_deadlock{false};
+
 		// The scratch images of the CPU upload path, one per stereo eye.
 		std::array<MTL::Texture*, 2> m_flip_scratch{};
 
@@ -314,6 +335,12 @@ namespace mtl
 		// and the correction reinterprets the same bytes under the declared pixel
 		// format (MTLGSRender.cpp, get_present_source).
 		std::array<MTL::Texture*, 2> m_flip_convert{};
+
+		// PF-15: the display-format conversion's staging buffer, one per stereo
+		// eye.  It is allocated once and only grows; the flip used to allocate and
+		// release a fresh shared buffer every frame.
+		std::array<MTL::Buffer*, 2> m_flip_staging{};
+		std::array<u64, 2> m_flip_staging_capacity{};
 
 		// The presentation average of a multisampled surface, one per stereo eye.
 		// The surface's resolve image is the guest sample mosaic; the display shows

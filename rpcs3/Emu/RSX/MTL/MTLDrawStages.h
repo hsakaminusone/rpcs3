@@ -112,7 +112,12 @@ namespace mtl::draw
 	inline window stage_window(const window_input& in)
 	{
 		window out;
-		out.count = (in.max_index - in.min_index) + 1;
+		// C-9: the subtraction is in 32 bits in the guest fields, so a stray
+		// 0xFFFFFFFF maximum with restart disabled wrapped to a count of zero or
+		// widened the window to ~1M vertices.  Compute in 64 bits and clamp: the
+		// draw reads a bounded range rather than guest memory past the stream.
+		const u64 span = static_cast<u64>(in.max_index) - static_cast<u64>(in.min_index) + 1u;
+		out.count = static_cast<u32>(std::min<u64>(span, 0x100000u));
 		out.base = in.min_index;
 
 		// R3-17: a converted strip's indices already include the base, so adding

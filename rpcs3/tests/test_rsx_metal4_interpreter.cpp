@@ -37,6 +37,30 @@ namespace
 	}
 }
 
+TEST(MTLInterpreter, FragmentLoopIsBounded)
+{
+	// ST-2: the loop must terminate on a guest branch cycle, must not read the
+	// literal past the block, and must discard after the loop rather than from
+	// inside it (an in-loop discard disables early-Z for every interpreted draw).
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	EXPECT_NE(glsl.find("#define MTL_INTERPRETER_MAX_STEPS 4096u"), std::string::npos);
+	EXPECT_NE(glsl.find("++instruction_guard > MTL_INTERPRETER_MAX_STEPS"), std::string::npos);
+	EXPECT_NE(glsl.find("instruction_aborted = true;"), std::string::npos);
+	EXPECT_NE(glsl.find("if (instruction_aborted)"), std::string::npos);
+	// The literal read is guarded, so a program without a trailing literal cannot
+	// read the next allocation.
+	EXPECT_NE(glsl.find("uint(ip) + 1u < instruction_count"), std::string::npos);
+
+	const std::string msl = compile_to_msl(glsl, false);
+	EXPECT_FALSE(msl.empty());
+}
+
 TEST(MTLInterpreter, FragmentSourceWithoutRasteriserControlsOmitsThem)
 {
 	// A discard or a [[sample_mask]] write disables hidden-surface removal and
