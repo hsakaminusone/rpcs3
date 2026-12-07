@@ -751,7 +751,7 @@ namespace rsx
 #else
 		write_fragment_constants_to_buffer_fallback(buffer, rsx_prog, offsets_cache, sanitize);
 #endif
-		// EXCISE-BEGIN fp-literal-stray allow-control-flow: diagnostic-only range: fp-literal-stray
+		// EXCISE-BEGIN fp-literal-stray allow-control-flow: the stray census returns before the program continues
 		// TODO(excise): level 5; the per-lane stray census.  `bswap32-all` proved
 		// the trailing-pair literal is family-wide (F24); this asks whether the
 		// *same* byte reversal lurks in any other constant quad, which the
@@ -857,7 +857,7 @@ namespace rsx
 		}
 		// EXCISE-END fp-literal-stray
 
-		// EXCISE-BEGIN fp-literal-fill allow-control-flow: diagnostic-only range: fp-literal-fill
+		// EXCISE-BEGIN fp-literal-fill allow-control-flow: the fill arm returns before the constants are uploaded
 		// TODO(excise): level 5; the fill itself, backend-agnostic, so the same
 		// draw can be compared across Metal, Vulkan and OpenGL.  It reports where
 		// the offsets came from, which image they were read from (hash), and the

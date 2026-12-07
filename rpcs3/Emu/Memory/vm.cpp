@@ -2550,7 +2550,7 @@ namespace vm
 		return size == max_size;
 	}
 
-	// EXCISE-BEGIN fp-stage-store-watch allow-control-flow: diagnostic-only range: fp-stage-store-watch
+	// EXCISE-BEGIN fp-stage-store-watch allow-control-flow: a guard reports the written region on every exit; removal leaves the plain store
 	// TODO(excise): level 5; the store-hook entry point shared by vm::write and
 	// the JIT's __ppu_stage_watch shim.  The caller name is fixed for the life
 	// of its thread, so it is computed once per thread and reused by every store

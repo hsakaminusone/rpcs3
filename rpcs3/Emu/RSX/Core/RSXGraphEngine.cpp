@@ -1048,7 +1048,7 @@ namespace rsx
 			m_ctx->graphics_state |= rsx::pipeline_state::fragment_texture_state_dirty;
 		}
 
-		// EXCISE-BEGIN ucode-prefetch-image allow-control-flow: diagnostic-only range: ucode-prefetch-image
+		// EXCISE-BEGIN ucode-prefetch-image allow-control-flow: the prefetch arm returns before the upload copy
 		// TODO(excise): level 5; the ucode image as the FIFO latches it, so it can
 		// be compared with the image the async compile reads and the image the
 		// draw fills the constant ring from.  The guest writes the program to a
@@ -1566,7 +1566,7 @@ namespace rsx
 		// Data overlaps. Force ucode reload.
 		m_ctx->graphics_state |= rsx::pipeline_state::fragment_program_ucode_dirty;
 
-		// EXCISE-BEGIN ucode-write-attribution allow-control-flow: diagnostic-only range: ucode-write-attribution
+		// EXCISE-BEGIN ucode-write-attribution allow-control-flow: the attribution arm returns after recording the write
 		// TODO(excise): level 5; the write that touched the loaded program's range,
 		// so a literal that changes between draws can be attributed to the FIFO
 		// (this hook) or to an asynchronous guest store (no line here).  Only a

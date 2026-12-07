@@ -1888,18 +1888,36 @@ TEST(MTLPipelineKey, KeyEqualityTracksEveryField)
 	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.alpha_to_one = true; return p; }());
 	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.raster_enabled = false; return p; }());
 	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.enable_mask = 1; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.source_rgb = rsx::blend_factor::src_alpha; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.source_a = rsx::blend_factor::src_alpha; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.destination_rgb = rsx::blend_factor::dst_color; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.destination_a = rsx::blend_factor::dst_color; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.equation_rgb = rsx::blend_equation::min; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.equation_a = rsx::blend_equation::max; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.alpha_test_enabled = true; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.logic_op_enabled = true; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.logic_operation = rsx::logic_op::logic_xor; return p; }());
-	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.blend.shade_mode = rsx::shading_mode::flat; return p; }());
 	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.write_mask[0] = MTL::ColorWriteMaskRed; return p; }());
 	EXPECT_FALSE(base == [&] { mtl::pipeline_properties p = base; p.input_primitive_topology = MTL::PrimitiveTopologyClassTriangle; return p; }());
+
+	// The factors and the equations reach the descriptor only while the blender
+	// is enabled, so the blend case is the one that must tell them apart.
+	const mtl::pipeline_properties blending = [&] { mtl::pipeline_properties p = base; p.blend.enable_mask = 1; return p; }();
+
+	EXPECT_FALSE(blending == [&] { mtl::pipeline_properties p = blending; p.blend.source_rgb = rsx::blend_factor::src_alpha; return p; }());
+	EXPECT_FALSE(blending == [&] { mtl::pipeline_properties p = blending; p.blend.source_a = rsx::blend_factor::src_alpha; return p; }());
+	EXPECT_FALSE(blending == [&] { mtl::pipeline_properties p = blending; p.blend.destination_rgb = rsx::blend_factor::dst_color; return p; }());
+	EXPECT_FALSE(blending == [&] { mtl::pipeline_properties p = blending; p.blend.destination_a = rsx::blend_factor::dst_color; return p; }());
+	EXPECT_FALSE(blending == [&] { mtl::pipeline_properties p = blending; p.blend.equation_rgb = rsx::blend_equation::min; return p; }());
+	EXPECT_FALSE(blending == [&] { mtl::pipeline_properties p = blending; p.blend.equation_a = rsx::blend_equation::max; return p; }());
+
+	// A logic op replaces the blender, so it is a new key and the factors it
+	// replaces are dead.
+	const mtl::pipeline_properties logic = [&] { mtl::pipeline_properties p = blending; p.blend.logic_op_enabled = true; return p; }();
+	EXPECT_FALSE(logic == blending);
+	EXPECT_TRUE(logic == [&] { mtl::pipeline_properties p = logic; p.blend.source_rgb = rsx::blend_factor::src_alpha; return p; }());
+
+	// PF-13: with no attachment blending, the factors and the equations are not
+	// encoded, so they cannot build a second pipeline.
+	EXPECT_TRUE(base == [&] { mtl::pipeline_properties p = base; p.blend.source_rgb = rsx::blend_factor::src_alpha; return p; }());
+	EXPECT_TRUE(base == [&] { mtl::pipeline_properties p = base; p.blend.equation_a = rsx::blend_equation::max; return p; }());
+
+	// The alpha test, the logic operation and the shade mode change the MSL, so
+	// they key the shader, not the pipeline object.
+	EXPECT_TRUE(base == [&] { mtl::pipeline_properties p = base; p.blend.alpha_test_enabled = true; return p; }());
+	EXPECT_TRUE(base == [&] { mtl::pipeline_properties p = base; p.blend.logic_operation = rsx::logic_op::logic_xor; return p; }());
+	EXPECT_TRUE(base == [&] { mtl::pipeline_properties p = base; p.blend.shade_mode = rsx::shading_mode::flat; return p; }());
 }
 
 TEST(MTLPipelineKey, KeyHashTracksEveryField)
@@ -1915,18 +1933,27 @@ TEST(MTLPipelineKey, KeyHashTracksEveryField)
 	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.alpha_to_one = true; return p; }()));
 	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.raster_enabled = false; return p; }()));
 	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.enable_mask = 1; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.source_rgb = rsx::blend_factor::src_alpha; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.source_a = rsx::blend_factor::src_alpha; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.destination_rgb = rsx::blend_factor::dst_color; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.destination_a = rsx::blend_factor::dst_color; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.equation_rgb = rsx::blend_equation::min; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.equation_a = rsx::blend_equation::max; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.alpha_test_enabled = true; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.logic_op_enabled = true; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.logic_operation = rsx::logic_op::logic_xor; return p; }()));
-	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.shade_mode = rsx::shading_mode::flat; return p; }()));
 	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.write_mask[0] = MTL::ColorWriteMaskRed; return p; }()));
 	EXPECT_NE(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.input_primitive_topology = MTL::PrimitiveTopologyClassTriangle; return p; }()));
+
+	// The blend fields the descriptor carries, hashed while the blender is on.
+	const mtl::pipeline_properties blending = [&] { mtl::pipeline_properties p = base; p.blend.enable_mask = 1; return p; }();
+	const usz blending_hash = rpcs3::hash_struct(blending);
+
+	EXPECT_NE(blending_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = blending; p.blend.source_rgb = rsx::blend_factor::src_alpha; return p; }()));
+	EXPECT_NE(blending_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = blending; p.blend.source_a = rsx::blend_factor::src_alpha; return p; }()));
+	EXPECT_NE(blending_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = blending; p.blend.destination_rgb = rsx::blend_factor::dst_color; return p; }()));
+	EXPECT_NE(blending_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = blending; p.blend.destination_a = rsx::blend_factor::dst_color; return p; }()));
+	EXPECT_NE(blending_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = blending; p.blend.equation_rgb = rsx::blend_equation::min; return p; }()));
+	EXPECT_NE(blending_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = blending; p.blend.equation_a = rsx::blend_equation::max; return p; }()));
+	EXPECT_NE(blending_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = blending; p.blend.logic_op_enabled = true; return p; }()));
+
+	// PF-13: the shader-material fields are not part of the object key, so they
+	// do not have to move its hash.
+	EXPECT_EQ(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.source_rgb = rsx::blend_factor::src_alpha; return p; }()));
+	EXPECT_EQ(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.alpha_test_enabled = true; return p; }()));
+	EXPECT_EQ(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.logic_operation = rsx::logic_op::logic_xor; return p; }()));
+	EXPECT_EQ(base_hash, rpcs3::hash_struct([&] { mtl::pipeline_properties p = base; p.blend.shade_mode = rsx::shading_mode::flat; return p; }()));
 }
 
 TEST(MTLPipelineKey, KeyHashIsOrderSensitive)

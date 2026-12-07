@@ -12,7 +12,9 @@ Usage
 -----
     python3 .metal4-release-scrub.py check   [--root DIR] [--json OUT] [--allow-orphans]
     python3 .metal4-release-scrub.py apply   [--root DIR] [--force] [--json OUT] [--allow-orphans]
-    python3 .metal4-release-scrub.py verify  [--root DIR] [--build-cmd CMD]
+    python3 .metal4-release-scrub.py verify  [--root DIR] [--build-cmd CMD] [--compile-commands JSON]
+    python3 .metal4-release-scrub.py parity  [--root DIR]
+    python3 .metal4-release-scrub.py release [--previous REF] [--push] [--compile-commands JSON]
     python3 .metal4-release-scrub.py selftest
 
 Run `apply` from the dev tree; it deletes this file along with the rest of the
@@ -73,10 +75,15 @@ from __future__ import annotations
 import argparse
 import collections
 import difflib
+import hashlib
 import json
+import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -95,11 +102,6 @@ DELETE_FILES = {
     "rpcs3/Emu/RSX/MTL/MTLWindowDiagnostics.h",
     "rpcs3/Emu/RSX/Core/RSXProgramWriteWatch.h",
     "rpcs3/Emu/RSX/Common/rsx_surface_diag.h",
-    # Tests whose authority is the dev inventory, not the production contract.
-    # The state, mapping and interpreter suites test shipped code and ship with
-    # it; only the dial inventory is dev-only (F-5).
-    "rpcs3/tests/test_rsx_metal4_dials.cpp",
-    "rpcs3/tests/rsx_metal4_dial_list.inc",
 }
 
 # Subtrees that exist only for the investigation.
@@ -107,11 +109,9 @@ DELETE_PREFIXES = (
     "docs/research/",
 )
 
-# Test sources removed above, also removed from CMakeLists.
-DELETED_TEST_LINES = (
-    "test_rsx_metal4_dials.cpp",
-    "rsx_metal4_dial_list.inc",
-)
+# Test sources removed above, also removed from CMakeLists.  The state,
+# mapping and interpreter suites test shipped code and ship with it.
+DELETED_TEST_LINES: tuple[str, ...] = ()
 
 # A release tree may not contain any of these.
 FORBIDDEN = (
@@ -127,21 +127,72 @@ FORBIDDEN = (
 
 SOURCE_SUFFIXES = (".cpp", ".h", ".hpp", ".mm", ".m", ".c", ".cc", ".inc", ".glsl", ".txt")
 
+# Translation units and headers.  A declaration in one of these is read by
+# code; a prose file that happens to use the same word is not a use (RE-2).
+CODE_SUFFIXES = (".cpp", ".h", ".hpp", ".mm", ".m", ".c", ".cc")
+
 
 
 # Writes an explicit range may make: diagnostic state whose name does not
 # follow the conventional prefixes (a census counter, a witness label, a
-# probe-only sentinel).  This is not a general escape: only the names here
-# are treated as diagnostic state by validate_explicit_range().
-DIAGNOSTIC_STATE_NAMES = frozenset("""
-    settings buffer_draws buffer_interpreter_draws buffer_heaviest_draw
-    buffer_heaviest_vertices buffer_heaviest_instances m_watch_depth
-    m_debug_name reason m_archive_prefix fs_constants_offset encoder_stamp
-    _fragment_discard ocol0 src_path clear_word clear_color
-    m_refusal_log_deadline flag_stage flag_gpu flag_surface flag_defect
-    flag_seed flag_heartbeat m_watched_encoder buffer_heaviest_span
-    m_dispatch_history_next m_watched_draw buffer_heaviest_vp buffer_heaviest_fp
-""".split())
+# probe-only sentinel).  RE-3: the exemption is keyed by the range tag, so a
+# name that is safe in one range is never silently exempt in another.  A range
+# can also name its own writes on the marker line:
+#
+#     // EXCISE-BEGIN <tag> writes: a,b
+#
+# Both forms are for state the range itself writes.  A production variable is
+# never exempt: widen the range so the production write stays outside it.
+EXCISE_WRITES: dict[str, frozenset[str]] = {
+    # The witness argument passed to the loss call.  The variable is set only by
+    # this range; the call is production and receives zero when the range is
+    # excised.
+    "fault-witness-wait-target-report": frozenset({"loss_wait_value", "reason"}),
+    # The watch's per-thread caller name, fixed for the life of the thread.
+    "fp-stage-store-watch-settings": frozenset({"settings"}),
+    # The archive name a diagnostic switch has to keep separate.
+    "archive-diagnostic-suffix": frozenset({"m_archive_prefix"}),
+    # The encoder state machine's witness state.
+    "encoder-provenance-frame-capture": frozenset({"encoder_stamp"}),
+    "encoder-watch-impl": frozenset({"m_watch_depth", "m_watched_draw", "m_watched_encoder"}),
+    "encoder-watch-trap": frozenset({"m_watch_depth"}),
+    # The recorder's witness name and the reason text every fault line builds.
+    "fault-witness": frozenset({"m_debug_name"}),
+    "fault-witness-reason-name": frozenset({"reason"}),
+    "fault-witness-drawable-wait": frozenset({"reason"}),
+    "fault-witness-present-source": frozenset({"reason"}),
+    "fault-witness-error-time": frozenset({"reason"}),
+    # The commit's workload summary, read only by the witness.
+    "fault-witness-summary-commit": frozenset({
+        "buffer_draws", "buffer_interpreter_draws", "buffer_heaviest_draw",
+        "buffer_heaviest_vertices", "buffer_heaviest_instances", "buffer_heaviest_span",
+        "buffer_heaviest_vp", "buffer_heaviest_fp"}),
+    "fault-witness-summary-reset": frozenset({
+        "buffer_draws", "buffer_interpreter_draws", "buffer_heaviest_draw",
+        "buffer_heaviest_vertices", "buffer_heaviest_instances", "buffer_heaviest_span",
+        "buffer_heaviest_vp", "buffer_heaviest_fp"}),
+    # The producer ledger's per-thread census flags.
+    "fp-producer-ledger": frozenset({
+        "flag_stage", "flag_gpu", "flag_surface", "flag_defect", "flag_seed", "flag_heartbeat"}),
+    # A frozen fragment-constant offset, and the interpreter refusal clock.
+    "freeze-fs-offset-variant": frozenset({"fs_constants_offset"}),
+    "interpreter-refusal-breakdown": frozenset({"m_refusal_log_deadline"}),
+    # The shader snippet's forced output, used only by the ROP experiment.
+    "rop-force-output-discard": frozenset({"_fragment_discard"}),
+    "rop-force-output-magenta": frozenset({"ocol0"}),
+    # The layer's opaque flag, set from the A/B switch.
+    "layer-opaque-switch": frozenset({"opaque"}),
+    # The sentinel colour and the reuse poison word.
+    "sentinel-clear": frozenset({"clear_color"}),
+    "texture-reuse-poison": frozenset({"clear_word"}),
+    "texture-upload-poison": frozenset({"clear_word"}),
+    # The dispatch ring's write cursor.
+    "thread-dispatch-accessors": frozenset({"m_dispatch_history_next"}),
+}
+
+# RE-3: a reason that only repeats the tag authorises nothing.  The reason has
+# to say what the range does to control flow.
+BOILERPLATE_REASON_RE = re.compile(r"^diagnostic-only range\s*:")
 
 # Identifier prefixes that mean "this is part of the diagnostic facility".
 DIAG_PREFIXES = (
@@ -505,6 +556,12 @@ def mask_noncode(text: str) -> str:
             i = j
             continue
         if c in "\"'":
+            # A digit separator is not a character literal: `5'000'000` must
+            # not start a quote that eats the rest of the line (it hid a
+            # surviving use and reported a live variable as an orphan).
+            if c == "'" and i > 0 and i + 1 < n and text[i - 1].isalnum() and text[i + 1].isalnum():
+                i += 1
+                continue
             j = skip_quoted(text, i)
             for k in range(i, j):
                 if out[k] != "\n":
@@ -622,6 +679,9 @@ class Result:
     text: str
     edits: list[Edit] = field(default_factory=list)
     reviews: list[Review] = field(default_factory=list)
+    # The accepted spans, so the parity gate (RE-4) can inspect what a range
+    # removed without re-parsing the file.
+    spans: list[tuple[int, int, str]] = field(default_factory=list)
 
 
 Span = tuple[int, int, str]
@@ -892,7 +952,7 @@ def declared_locals(code: str) -> set[str]:
     return names
 
 
-def production_writes(code: str) -> list[str]:
+def production_writes(code: str, allowed: frozenset[str] = frozenset()) -> list[str]:
     masked = mask_noncode(code)
     locals_ = declared_locals(masked)
     out: list[str] = []
@@ -904,7 +964,7 @@ def production_writes(code: str) -> list[str]:
                 continue
             if obj in ("this", "state", "info", "properties", "descriptor"):
                 pass
-        if target in locals_ or DIAG_WORD_RE.match(target) or target in DIAGNOSTIC_STATE_NAMES:
+        if target in locals_ or DIAG_WORD_RE.match(target) or target in allowed:
             continue
         if target not in out:
             out.append(target)
@@ -912,8 +972,14 @@ def production_writes(code: str) -> list[str]:
 
 
 def is_diag_call(callee: str) -> bool:
+    if DIAG_MACRO_NAME_RE.fullmatch(callee):
+        return True
     parts = callee.split("::")
     if len(parts) > 1 and parts[0] in ("probe", "mtl"):
+        return True
+    # An environment read is a diagnostic switch (RE-5 puts every one of them
+    # inside an excised range), so it is a diagnostic condition for RE-4.
+    if parts[-1] in ("getenv", "getenv_s", "secure_getenv"):
         return True
     return bool(DIAG_WORD_RE.match(parts[-1]))
 
@@ -1007,6 +1073,7 @@ def transform_source(path: str, text: str) -> Result:
     prose = collect_prose_marker_spans(text, path, so_far, reviews)
 
     spans = merge_spans(text, path, explicit + guards + markers + macros + includes + prose, reviews)
+    result.spans = spans
     result.text = apply_spans(text, spans, path, result.edits)
     return result
 
@@ -1014,18 +1081,37 @@ def transform_source(path: str, text: str) -> Result:
 CONTROL_FLOW_RE = re.compile(r"\b(?:return|break|continue|goto)\b")
 
 
-def validate_explicit_range(code: str, allowed: bool) -> str | None:
+def parse_range_options(tail: str) -> tuple[str | None, frozenset[str]]:
+    """Parse the options after the tag on an EXCISE-BEGIN line."""
+    control: str | None = None
+    writes: frozenset[str] = frozenset()
+
+    m = re.search(r"\bwrites\s*:\s*(\S+)", tail)
+    if m:
+        writes = frozenset(part.strip() for part in m.group(1).split(",") if part.strip())
+
+    m = re.search(r"\ballow-control-flow\s*:\s*(.*?)(?:\s+writes\s*:|$)", tail)
+    if m and m.group(1).strip():
+        control = m.group(1).strip()
+
+    return control, writes
+
+
+def validate_explicit_range(code: str, control: str | None, tag: str,
+                            writes: frozenset[str]) -> str | None:
     """X-1: an explicit range is raw text, not a parsed unit, so the unit
-    contract has to be re-applied to it.  Control flow is allowed only with an
-    explicit reason; a production write is never allowed (the caller widens the
-    range so the write stays outside)."""
+    contract has to be re-applied to it.  Control flow is allowed only with a
+    reason that says what the range does; a production write is never allowed
+    (the caller widens the range so the write stays outside)."""
     masked = mask_noncode(code)
-    if not allowed and CONTROL_FLOW_RE.search(masked):
+    if control is None and CONTROL_FLOW_RE.search(masked):
         return "explicit range contains control flow; add 'allow-control-flow: <why>'"
-    writes = production_writes(code)
-    writes = [w for w in writes if w not in DIAGNOSTIC_STATE_NAMES]
-    if writes:
-        return f"explicit range writes non-diagnostic variable '{writes[0]}'"
+    if control is not None and BOILERPLATE_REASON_RE.match(control):
+        return "control-flow reason repeats the tag; say what the range does"
+    allowed = EXCISE_WRITES.get(tag, frozenset()) | writes
+    found = production_writes(code, allowed)
+    if found:
+        return f"explicit range writes non-diagnostic variable '{found[0]}'"
     return None
 
 
@@ -1033,20 +1119,20 @@ def collect_explicit_ranges(text: str, path: str,
                             reviews: list[Review]) -> list[Span]:
     lines = text.splitlines(True)
     offsets = line_offsets(text)
-    stack: list[tuple[str, int, bool]] = []
+    stack: list[tuple[str, int, str | None, frozenset[str]]] = []
     spans: list[Span] = []
     for idx, line in enumerate(lines):
         m = re.match(r"\s*//\s*EXCISE-BEGIN\s+(\S+)(.*)$", line)
         if m:
-            allowed = bool(re.search(r"\ballow-control-flow\s*:\s*\S", m.group(2)))
-            stack.append((m.group(1), idx, allowed))
+            control, writes = parse_range_options(m.group(2))
+            stack.append((m.group(1), idx, control, writes))
             continue
         m = re.match(r"\s*//\s*EXCISE-END\s+(\S+)", line)
         if m:
             if not stack or stack[-1][0] != m.group(1):
                 raise RuntimeError(f"unbalanced EXCISE marker {m.group(1)} at {path}:{idx + 1}")
-            tag, begin, allowed = stack.pop()
-            reason = validate_explicit_range(text[offsets[begin]:offsets[idx + 1]], allowed)
+            tag, begin, control, writes = stack.pop()
+            reason = validate_explicit_range(text[offsets[begin]:offsets[idx + 1]], control, tag, writes)
             if reason:
                 reviews.append(Review(path, begin + 1, reason, line.strip()[:120]))
             spans.append((offsets[begin], offsets[idx + 1], f"explicit:{tag}"))
@@ -1079,6 +1165,16 @@ def transform_cmake(text: str, path: str) -> Result:
 # ------------------------------------------------------------------ lint
 
 
+# RE-5/RE-9: a splice can leave the marker glued to the brace that preceded it.
+JOINED_ARTIFACT_RE = re.compile(r"\{\s*//\s*TODO\(excise\)")
+# RE-5: a release path reads its configuration, not the environment.
+GETENV_RE = re.compile(r"\b(?:std::)?getenv\s*\(")
+# RE-5: identifiers and file:line citations belong to the design docs.
+INTERNAL_ID_RE = re.compile(r"\b(?:HLD-\d+|[A-Z]{1,3}-?\d{1,3})\b")
+FILE_LINE_RE = re.compile(r"\b[A-Za-z_]\w*\.(?:cpp|h|hpp|mm|m|c):\d+")
+DOCS_CITATION_RE = re.compile(r"docs/research")
+
+
 def lint_files(root: Path, files: list[str], texts: dict[str, str], deleted: set[str]) -> list[tuple[str, int, str, str]]:
     problems: list[tuple[str, int, str, str]] = []
     for rel in files:
@@ -1104,6 +1200,58 @@ def lint_files(root: Path, files: list[str], texts: dict[str, str], deleted: set
             for label, pattern in FORBIDDEN:
                 if pattern.search(line):
                     problems.append((rel, idx, label, line.strip()[:160]))
+
+            if JOINED_ARTIFACT_RE.search(line):
+                problems.append((rel, idx, "joined excise artifact", line.strip()[:160]))
+
+            if rel.startswith("rpcs3/Emu/RSX/MTL/") and GETENV_RE.search(line):
+                problems.append((rel, idx, "getenv outside an excised range", line.strip()[:160]))
+    return problems
+
+
+def comment_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            spans.append((i, j))
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            spans.append((i, j))
+            i = j
+        elif text[i] in "\"'":
+            i = skip_quoted(text, i)
+        else:
+            i += 1
+    return spans
+
+
+def prose_problems(transformed: dict[str, str], deleted: set[str]) -> list[tuple[str, int, str, str]]:
+    """RE-5, opt-in until the existing comments are rewritten (H-3).
+
+    The release tree may not name internal design ids, cite a source line, or
+    point at ``docs/research``; a reader of the public tree has none of them.
+    """
+    problems: list[tuple[str, int, str, str]] = []
+
+    for rel, text in transformed.items():
+        if rel in deleted or not rel.endswith(CODE_SUFFIXES) or not rel.startswith("rpcs3/Emu/RSX/"):
+            continue
+
+        for start, end in comment_spans(text):
+            comment = text[start:end]
+            for label, pattern in (("internal id in comment", INTERNAL_ID_RE),
+                                   ("file:line citation in comment", FILE_LINE_RE),
+                                   ("docs/research citation", DOCS_CITATION_RE)):
+                if pattern.search(comment):
+                    problems.append((rel, line_of(text, start), label, comment.strip()[:160]))
+                    break
+
     return problems
 
 
@@ -1131,6 +1279,16 @@ KEYWORDS = frozenset("""
 # System headers are not in the tree, so a call into AppKit/Foundation (whose
 # declaration lives in a framework header) would otherwise look like a
 # declaration whose user went away.
+# Names that are too generic to attribute across files.  Each is a local or a
+# struct field inside an inline unit of the listed header, and the surviving
+# occurrence is a different declaration in another file.  The key includes the
+# file so a real broken use of the same name elsewhere is still reported.
+IDENTIFIER_GATE_EXEMPT = {
+    ("rpcs3/Emu/RSX/Core/RSXProducerLedger.h", "arm"),
+    ("rpcs3/Emu/RSX/MTL/MTLCommandRecorder.h", "pipeline_key"),
+    ("rpcs3/Emu/RSX/MTL/MTLConstants.h", "pipeline_key"),
+}
+
 NON_DECLARATION_PREV = frozenset("""
     return if else while for do switch case throw new delete sizeof alignof
     typeid co_await co_return co_yield goto
@@ -1234,8 +1392,27 @@ def excised_units(original: str, transformed: str) -> list[str]:
 
 
 def declared_names(code: str) -> set[str]:
+    """Names an excised unit declares.
+
+    A call at the start of a line is not a declaration: ``EXPECT_EQ(...)`` after
+    an ``#if`` line used to read as a declaration of ``EXPECT_EQ``, because the
+    type pattern matched across the newline.  Matching per line and rejecting a
+    statement that begins with the name and an open parenthesis removes that
+    false positive without weakening the declaration shape.
+    """
     masked = mask_noncode(code)
-    names = set(DECL_RE.findall(masked))
+    names: set[str] = set()
+
+    for line in masked.splitlines():
+        for match in DECL_RE.finditer(line):
+            name = match.group(1)
+            head = line.lstrip()
+
+            if re.match(rf"{re.escape(name)}\s*\(", head):
+                continue
+
+            names.add(name)
+
     names.update(re.findall(r"#\s*define\s+([A-Za-z_]\w*)", masked))
     return names
 
@@ -1258,7 +1435,7 @@ def find_declaration_orphans(original: dict[str, str], transformed: dict[str, st
     live_all: collections.Counter[str] = collections.Counter()
 
     for rel, text in transformed.items():
-        if rel in deleted:
+        if rel in deleted or not rel.endswith(CODE_SUFFIXES):
             continue
         counted = collections.Counter(identifiers(mask_noncode(text)))
         live_by_file[rel] = counted
@@ -1271,6 +1448,11 @@ def find_declaration_orphans(original: dict[str, str], transformed: dict[str, st
         for unit in excised_units(before, transformed[rel]):
             for name in declared_names(unit):
                 if name in KEYWORDS:
+                    continue
+                # A local in an inline function of a header, or a field of a
+                # header struct, shares a name with unrelated code elsewhere; it
+                # is not a shared declaration (RE-2).
+                if (rel, name) in IDENTIFIER_GATE_EXEMPT:
                     continue
                 declared.setdefault(name, set()).add(rel)
 
@@ -1299,7 +1481,9 @@ def find_declaration_orphans(original: dict[str, str], transformed: dict[str, st
         # surviving file for a header declaration.
         report_rel = ""
         number = 0
-        candidates = sorted(files) + sorted(rel for rel in transformed if rel not in deleted and rel not in files)
+        candidates = sorted(files) + sorted(rel for rel in transformed
+                                             if rel not in deleted and rel not in files
+                                             and rel.endswith(CODE_SUFFIXES))
         for rel in candidates:
             if rel in deleted or rel not in transformed:
                 continue
@@ -1459,18 +1643,107 @@ def print_summary(edit_count: int, deleted: set[str], reviews: list[Review], pro
             print(f"  ... {len(broken) - max_lines} more")
 
 
-def cmd_check(root: Path, json_out: str | None, allow_orphans: bool = False) -> int:
+def size_report(transformed: dict[str, str], deleted: set[str]):
+    """RE-8: files and functions past the size budget, as a warning.
+
+    The Metal backend is the subject; a generated protobuf or a third-party
+    header is not this branch's code to split.
+    """
+    large_files: list[tuple[int, str]] = []
+    large_functions: list[tuple[int, str, str]] = []
+    signature = re.compile(
+        r"(?m)^[\t ]*(?:[A-Za-z_~][\w:<>,*&\[\]\s]*[\s*&])?([A-Za-z_~]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?\n?\s*\{")
+
+    for rel, body in transformed.items():
+        if rel in deleted or not rel.startswith("rpcs3/Emu/RSX/MTL/"):
+            continue
+
+        lines = body.count("\n") + 1
+        if lines > 2000:
+            large_files.append((lines, rel))
+
+        masked = mask_noncode(body)
+        for match in signature.finditer(masked):
+            name = match.group(1)
+            if name in KEYWORDS:
+                continue
+            brace = masked.find("{", match.start(), match.end())
+            if brace < 0:
+                continue
+            close = match_pair(masked, brace)
+            if close < 0:
+                continue
+            length = masked.count("\n", brace, close) + 1
+            if length > 200:
+                large_functions.append((length, rel, name))
+
+    return sorted(large_files, reverse=True)[:20], sorted(set(large_functions), reverse=True)[:20]
+
+
+def shared_code_report(original: dict[str, str], transformed: dict[str, str], deleted: set[str]):
+    """RE-8: the non-Metal files the release commit modifies or removes (H-5)."""
+    def shared(rel: str) -> bool:
+        return not rel.startswith(("rpcs3/Emu/RSX/MTL/", "docs/")) and (
+            rel.endswith(CODE_SUFFIXES) or rel.endswith("CMakeLists.txt")
+        )
+
+    touched: set[str] = set()
+    for rel in deleted:
+        if shared(rel):
+            touched.add(rel)
+    for rel, body in transformed.items():
+        if rel in deleted or not shared(rel):
+            continue
+        if original.get(rel) != body:
+            touched.add(rel)
+
+    report = []
+    for rel in sorted(touched):
+        body = original.get(rel, "")
+        report.append((rel, body.count("\n") + (1 if body else 0), "deleted" if rel in deleted else "modified"))
+    return report
+
+
+def cmd_check(root: Path, json_out: str | None, allow_orphans: bool = False, prose: bool = False) -> int:
     original, transformed, deleted, edits, reviews = build_plan(root)
     problems = lint_files(root, tracked_files(root), transformed, deleted)
     orphans = find_orphans(original, transformed, deleted)
     dead = find_empty_bodies(original, transformed, deleted)
     broken = find_declaration_orphans(original, transformed, deleted)
+    setts = dead_settings(transformed, deleted)
+    prose_hits = prose_problems(transformed, deleted) if prose else []
     print_summary(len(edits), deleted, reviews, problems, orphans, dead, broken)
+    print(f"dead settings:  {len(setts)}")
+    if prose:
+        print(f"prose:          {len(prose_hits)}")
+        for path, line, label, preview in prose_hits[:40]:
+            print(f"  {path}:{line}: {label}: {preview}")
+    for path, line, label, preview in setts[:20]:
+        print(f"  {path}:{line}: {label}")
+
+    units_by_file = collections.Counter(edit.path for edit in edits)
+    large_files, large_functions = size_report(transformed, deleted)
+    if large_files or large_functions:
+        print("\nsize report (warning):")
+        for lines, rel in large_files:
+            print(f"  {rel}: {lines} lines")
+        for lines, rel, name in large_functions:
+            print(f"  {rel}: {name} is {lines} lines")
+
+    shared = shared_code_report(original, transformed, deleted)
+    if shared:
+        print("\nshared code report (warning):")
+        for rel, lines, kind in shared:
+            print(f"  {rel}: {lines} lines ({kind})")
+
     if json_out:
         payload = {
             "root": str(root),
             "deleted": sorted(deleted),
             "edits": [e.__dict__ for e in edits],
+            "units_by_file": dict(sorted(units_by_file.items())),
+            "shared_code": [{"path": p, "lines": n, "kind": k} for p, n, k in shared],
+            "dead_settings": [p for p in setts],
             "reviews": [r.__dict__ for r in reviews],
             "residuals": [
                 {"path": p, "line": l, "label": lab, "preview": s} for p, l, lab, s in problems
@@ -1488,7 +1761,8 @@ def cmd_check(root: Path, json_out: str | None, allow_orphans: bool = False) -> 
         Path(json_out).write_text(json.dumps(payload, indent=2))
         print(f"\nmanifest: {json_out}")
     leftovers = orphans or dead
-    return 1 if (reviews or problems or broken or (leftovers and not allow_orphans)) else 0
+    return 1 if (reviews or problems or broken or setts or prose_hits or
+                 (leftovers and not allow_orphans)) else 0
 
 
 def cmd_apply(root: Path, force: bool, json_out: str | None, allow_orphans: bool = False) -> int:
@@ -1503,14 +1777,20 @@ def cmd_apply(root: Path, force: bool, json_out: str | None, allow_orphans: bool
     orphans = find_orphans(original, transformed, deleted)
     dead = find_empty_bodies(original, transformed, deleted)
     broken = find_declaration_orphans(original, transformed, deleted)
+    setts = dead_settings(transformed, deleted)
     leftovers = orphans or dead
-    if reviews or problems or broken or (leftovers and not allow_orphans):
+    if reviews or problems or broken or setts or (leftovers and not allow_orphans):
         print_summary(len(edits), deleted, reviews, problems, orphans, dead, broken)
+        if setts:
+            for path, line, label, _preview in setts[:40]:
+                print(f"  {path}:{line}: {label}", file=sys.stderr)
         if reviews or problems:
             print("\nrefusing to apply: resolve NEEDS REVIEW and RESIDUALS first", file=sys.stderr)
         elif broken:
             print("\nrefusing to apply: an excised declaration is still used by surviving\n"
                   "code, so the scrubbed tree would not compile", file=sys.stderr)
+        elif setts:
+            print("\nrefusing to apply: a setting would ship with no reader", file=sys.stderr)
         else:
             print("\nrefusing to apply: fix the orphaned declarations and the emptied\n"
                   "branches (or pass --allow-orphans if every listed line is reviewed)",
@@ -1554,6 +1834,7 @@ def cmd_apply(root: Path, force: bool, json_out: str | None, allow_orphans: bool
             "root": str(root),
             "deleted": sorted(deleted),
             "edits": [e.__dict__ for e in edits],
+            "units_by_file": dict(sorted(collections.Counter(e.path for e in edits).items())),
             "reviews": [],
             "residuals": [],
             "orphans": [
@@ -1599,6 +1880,32 @@ def cmd_verify(root: Path, build_cmd: str | None) -> int:
     if check.returncode:
         print(check.stdout or check.stderr)
         bad = 1
+    # RE-6: a release cache entry may not carry the development flavour.  The
+    # dev define is excised, so any surviving "-dev" in a name is a key that
+    # would let a dev build and a release build share an archive.
+    for rel in files:
+        if rel in deleted or not rel.endswith(CODE_SUFFIXES):
+            continue
+        p = root / rel
+        if not p.is_file():
+            continue
+        for idx, line in enumerate(read_text(p)[0].splitlines(), 1):
+            if '"-dev"' in line:
+                print(f"development cache flavour survives: {rel}:{idx}: {line.strip()[:120]}")
+                bad = 1
+
+    # RE-6: the preset has to resolve the diagnostic macros to zero.  The
+    # umbrella header is deleted, so what remains is the option itself.
+    cmake = (root / "CMakeLists.txt")
+    if cmake.is_file():
+        text = read_text(cmake)[0]
+        if "option(RPCS3_METAL_DEV" not in text:
+            print("release preset: CMakeLists.txt has no RPCS3_METAL_DEV option")
+            bad = 1
+        elif not re.search(r"option\(RPCS3_METAL_DIAGNOSTICS[^\n]*RPCS3_METAL_DEV", text):
+            print("release preset: RPCS3_METAL_DIAGNOSTICS does not default from RPCS3_METAL_DEV")
+            bad = 1
+
     if build_cmd:
         print(f"build: {build_cmd}")
         rc = subprocess.run(build_cmd, shell=True, cwd=root).returncode
@@ -1825,13 +2132,21 @@ int b;
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", default="check", choices=("check", "apply", "verify", "selftest"))
+    ap.add_argument("command", nargs="?", default="check",
+                    choices=("check", "apply", "verify", "parity", "release", "selftest"))
     ap.add_argument("--root", default=".")
     ap.add_argument("--json", default=None)
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--allow-orphans", action="store_true",
                     help="do not fail on reported orphans (review the list first)")
     ap.add_argument("--build-cmd", default=None)
+    ap.add_argument("--compile-commands", default=None,
+                    help="compile_commands.json from the dev build, for the syntax gate")
+    ap.add_argument("--previous", default="origin/release/metal4",
+                    help="the release ref the new commit descends from (default: origin/release/metal4)")
+    ap.add_argument("--push", action="store_true", help="push the release commit (fast-forward only)")
+    ap.add_argument("--prose", action="store_true",
+                    help="also reject internal ids and source citations in comments (RE-5)")
     args = ap.parse_args()
 
     if args.command == "selftest":
@@ -1843,10 +2158,327 @@ def main() -> int:
         return 2
 
     if args.command == "check":
-        return cmd_check(root, args.json, args.allow_orphans)
+        return cmd_check(root, args.json, args.allow_orphans, args.prose)
     if args.command == "apply":
         return cmd_apply(root, args.force, args.json, args.allow_orphans)
+    if args.command == "parity":
+        return cmd_parity(root)
+    if args.command == "release":
+        return cmd_release(root, args.previous, args.push, args.compile_commands)
     return cmd_verify(root, args.build_cmd)
+
+
+# ---------------------------------------------------------- parity (RE-4)
+
+
+def parity_problems(root: Path) -> list[tuple[str, int, str, str]]:
+    """RE-4: dev and release must take the same production path.
+
+    Two failures are caught.  A range that sits in an ``if``/``else`` chain, or
+    that replaces a statement, changes ordering when it is excised (H-2).  A
+    range that reads the environment or arms a variant must be gated by a
+    diagnostic condition, so the shipped path is the one a measurement of a
+    dev build compares against.
+    """
+    problems: list[tuple[str, int, str, str]] = []
+
+    for rel in tracked_files(root):
+        if should_delete(rel) or not rel.endswith(SOURCE_SUFFIXES):
+            continue
+        p = root / rel
+        if not p.is_file():
+            continue
+        raw = p.read_bytes()
+        if b"\0" in raw:
+            continue
+        text = raw.decode("utf-8", "surrogateescape").replace("\r\n", "\n").replace("\r", "\n")
+
+        try:
+            result = transform_source(rel, text)
+        except RuntimeError as error:
+            problems.append((rel, 0, "unparseable excise range", str(error)[:160]))
+            continue
+
+        for start, end, rule in result.spans:
+            span = text[start:end]
+            masked = mask_noncode(span)
+            number = line_of(text, start)
+            head = text[:start].rstrip()
+            previous = head.splitlines()[-1].strip() if head else ""
+
+            if re.search(r"\belse\s*$", previous):
+                problems.append((rel, number, "range sits in an if/else chain", previous[:120]))
+                continue
+
+            if masked.lstrip().startswith("else"):
+                # A diagnostic-only else branch leaves the production if intact
+                # (§9.3); a branch that changes production control flow does not.
+                if not span_is_diagnostic_only(masked):
+                    problems.append((rel, number, "range replaces a production else branch", previous[:120]))
+                continue
+
+            if "probe::variant(" not in span and "getenv(" not in span:
+                continue
+
+            if rule.startswith(("guard", "marker:", "macro", "prose-marker", "include")):
+                continue
+
+            # A span with no control statement cannot change which production
+            # statements run; it is a diagnostic initialiser or helper.
+            if not re.search(r"\b(?:if|while|for|switch|do|else)\b", masked):
+                continue
+
+            definition = re.search(
+                r"\b(?:bool|void|u32|u64|s32|f32|f64|auto|const\s+char\s*\*)\s+([A-Za-z_]\w*)\s*\(", masked)
+            if definition and re.search(r"probe|diagnostic|diag", definition.group(1)):
+                continue
+
+            control = re.search(r"\b(?:if|while)\s*\(", masked)
+            condition = control_condition(masked[control.start():] if control else masked)
+            if condition and condition_is_diagnostic(condition):
+                continue
+
+            # A local read from the environment or the variant switch is itself
+            # the diagnostic condition (`if (path)` after `path = getenv(...)`).
+            derived = set(re.findall(r"\b([A-Za-z_]\w*)\s*=\s*(?:std::)?(?:getenv|probe::\w+)\s*\(", masked))
+            if condition and derived:
+                words = [name for name in identifiers(mask_noncode(condition)) if name not in KEYWORD_WORDS]
+                if words and all(name in derived or DIAG_WORD_RE.match(name) for name in words):
+                    continue
+
+            problems.append((rel, number, "dev switch without a diagnostic condition", previous[:120]))
+
+    return problems
+
+
+def span_is_diagnostic_only(masked: str) -> bool:
+    """True when a removed branch only runs diagnostic code."""
+    if production_writes(masked):
+        return False
+
+    text = masked
+    stripped = text.lstrip()
+    if stripped.startswith("else"):
+        text = stripped[4:]
+
+    called = re.findall(r"([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\(", text)
+    if not all(is_diag_call(callee) for callee in called):
+        return False
+
+    return True
+
+
+def cmd_parity(root: Path) -> int:
+    problems = parity_problems(root)
+    print(f"parity: {len(problems)}")
+    for path, line, label, preview in problems[:80]:
+        print(f"  {path}:{line}: {label}: {preview}")
+    return 1 if problems else 0
+
+
+# ------------------------------------------------------- settings audit (RE-7)
+
+CFG_ENTRY_RE = re.compile(r"\bcfg::\w+(?:\s*<[^>;]*>)?\s+([A-Za-z_]\w*)\s*\{")
+
+
+def dead_settings(transformed: dict[str, str], deleted: set[str]) -> list[tuple[str, int, str, str]]:
+    """RE-7: a setting whose only readers were excised is dead in release.
+
+    The config declaration and the Qt binding are not readers: they keep the
+    name alive without giving it a meaning.  A setting with no other mention in
+    surviving code would ship as a control that does nothing (S-5).
+    """
+    header = "rpcs3/Emu/system_config.h"
+    text = transformed.get(header)
+    if not text or header in deleted:
+        return []
+
+    # A Qt binding mentions the name without reading it; a window or a dialog
+    # that acts on the value is a reader.
+    bindings = {
+        "rpcs3/rpcs3qt/emu_settings_type.h",
+        "rpcs3/rpcs3qt/emu_settings_type.cpp",
+        "rpcs3/rpcs3qt/settings_dialog.cpp",
+        "rpcs3/rpcs3qt/tooltips.h",
+    }
+
+    uses: dict[str, int] = collections.Counter()
+    for rel, body in transformed.items():
+        if rel in deleted or rel == header or not rel.endswith(CODE_SUFFIXES):
+            continue
+        if rel in bindings:
+            continue
+        uses.update(identifiers(mask_noncode(body)))
+
+    problems: list[tuple[str, int, str, str]] = []
+    for number, line in enumerate(text.splitlines(), 1):
+        match = CFG_ENTRY_RE.search(line)
+        if not match:
+            continue
+        name = match.group(1)
+        # RE-7 is the Metal branch's audit (S-5): an upstream setting that no
+        # backend reads is not this branch's to remove.
+        if not name.startswith("metal_"):
+            continue
+        if not uses.get(name):
+            problems.append((header, number, f"setting has no release reader ({name})", line.strip()[:120]))
+
+    return problems
+
+
+# ------------------------------------------------------- compile gate (RE-2)
+
+
+def compile_gate(root: Path, compile_commands: str) -> int:
+    """R-1/RE-2: syntax-check every Metal translation unit of the scrubbed tree.
+
+    The commands come from the dev build, so the generated headers resolve; the
+    scrubbed tree is put first on the include path, and the diagnostic macros
+    are forced off, which is what the release build sets.
+    """
+    try:
+        entries = json.loads(Path(compile_commands).read_text())
+    except OSError as error:
+        print(f"compile gate: cannot read {compile_commands}: {error}", file=sys.stderr)
+        return 1
+
+    failures = 0
+    checked = 0
+
+    for entry in entries:
+        source = entry.get("file", "")
+        marker = "rpcs3/Emu/RSX/MTL/"
+        if marker not in source or not source.endswith((".cpp", ".mm")):
+            continue
+
+        rel = marker + source.split(marker, 1)[1]
+        target = root / rel
+        if not target.is_file():
+            # The scrubber deleted this unit; there is nothing to compile.
+            continue
+
+        command = entry.get("command")
+        if not command:
+            continue
+
+        args = shlex.split(command)
+        rewritten = [args[0], "-fsyntax-only", "-DMTL_DEBUG_LOGS=0", "-DMTL_PERF_ENABLED=0",
+                     "-DRPCS3_METAL_DIAGNOSTICS=0", f"-I{root}/rpcs3", f"-I{root}"]
+        skip = False
+        for arg in args[1:]:
+            if skip:
+                skip = False
+                continue
+            if arg in ("-o", "-MF", "-MT", "-MQ"):
+                skip = True
+                continue
+            if arg in ("-c", "-fsyntax-only") or arg.endswith((".cpp", ".mm", ".o")):
+                continue
+            rewritten.append(arg)
+        rewritten.append(str(target))
+
+        checked += 1
+        result = subprocess.run(rewritten, cwd=entry.get("directory") or str(root),
+                                capture_output=True, text=True)
+        if result.returncode:
+            failures += 1
+            print(f"compile gate: {rel} failed", file=sys.stderr)
+            print((result.stderr or result.stdout)[-4000:], file=sys.stderr)
+
+    print(f"compile gate: {checked} translation unit(s), {failures} failure(s)")
+    return 1 if failures else 0
+
+
+# ------------------------------------------------------ release cut (RE-1)
+
+
+def cmd_release(root: Path, previous: str, push: bool, compile_commands: str | None) -> int:
+    if git(root, "status", "--porcelain", "--untracked-files=no").decode().strip():
+        print("error: commit the development tree first; a release cut starts at HEAD", file=sys.stderr)
+        return 2
+
+    head = git(root, "rev-parse", "HEAD").decode().strip()
+
+    # Fetch the previous release tip so the parent and the push are checked
+    # against what the remote actually holds (R-3: never force).
+    subprocess.run(["git", "-C", str(root), "fetch", "--quiet", "origin", previous], check=False)
+    parent_result = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", previous],
+                                   capture_output=True, text=True)
+    if parent_result.returncode:
+        print(f"error: previous release ref {previous!r} does not exist", file=sys.stderr)
+        return 2
+    parent = parent_result.stdout.strip()
+
+    scratch = Path(tempfile.mkdtemp(prefix="metal4-release-"))
+    tree_dir = scratch / "tree"
+    manifest_path = scratch / "manifest.json"
+
+    added = subprocess.run(["git", "-C", str(root), "worktree", "add", "--detach", str(tree_dir), head],
+                           capture_output=True, text=True)
+    if added.returncode:
+        print(added.stderr, file=sys.stderr)
+        return 1
+
+    try:
+        if cmd_apply(tree_dir, force=True, json_out=str(manifest_path)):
+            return 1
+
+        if cmd_verify(tree_dir, None):
+            print("error: the scrubbed tree failed verification", file=sys.stderr)
+            return 1
+
+        _, scrubbed, scrubbed_deleted, _, _ = build_plan(tree_dir)
+        settings = dead_settings(scrubbed, scrubbed_deleted)
+        if settings:
+            for path, line, label, preview in settings[:40]:
+                print(f"  {path}:{line}: {label}: {preview}", file=sys.stderr)
+            print("error: a setting has no reader in the release tree", file=sys.stderr)
+            return 1
+
+        if compile_commands and compile_gate(tree_dir, compile_commands):
+            print("error: the scrubbed tree does not compile", file=sys.stderr)
+            return 1
+
+        manifest = json.loads(manifest_path.read_text())
+        units = len(manifest.get("edits", []))
+        files = len({edit["path"] for edit in manifest.get("edits", [])})
+        digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+
+        index = scratch / "index"
+        environment = dict(os.environ, GIT_INDEX_FILE=str(index))
+        subprocess.run(["git", "-C", str(tree_dir), "add", "-A"], check=True, env=environment)
+        tree = subprocess.check_output(["git", "-C", str(tree_dir), "write-tree"], env=environment).decode().strip()
+
+        message = (f"metal4: release of {head[:9]}\n\n"
+                   f"Dev-Commit: {head}\n"
+                   f"Scrub-Manifest: {digest}\n"
+                   f"Units: {units}/{files}")
+        commit = subprocess.check_output(["git", "-C", str(root), "commit-tree", tree, "-p", parent,
+                                         "-m", message]).decode().strip()
+
+        if subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", parent, commit]).returncode:
+            print("error: the release commit does not descend from the previous release tip", file=sys.stderr)
+            return 1
+
+        print(f"release commit: {commit}")
+        print(f"dev commit:     {head}")
+        print(f"manifest:       {manifest_path} ({digest[:16]})")
+        print(f"units:          {units} in {files} files")
+
+        if push:
+            pushed = subprocess.run(["git", "-C", str(root), "push", "origin",
+                                     f"{commit}:refs/heads/{previous.split('/', 1)[1] if '/' in previous else 'release/metal4'}"])
+            if pushed.returncode:
+                print("error: the push failed; the commit object is local and can be pushed by hand",
+                      file=sys.stderr)
+                return 1
+            print(f"pushed:         refs/heads/{previous.split('/', 1)[1] if '/' in previous else 'release/metal4'}")
+
+        return 0
+    finally:
+        subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(tree_dir)],
+                       capture_output=True, text=True)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 if __name__ == "__main__":

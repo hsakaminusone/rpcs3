@@ -112,7 +112,7 @@ namespace mtl
 
 	namespace
 	{
-		// EXCISE-BEGIN only-draw-probe allow-control-flow: diagnostic-only range: only-draw-probe
+		// EXCISE-BEGIN only-draw-probe allow-control-flow: the probe drops every other draw and returns
 		// TODO(excise): level 5; MTL_PROBE_ONLY_DRAW=<n> or <lo>-<hi>.  Every other
 		// draw is counted and dropped before it reaches the encoder, so the target
 		// after the run holds exactly the named draws' contribution.  The draw id is
@@ -151,7 +151,7 @@ namespace mtl
 			return range;
 		}
 		// EXCISE-END only-draw-probe
-		// EXCISE-BEGIN skip-fragment-program allow-control-flow: diagnostic-only range: skip-fragment-program
+		// EXCISE-BEGIN skip-fragment-program allow-control-flow: an early skip drops the named program before the draw is encoded
 		// TODO(excise): level 5; MTL_PROBE_SKIP_FP=<id>[,<id>...].  The named
 		// fragment programs are not encoded: every surface after them keeps the
 		// previous pass's output, so the flip still presents a whole image and the
@@ -2537,7 +2537,7 @@ u32 diagnostic_sampled_count = 0;
 		frame.last_scissor = scissor;
 
 #if MTL_DEBUG_LOGS
-		// EXCISE-BEGIN skip-fragment-program allow-control-flow: diagnostic-only range: skip-fragment-program
+		// EXCISE-BEGIN skip-fragment-program allow-control-flow: an early skip drops the named program before the draw is encoded
 		// TODO(excise): level 5; see diagnostic_skip_fragment_program.  Dropped
 		// after the encoder state is applied and before the draw record is built, so
 		// the manifest of the frame describes only the draws that were encoded.

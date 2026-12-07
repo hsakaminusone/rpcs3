@@ -108,7 +108,7 @@ namespace rsx
 				}
 				// EXCISE-END fp-stage-watch
 
-				// EXCISE-BEGIN fp-stage-watch allow-control-flow: diagnostic-only range: fp-stage-watch
+				// EXCISE-BEGIN fp-stage-watch allow-control-flow: the watch arm returns before the staging copy
 				// TODO(excise): level 5; the staging-range watch.  The copy below
 				// is faithful (`src == after`), so the transposed word is already
 				// in the bytes this command reads.  Those bytes come from guest

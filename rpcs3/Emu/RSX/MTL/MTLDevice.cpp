@@ -3,6 +3,7 @@
 #ifdef RSX_ENABLE_METAL4
 
 #include "MTLInstrumentation.h"
+#include "Emu/CacheFlavour.h"
 
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/RSXThread.h"
@@ -61,12 +62,13 @@ namespace mtl
 #ifndef NDEBUG
 		// A development build changes its emitters between commits, so the
 		// commit is part of the key and every build starts cold (C14).
-		return fmt::format("g%u-m%u-i%u-%s", MTL_GENERATOR_VERSION, math, invariance,
-			rpcs3::get_commit_and_hash().second);
+		return fmt::format("g%u-m%u-i%u-%s%s", MTL_GENERATOR_VERSION, math, invariance,
+			rpcs3::get_commit_and_hash().second, RPCS3_CACHE_FLAVOUR);
 #else
 		// A release carries only the inputs a user can change, so an update that
-		// does not touch the generator keeps its warm cache.
-		return fmt::format("g%u-m%u-i%u", MTL_GENERATOR_VERSION, math, invariance);
+		// does not touch the generator keeps its warm cache.  The flavour tag
+		// keeps a dev archive out of a release cache (RE-6).
+		return fmt::format("g%u-m%u-i%u%s", MTL_GENERATOR_VERSION, math, invariance, RPCS3_CACHE_FLAVOUR);
 #endif
 	}
 

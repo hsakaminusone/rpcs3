@@ -1520,8 +1520,6 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 	SubscribeTooltip(ui->metalFramesInFlight, tooltips.settings.metal_frames_in_flight);
 	m_emu_settings->EnhanceSpinBox(ui->metalMemoryBudget, emu_settings_type::MetalMemoryBudget, {}, tr(" MB"));
 	SubscribeTooltip(ui->metalMemoryBudget, tooltips.settings.metal_memory_budget);
-	m_emu_settings->EnhanceSpinBox(ui->metalCaptureFrame, emu_settings_type::MetalCaptureFrame);
-	SubscribeTooltip(ui->metalCaptureFrame, tooltips.settings.metal_capture_frame);
 #ifndef __APPLE__
 	ui->disableMslFastMath->setVisible(false);
 	ui->metalInvariance->setVisible(false);

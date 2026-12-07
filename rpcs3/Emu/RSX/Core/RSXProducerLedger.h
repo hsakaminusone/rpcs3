@@ -1,6 +1,6 @@
 #pragma once
 
-// EXCISE-BEGIN fp-producer-ledger allow-control-flow: diagnostic-only range: fp-producer-ledger
+// EXCISE-BEGIN fp-producer-ledger allow-control-flow: the ledger arm records the producer and returns
 // TODO(excise): level 5; the producer ledger.  Answers "who wrote these bytes"
 // for a fragment-program literal by recording every instrumented store in a
 // bounded ring, independent of the stage watch's address filters, and by

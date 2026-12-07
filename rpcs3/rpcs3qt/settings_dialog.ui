@@ -3002,18 +3002,6 @@
                    </widget>
                   </item>
                   <item>
-                   <widget class="QGroupBox" name="metalCaptureGroup">
-                    <property name="title">
-                     <string>Metal GPU Capture Frame</string>
-                    </property>
-                    <layout class="QVBoxLayout" name="metalCaptureGroup_layout">
-                     <item>
-                      <widget class="QSpinBox" name="metalCaptureFrame"/>
-                     </item>
-                    </layout>
-                   </widget>
-                  </item>
-                  <item>
                    <widget class="QCheckBox" name="disableVertexCache">
                     <property name="text">
                      <string>Disable Vertex Cache</string>

@@ -16,7 +16,7 @@ namespace mtl
 {
 	namespace
 	{
-		// EXCISE-BEGIN mtl-gpu-capture allow-control-flow: diagnostic-only range: mtl-gpu-capture
+		// EXCISE-BEGIN mtl-gpu-capture allow-control-flow: the capture arm returns before the frame is encoded
 		// One capture per run.  Starting a second capture without stopping the
 		// first is an error the manager reports, and a hotkey that fires twice must
 		// not spam it.
@@ -38,7 +38,7 @@ namespace mtl
 				return 0;
 			}();
 
-			return from_env ? from_env : g_cfg.video.metal_capture_frame.get();
+			return from_env;
 		}
 	}
 

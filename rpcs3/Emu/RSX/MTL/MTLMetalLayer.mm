@@ -259,8 +259,15 @@ namespace mtl
 			// drawables); a non-opaque layer is always composited by the window server.
 			// C-30: KosmicKrisp sets this NO to work around a Metal 4 presentation bug,
 			// so the switch exists to A/B that behaviour against the direct path.
-			const char* opaque_env = getenv("MTL_LAYER_OPAQUE");
-			layer.opaque = !(opaque_env && opaque_env[0] == '0');
+			layer.opaque = YES;
+			// EXCISE-BEGIN layer-opaque-switch
+			// TODO(excise): level 5; the A/B switch for the opaque layer.  The
+			// shipped layer is opaque; the range only lets a dev run turn it off.
+			if (const char* opaque_env = getenv("MTL_LAYER_OPAQUE"); opaque_env && opaque_env[0] == '0')
+			{
+				layer.opaque = NO;
+			}
+			// EXCISE-END layer-opaque-switch
 			layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 			// One drawable per frame slot, so the ring never starves the pool; a vsynced
 			// present; and a bounded acquire, because a nil drawable is a dropped frame

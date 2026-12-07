@@ -466,7 +466,7 @@ namespace mtl
 		// this instead of the pointer.
 		u32 encoder_generation() const { return m_encoder_generation; }
 
-		// EXCISE-BEGIN encoder-provenance allow-control-flow: diagnostic-only range: encoder-provenance
+		// EXCISE-BEGIN encoder-provenance allow-control-flow: the provenance arm returns before the encoder is opened
 		// TODO(excise): level 1; the encoder state machine's transitions.  A fault
 		// inside the driver on setArgumentTable is an encoder that was already
 		// ended, so a caller compares the stamp it captured with this one and, on a
@@ -568,7 +568,7 @@ namespace mtl
 		void set_debug_name(const char* name) { m_debug_name = name; }
 		// EXCISE-END fault-witness
 
-		// EXCISE-BEGIN encoder-watch allow-control-flow: diagnostic-only range: encoder-watch
+		// EXCISE-BEGIN encoder-watch allow-control-flow: the watch arm returns before the encoder is opened
 		// TODO(excise): level 1; the encoder the draw is encoding into.  If the
 		// recorder closes it while the draw still holds it, that close *is* the
 		// defect, so the trap takes the stack at the close rather than inferring it
@@ -969,14 +969,17 @@ namespace mtl
 		const char* m_debug_name = "?";
 		// EXCISE-END fault-witness-state
 
+		// C-26: commits whose wait the system abandoned (see recent_submit).  The
+		// detection is diagnostic, but the count is production: the renderer drains
+		// it and treats the sampled outputs as dirty.
+		std::atomic<u32> m_unsynchronised_commits{0};
+
 		// EXCISE-BEGIN fault-witness-wait-target
 		// TODO(excise): level 2; the last cross-queue event wait this recorder
 		// issued.  A present commit that times out was waiting on the RSX timeline,
 		// so this names the value the RSX queue never reached.  The waited event's
 		// own progress is printed by its owning recorder, which knows its type.
 		std::atomic<u64> m_last_wait_value{0};
-		// C-26: commits whose wait the system abandoned (see recent_submit).
-		std::atomic<u32> m_unsynchronised_commits{0};
 		// The wait the next commit carries.  A recorder issues at most one cross-
 		// queue wait before the commit that depends on it; the commit records and
 		// clears these so the witness names the exact commit and value.

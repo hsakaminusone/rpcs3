@@ -2007,7 +2007,7 @@ namespace rsx
 		return fifo_ctrl->last_cmd();
 	}
 
-	// EXCISE-BEGIN surface-format-probe-impl allow-control-flow: diagnostic-only range: surface-format-probe-impl
+	// EXCISE-BEGIN surface-format-probe-impl allow-control-flow: the probe returns before the format decision
 	// TODO(excise): temporary; see note_invalid_surface_format().
 	void thread::note_invalid_surface_format(u32 reg, u32 arg, u32 latch) const
 	{

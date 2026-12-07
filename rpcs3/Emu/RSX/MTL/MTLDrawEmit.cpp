@@ -789,7 +789,7 @@ namespace mtl
 	}
 
 	#if MTL_DEBUG_LOGS
-	// EXCISE-BEGIN literal-provenance allow-control-flow: diagnostic-only range: literal-provenance
+	// EXCISE-BEGIN literal-provenance allow-control-flow: the provenance arm returns before the fill continues
 	// TODO(excise): level 5; MTL_PROBE_VARIANT=literal-provenance.  The fill and the
 	// draw are two different moments, and the dark-world work could not say which
 	// of them moved.  One record per compiled fragment id is taken at the fill and
@@ -981,7 +981,7 @@ namespace mtl
 			words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
 	}
 	// EXCISE-END literal-provenance
-	// EXCISE-BEGIN freeze-fc allow-control-flow: diagnostic-only range: freeze-fc
+	// EXCISE-BEGIN freeze-fc allow-control-flow: the frozen arm returns before the program is bound
 	// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-fc.  The first fill of a
 	// compiled program is kept and replayed into every later fill of the same id,
 	// so the guest's per-frame patch of the ucode tail cannot reach the shader.
@@ -1059,7 +1059,7 @@ namespace mtl
 		}
 	}
 	// EXCISE-END freeze-fc
-	// EXCISE-BEGIN freeze-fs-offset allow-control-flow: diagnostic-only range: freeze-fs-offset
+	// EXCISE-BEGIN freeze-fs-offset allow-control-flow: the frozen arm returns before the offset is applied
 	// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-fs-offset[=<n>].  Every draw
 	// reads the fragment-constant block at the same index instead of the one its
 	// fill selected.  If the strobe stops, the offset the draw reads is the defect
@@ -1484,7 +1484,7 @@ namespace mtl
 			m_ctx->draw_state.dirty.clear(rsx::draw_state_t::group::fragment_constants);
 
 #if MTL_DEBUG_LOGS
-			// EXCISE-BEGIN fp-literal-watch allow-control-flow: diagnostic-only range: fp-literal-watch
+			// EXCISE-BEGIN fp-literal-watch allow-control-flow: the watch arm returns before the literal read
 			// TODO(excise): level 5; every constant quad the shader will read, at
 			// every draw, for the programs whose literal is not uniform (the family
 			// that renders the world).  `bswap32-all` proved the trailing pair is
@@ -1602,7 +1602,7 @@ namespace mtl
 #endif
 
 #if MTL_DEBUG_LOGS
-			// EXCISE-BEGIN fp-ucode-image allow-control-flow: diagnostic-only range: fp-ucode-image
+			// EXCISE-BEGIN fp-ucode-image allow-control-flow: the image arm returns before the block is written
 			// TODO(excise): level 5; the image the offset map came from against the
 			// image this draw reads.  The fill above hands the *live* RSX program to
 			// the shared writer, so a literal the guest has rewritten since the
@@ -2567,7 +2567,7 @@ namespace mtl
 			record.width = m_ctx->fb.layout.width;
 			record.height = m_ctx->fb.layout.height;
 
-			// EXCISE-BEGIN fp-producer-ledger allow-control-flow: diagnostic-only range: fp-producer-ledger
+			// EXCISE-BEGIN fp-producer-ledger allow-control-flow: the ledger arm records the producer and returns
 			// TODO(excise): level 5; an RSX render target whose memory covers a
 			// tracked defect quad is a GPU producer.  Recorded once per distinct
 			// target address per thread, so the cost is a compare per draw.

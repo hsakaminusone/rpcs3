@@ -1,16 +1,6 @@
 #include "stdafx.h"
 
-// EXCISE-BEGIN ppu-cache-flavour
-// TODO(excise): level 5; the dev build's objects may contain the store hook, so
-// they must never share a file name with a release object.  Release removes this
-// define and the fallback below leaves the tag empty.
-#define RPCS3_PPU_OBJECT_FLAVOUR "-dev"
-// EXCISE-END ppu-cache-flavour
-
-#ifndef RPCS3_PPU_OBJECT_FLAVOUR
-#define RPCS3_PPU_OBJECT_FLAVOUR ""
-#endif
-
+#include "Emu/CacheFlavour.h"
 #include "Utilities/ppu_patch.h"
 #include "Utilities/JIT.h"
 #include "Utilities/StrUtil.h"
@@ -5860,7 +5850,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			// whenever PPUTranslator's emitted code changes -- otherwise the old
 			// object is loaded from cache and the change never runs.  v11 emits
 			// the store hook only when a watch is active; v10 always emitted it.
-			fmt::append(obj_name, "v11" RPCS3_PPU_OBJECT_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			fmt::append(obj_name, "v11" RPCS3_CACHE_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())

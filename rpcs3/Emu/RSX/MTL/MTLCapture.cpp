@@ -534,7 +534,7 @@ namespace mtl::capture
 				black, dark, slot.width * slot.height);
 		}
 
-		// EXCISE-BEGIN tape-detail allow-control-flow: diagnostic-only range: tape-detail
+		// EXCISE-BEGIN tape-detail allow-control-flow: the tape arm returns before the draw is taped
 		// TODO(excise): level 5; per-region detail energy for every taped slot, so
 		// the residual blur (H8) is attributed by comparing the world colour target
 		// with the present of the same frame.  Energy is the mean absolute luma
@@ -633,7 +633,7 @@ namespace mtl::capture
 				return a->frame < b->frame;
 			});
 
-			// EXCISE-BEGIN tape-class allow-control-flow: diagnostic-only range: tape-class
+			// EXCISE-BEGIN tape-class allow-control-flow: the tape arm returns before the draw is taped
 			// TODO(excise): level 5; per-present class verdict.  The strobe's
 			// three states are separable on the presented bytes alone (exact
 			// black, exact white, transitional) and the class sequence is what

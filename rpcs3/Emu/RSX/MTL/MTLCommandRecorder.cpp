@@ -41,20 +41,15 @@ namespace mtl
 	// a shipping option; zero keeps the adaptive ring.
 	static u64 upload_ring_presize()
 	{
-		static const u64 value = []() -> u64
+		// EXCISE-BEGIN upload-ring-presize allow-control-flow: the preset returns a ring size; release keeps the adaptive zero
+		if (const char* env = std::getenv("MTL_UPLOAD_RING_PRESIZE_MB"); env && *env)
 		{
-			const char* env = std::getenv("MTL_UPLOAD_RING_PRESIZE_MB");
-
-			if (!env || !*env)
-			{
-				return 0;
-			}
-
 			const u64 mb = std::strtoull(env, nullptr, 10);
 			return utils::align<u64>(mb * 0x100000, 0x1000);
-		}();
+		}
+		// EXCISE-END upload-ring-presize
 
-		return value;
+		return 0;
 	}
 
 	// ST-3: a queue fault is not one condition.  An ignored queue fails every
@@ -115,7 +110,7 @@ namespace mtl
 	}
 #endif // MTL_DIAGNOSTICS
 
-	// EXCISE-BEGIN fault-witness-peers allow-control-flow: diagnostic-only range: fault-witness-peers
+	// EXCISE-BEGIN fault-witness-peers allow-control-flow: the dump returns after the peer witnesses
 	// TODO(excise): level 2; the live recorders, so a loss reported by one queue
 	// can dump the work held by another.  Registration happens after a recorder's
 	// Metal objects exist and removal before they are released; a dump holds this
@@ -1789,7 +1784,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return true;
 	}
 
-	// EXCISE-BEGIN encoder-provenance-impl allow-control-flow: diagnostic-only range: encoder-provenance-impl
+	// EXCISE-BEGIN encoder-provenance-impl allow-control-flow: the provenance arm returns after stamping the encoder
 	// TODO(excise): level 1; see encoder_stamp().
 	const char* command_recorder::encoder_event_name(encoder_event event)
 	{
@@ -1846,7 +1841,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	}
 	// EXCISE-END encoder-provenance-impl
 
-	// EXCISE-BEGIN fault-witness-impl allow-control-flow: diagnostic-only range: fault-witness-impl
+	// EXCISE-BEGIN fault-witness-impl allow-control-flow: the witness returns once the dump is written
 	// TODO(excise): level 2; see note_fault_draw().  A GPU fault is delivered on
 	// the feedback thread after the failing commit has been submitted, so the
 	// RSX thread's "last draw" is unrelated work.  The witness is stamped with the
@@ -2205,7 +2200,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	}
 	// EXCISE-END fault-witness-impl
 
-	// EXCISE-BEGIN encoder-watch-impl allow-control-flow: diagnostic-only range: encoder-watch-impl
+	// EXCISE-BEGIN encoder-watch-impl allow-control-flow: the watch returns before the encoder operation
 	// TODO(excise): level 1; see watch_encoder().
 	void command_recorder::watch_encoder(MTL4::CommandEncoder* encoder, u64 draw)
 	{
@@ -2984,7 +2979,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 	}
 
-	// EXCISE-BEGIN submit-watchdog-impl allow-control-flow: diagnostic-only range: submit-watchdog-impl
+	// EXCISE-BEGIN submit-watchdog-impl allow-control-flow: the watchdog checks and returns without marking a loss
 	void command_recorder::check_submit_watchdog()
 	{
 		// M-17: a diagnostic may not change the path it measures, so this is a
@@ -3365,7 +3360,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// copy destination.
 		if (drawable)
 		{
-			// EXCISE-BEGIN skip-drawable-wait allow-control-flow: diagnostic-only range: skip-drawable-wait
+			// EXCISE-BEGIN skip-drawable-wait allow-control-flow: the switch returns before the drawable wait
 			// TODO(excise): level 5; MTL_PROBE_SKIP_DRAWABLE_WAIT=1.  An A/B run that
 			// leaves the event wait in place and drops only the drawable wait, so a
 			// present timeout can be attributed to one of the two queued waits.  The
@@ -4155,7 +4150,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	}
 
 	void command_recorder::close_encoder()
-	{		// TODO(excise): level 1; block timer.
+	{
+		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/close encoder");
 		if (m_encoder)
 		{
