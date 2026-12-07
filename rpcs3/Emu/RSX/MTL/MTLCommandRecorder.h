@@ -197,6 +197,15 @@ namespace mtl
 			return m_queue_fault.exchange(queue_fault::none, std::memory_order_acq_rel);
 		}
 
+		// C-21: process the commit feedback Metal's dispatch thread has published.
+		// The handler copies one record per commit into a lock-free single-
+		// producer ring; this consumes it on the thread that owns the recorder,
+		// where the fault witness, the device-loss latch and the log may run.  It
+		// is called before every wait slice (MTLTimeline.h) and before every
+		// commit, so a fault ends an in-flight wait instead of leaving the RSX
+		// thread to its timeout.
+		void drain_feedback();
+
 		// Swap in a fresh queue and drop everything recorded against the old one.
 		// The caller has already advanced the completion timeline past the failed
 		// commit, so no waiter is blocked on work the dead queue will never run.
@@ -647,7 +656,6 @@ namespace mtl
 		resolve_params_block alloc_resolve_params();
 		bool allocate_slot(frame_slot& slot);
 		u64 commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer, const char* what);
-		void on_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion);
 
 		// True when the slot's last commit has reached the GPU.  One atomic load,
 		// so a wait that is already satisfied costs the same as a test (SY14).
@@ -909,6 +917,34 @@ namespace mtl
 		// the completion counter advances, so the record is published before the
 		// commit and found by value rather than by the ring cursor.
 		recent_submit* find_recent_submit(u64 value);
+
+		// C-21: one commit feedback, published by Metal's dispatch thread and
+		// consumed by the recorder's own thread.  The producer writes every field
+		// and then publishes `head` with release ordering, so a record the
+		// consumer observes is complete; the consumer returns entries with
+		// `tail`, which the producer tests before it reuses one.  One producer and
+		// one consumer, and each recorder commits from a single thread, so the
+		// ring needs no lock and no per-field atomics.
+		struct feedback_record
+		{
+			u32 index = 0;
+			// 0 for success, or gpu_fault (MTLCommandRecorder.cpp) when the
+			// commit reported an error.
+			u32 fault = 0;
+			u64 value = 0;
+			s64 code = 0;
+			f64 gpu_start = 0.0;
+			f64 gpu_end = 0.0;
+			char message[192]{};
+			char underlying[192]{};
+			const char* what = nullptr;
+		};
+		static constexpr u32 feedback_record_count = 64;
+		feedback_record m_feedback_records[feedback_record_count]{};
+		std::atomic<u32> m_feedback_head{0};
+		std::atomic<u32> m_feedback_tail{0};
+		void post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion);
+		void process_feedback(const feedback_record& record);
 
 		// EXCISE-BEGIN fault-witness-state
 		// TODO(excise): level 2; see note_fault_draw()/note_fault_command().  The

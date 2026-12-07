@@ -150,7 +150,7 @@ namespace mtl
 
 	void frame_output::compose(MTL4::RenderCommandEncoder* encoder, constants_heap& constants, MTL::Texture* target,
 		const present_source& source, const areau& aspect, const areau& display_area,
-		f32 gamma, bool limited_range, bool stereo, rsx::overlays::display_manager* overlays)
+		f32 gamma, bool limited_range, bool stereo, const overlay_list& overlays)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "present/compose");
@@ -207,16 +207,15 @@ namespace mtl
 			}
 		}
 
-		if (!overlays || !overlays->has_visible())
+		if (overlays.empty())
 		{
 			return;
 		}
 
-		// The UI is laid out and updated by the RSX thread, and the run-update chain
-		// must not see a list that the thread is changing (VKPresent.cpp:672).
-		std::lock_guard lock(*overlays);
-
-		for (const auto& view : overlays->get_views())
+		// C-22: the list is the flip's snapshot, taken on the RSX thread while the
+		// manager was locked there, so the present thread iterates it without a
+		// lock and without reaching into RSX core state (VKPresent.cpp:672).
+		for (const auto& view : overlays)
 		{
 			const areau area = view->use_window_space ? display_area : aspect;
 			m_ui.run(encoder, constants, area, target, *view);
@@ -227,40 +226,27 @@ namespace mtl
 	// manager then keeps it in its dirty list until the renderer has dropped the
 	// images it owned (overlay_manager.h:110).  The temporary images belong to this
 	// pass, so the frame that ended retires them here (VKPresent.cpp:256).
-	void frame_output::retire_overlays(rsx::overlays::display_manager* overlays, bool retire_shared)
+	void frame_output::retire_overlays(const std::vector<u32>& uids)
 	{
-		if (!overlays || !overlays->has_dirty())
+		if (uids.empty())
 		{
 			return;
 		}
 
-		overlays->lock_shared();
-
-		std::vector<u32> uids;
-		uids.reserve(overlays->get_dirty().size());
-
-		for (const auto& view : overlays->get_dirty())
-		{
-			m_ui.remove_temp_resources(view->uid);
-			uids.push_back(view->uid);
-		}
-
-		overlays->unlock_shared();
-
 		// B-6: two output tiers (the RSX capture tier and the present tier) hold
-		// their own temporary images for the same uids.  Only the present tier,
-		// which runs after the flip that produced the dirty list, clears the
-		// manager's shared list.  The RSX tier drops its own images here so the
-		// present tier's later dispose cannot take them away first.
-		if (retire_shared)
+		// their own temporary images for the same uids.  Both retire the same
+		// snapshot of removed uids, so neither can take an image the other still
+		// needs; the RSX tier owns the manager's dispose, which runs on its own
+		// thread (C-38).
+		for (u32 uid : uids)
 		{
-			overlays->dispose(uids);
+			m_ui.remove_temp_resources(uid);
 		}
 	}
 
 	void frame_output::request_capture(command_recorder& recorder, constants_heap& constants,
 		const present_source& source, bool screenshot, bool with_overlays,
-		rsx::overlays::display_manager* overlays)
+		const overlay_list& overlays)
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "present/capture");
@@ -287,7 +273,7 @@ namespace mtl
 		// four bytes (an FP16 HDR frame) is composed into a BGRA8 target first.
 		// The overlay composite needs its own image for the same reason: the
 		// overlays must not touch the RSX output that the rest of the frame reads.
-		const bool composite = with_overlays && overlays && overlays->has_visible();
+		const bool composite = with_overlays && !overlays.empty();
 		const bool convert = get_pixel_size(image->pixelFormat()) != 4;
 
 		if (composite || convert)
@@ -350,9 +336,7 @@ namespace mtl
 
 			if (composite)
 			{
-				std::lock_guard lock(*overlays);
-
-				for (const auto& view : overlays->get_views())
+				for (const auto& view : overlays)
 				{
 					m_ui.run(pass_encoder, constants, full, m_capture_target, *view);
 				}

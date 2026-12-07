@@ -891,6 +891,16 @@ namespace mtl
 			return;
 		}
 
+		// C-21: both recorders' feedback rings are drained here, on the thread that
+		// owns them.  A failure is classified and latched before the fault below is
+		// read, so a lost device stops the frame at its start and not mid-pass.
+		m_frame_resources->recorder.drain_feedback();
+
+		if (m_present_resources)
+		{
+			m_present_resources->recorder.drain_feedback();
+		}
+
 		// ST-3: a GPU fault that the queue can survive is recovered here, on the
 		// thread that owns the queue and the surface cache, before any new work is
 		// recorded against a queue the driver stopped accepting.

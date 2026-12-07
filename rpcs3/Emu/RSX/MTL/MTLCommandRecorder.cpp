@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -2383,6 +2384,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			[this](u64 target, u64 timeout_ms) { m_completion_event->waitUntilSignaledValue(target, timeout_ms); },
 			[this] { return m_lost && m_lost->load(std::memory_order_acquire); },
 			[] { return std::chrono::steady_clock::now(); },
+			// C-21: a fault that arrives while this thread waits is processed here,
+			// between the two-millisecond slices, so the loss it latches ends the
+			// wait instead of the timeout doing it.
+			[this] { drain_feedback(); },
 		};
 
 		// G-1: a timeout is a late commit, not a dead device.  Keep waiting, report
@@ -2683,6 +2688,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/begin frame");
+		// C-21: act on any feedback that arrived since the last drain before the
+		// slot test, so a failed commit is classed as such here and the frame ring
+		// stops on the thread that owns it.
+		drain_feedback();
 		frame_slot& slot = m_slots[m_slot];
 
 		// The slot returns only after its last commit (HLD-04 §3.2).  The wait is
@@ -4263,6 +4272,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer, const char* what)
 	{
 		stats::get().commits.fetch_add(1, std::memory_order_relaxed);
+		// C-21: the feedback ring is drained on this thread, so a commit does not
+		// run ahead of a failure the previous one already reported.
+		drain_feedback();
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/commit slot");
 		// A commit takes its own options, and Metal keeps them until the feedback is
@@ -4371,7 +4383,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 							if (owner->recorder)
 							{
-								owner->recorder->on_feedback(index, feedback, what, completion);
+								owner->recorder->post_feedback(index, feedback, what, completion);
 							}
 						}
 
@@ -4437,14 +4449,87 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return nullptr;
 	}
 
-	void command_recorder::on_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion)
+	// C-21: the producer half.  Metal's dispatch thread may not touch RSX state
+	// (the submit ring, the witness rings, the queue latch, the log), so it copies
+	// the feedback into the lock-free ring and returns.  The error classification
+	// and its underlying text are read here, while the error object is still
+	// valid; everything else happens on the thread that drains the ring.
+	void command_recorder::post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion)
 	{
-		// TODO(excise): level 1; block timer.
-		MTL_PERF_SCOPE(1, "recorder/feedback");
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "recorder/feedback events", 1);
 		// TODO(excise): level 2; the commit feedback arrived (area M session classifier).
 		MTL_PROBE_LATCH(2, "frame/feedback delivered");
+
+		const u32 head = m_feedback_head.load(std::memory_order_relaxed);
+		const u32 next = (head + 1) % feedback_record_count;
+
+		if (next == m_feedback_tail.load(std::memory_order_acquire))
+		{
+			// The RSX thread has not drained a whole ring.  A dropped record costs a
+			// diagnostic line, not a result, and the frame ring is already stopped;
+			// one line says why the witness is incomplete.
+			rsx_log.error("Metal 4: %s recorder feedback ring overflowed; one commit feedback was dropped", m_debug_name);
+			return;
+		}
+
+		feedback_record& record = m_feedback_records[head];
+		record.index = index;
+		record.value = completion;
+		record.what = what;
+		record.gpu_start = feedback->GPUStartTime();
+		record.gpu_end = feedback->GPUEndTime();
+		record.fault = 0;
+		record.code = 0;
+		record.message[0] = '\0';
+		record.underlying[0] = '\0';
+
+		if (NS::Error* const error = feedback->error())
+		{
+			std::string detail;
+			record.fault = static_cast<u32>(classify_gpu_fault(error, detail));
+			record.code = error->code();
+
+			if (NS::String* const description = error->localizedDescription())
+			{
+				std::snprintf(record.message, sizeof(record.message), "%s",
+					description->utf8String() ? description->utf8String() : "no description");
+			}
+			else
+			{
+				std::snprintf(record.message, sizeof(record.message), "no description");
+			}
+
+			std::snprintf(record.underlying, sizeof(record.underlying), "%s", detail.c_str());
+		}
+
+		m_feedback_head.store(next, std::memory_order_release);
+	}
+
+	void command_recorder::drain_feedback()
+	{
+		u32 tail = m_feedback_tail.load(std::memory_order_relaxed);
+		u32 head = m_feedback_head.load(std::memory_order_acquire);
+
+		while (tail != head)
+		{
+			process_feedback(m_feedback_records[tail]);
+			tail = (tail + 1) % feedback_record_count;
+			m_feedback_tail.store(tail, std::memory_order_release);
+			head = m_feedback_head.load(std::memory_order_acquire);
+		}
+	}
+
+	void command_recorder::process_feedback(const feedback_record& record)
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "recorder/feedback");
+
+		const u32 index = record.index;
+		const char* const what = record.what;
+		const u64 completion = record.value;
+		const f64 gpu_start = record.gpu_start;
+		const f64 gpu_end = record.gpu_end;
 
 		// The record is published before the commit, so this also resolves a
 		// feedback delivered synchronously from inside m_queue->commit().  The GPU
@@ -4455,8 +4540,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (recent)
 		{
-			recent->gpu_start.store(feedback->GPUStartTime(), std::memory_order_relaxed);
-			recent->gpu_end.store(feedback->GPUEndTime(), std::memory_order_relaxed);
+			recent->gpu_start.store(gpu_start, std::memory_order_relaxed);
+			recent->gpu_end.store(gpu_end, std::memory_order_relaxed);
 
 			// C-26: the system abandons a cross-queue wait after about four
 			// seconds.  The dependent commit then starts with the waited timeline
@@ -4466,7 +4551,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			const u64 wait = recent->wait_value.load(std::memory_order_relaxed);
 			MTL::SharedEvent* const event = recent->wait_event.load(std::memory_order_relaxed);
 			const u64 submitted_ns = recent->submitted_ns.load(std::memory_order_relaxed);
-			const f64 start = feedback->GPUStartTime();
+			const f64 start = gpu_start;
 
 			if (wait && event && submitted_ns && start > 0.0)
 			{
@@ -4489,7 +4574,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			}
 		}
 
-		if (NS::Error* error = feedback->error())
+		if (record.fault)
 		{
 			if (recent)
 			{
@@ -4511,14 +4596,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// TODO(excise): level 2; the commit failed (area F, Metal faults).
 			MTL_PROBE_LATCH(2, "fault/commit failed");
 
-			const char* message = (error->localizedDescription()) ? error->localizedDescription()->utf8String() : "no description";
-			const NS::Integer code = error->code();
+			const char* const message = record.message;
+			const NS::Integer code = record.code;
 
-			// ST-3: classify the fault from the underlying error, not only the
-			// top-level timeout, and put the classification and the underlying text
-			// in the fatal line.  A GPU fault is never deferred.
-			std::string underlying_detail;
-			const gpu_fault fault = classify_gpu_fault(error, underlying_detail);
+			// ST-3: the fault was classified on the feedback thread, while the error
+			// object was valid; the classification and its underlying text travel in
+			// the mailbox.  A GPU fault is never deferred.
+			const std::string underlying_detail = record.underlying;
+			const gpu_fault fault = static_cast<gpu_fault>(record.fault);
 			static constexpr const char* fault_names[] = { "none", "hang", "ignored", "revoked", "removed", "oom", "other" };
 			const char* fault_name = fault_names[static_cast<u32>(fault)];
 
@@ -4705,33 +4790,33 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		// EXCISE-BEGIN feedback-lag
-		if (feedback->GPUEndTime() > 0.0)
+		if (gpu_end > 0.0)
 		{
 			// TODO(excise): level 1; instantaneous value.
-			MTL_PERF_GAUGE(1, "recorder/feedback lag us", (debug_now_seconds() - feedback->GPUEndTime()) * 1e6);
+			MTL_PERF_GAUGE(1, "recorder/feedback lag us", (debug_now_seconds() - gpu_end) * 1e6);
 		}
 		// EXCISE-END feedback-lag
 
 		// TODO(excise): temporary diagnostic; the frame's GPU execution and the time
 		// it queued behind earlier frames tell a GPU-bound frame from a display-bound
 		// one, which the present rows alone cannot.
-		if (feedback->GPUEndTime() > feedback->GPUStartTime() && feedback->GPUStartTime() > 0.0)
+		if (gpu_end > gpu_start && gpu_start > 0.0)
 		{
 			// TODO(excise): level 1; instantaneous value.
-			MTL_PERF_GAUGE(1, "frame/gpu us", (feedback->GPUEndTime() - feedback->GPUStartTime()) * 1e6);
-			// The commit stamp is written on the RSX thread, so it is read once here
-			// rather than taken as a plain value on this callback thread.
+			MTL_PERF_GAUGE(1, "frame/gpu us", (gpu_end - gpu_start) * 1e6);
+			// The commit stamp is written by this thread before the commit, so it is
+			// read once here and not taken as a plain value on another thread.
 			const f64 committed = m_slots[index].diagnostic_commit_time.load(std::memory_order_relaxed);
 			// TODO(excise): level 1; instantaneous value.
-			MTL_PERF_GAUGE(1, "frame/gpu wait us", (feedback->GPUStartTime() - committed) * 1e6);
+			MTL_PERF_GAUGE(1, "frame/gpu wait us", (gpu_start - committed) * 1e6);
 		}
 
 		// TODO(excise): level 4; deep-probe line.
 		MTL_NOTE(4, "Metal 4: feedback for slot %u: gpu %.3f..%.3f, commit %.3f, start lag %.3f, delivery lag %.3f",
-			index, feedback->GPUStartTime(), feedback->GPUEndTime(),
+			index, gpu_start, gpu_end,
 			m_slots[index].diagnostic_commit_time.load(std::memory_order_relaxed),
-			feedback->GPUStartTime() - m_slots[index].diagnostic_commit_time.load(std::memory_order_relaxed),
-			debug_now_seconds() - feedback->GPUEndTime());
+			gpu_start - m_slots[index].diagnostic_commit_time.load(std::memory_order_relaxed),
+			debug_now_seconds() - gpu_end);
 
 		// The feedback is the error and timing channel; completion is the timeline
 		// value the queue signals (A-3).

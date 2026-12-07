@@ -41,6 +41,11 @@ namespace mtl
 		std::function<bool()> lost;
 		// The monotone clock the deadline is measured against.
 		std::function<std::chrono::steady_clock::time_point()> now;
+		// Work the owner wants run between slices (C-21: the RSX thread drains
+		// the commit-feedback mailbox, so a fault that arrives during this wait
+		// is acted on at once and can end it, instead of the driver's thread
+		// touching recorder state).  Optional.
+		std::function<void()> poll;
 	};
 
 	// Wait for `value` with a bounded deadline.  This is the only place the RSX
@@ -53,6 +58,11 @@ namespace mtl
 
 		while (backend.signaled() < value)
 		{
+			if (backend.poll)
+			{
+				backend.poll();
+			}
+
 			if (backend.lost())
 			{
 				return wait_status::lost;

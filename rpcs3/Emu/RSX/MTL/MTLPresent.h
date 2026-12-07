@@ -10,12 +10,15 @@
 #include "MTLUpscaler.h"
 
 #include <array>
+#include <memory>
+#include <vector>
 
 class GSFrameBase;
 
 namespace rsx::overlays
 {
 	class display_manager;
+	struct overlay;
 }
 
 namespace mtl
@@ -23,6 +26,11 @@ namespace mtl
 	class command_recorder;
 	class constants_heap;
 	class resource_manager;
+
+	// C-22: the overlay list a composition draws, captured on the RSX thread.  A
+	// shared_ptr copy keeps an overlay alive after the manager drops it, so the
+	// present thread never dereferences an object the RSX thread is editing.
+	using overlay_list = std::vector<std::shared_ptr<rsx::overlays::overlay>>;
 
 	// The frame's RSX output (VKPresent.cpp:544).  `image2` is the second eye of a
 	// stereo frame and stays null otherwise.
@@ -61,6 +69,13 @@ namespace mtl
 		u32 video_height = 0;
 		u32 video_state = 0;
 
+		// C-22: the overlays to draw and the uids that left the active list
+		// before this flip, both snapshotted on the RSX thread when the request is
+		// queued.  The composition therefore reads no RSX core state, and both
+		// output tiers retire the same uid set (C-38).
+		overlay_list overlays;
+		std::vector<u32> retire_overlays;
+
 		// N40: the RSX completion this composition must wait for when it runs on
 		// its own queue.  The value is the flip's last commit, so every write to
 		// `source` is visible before the present reads it.  Null when the frame
@@ -97,7 +112,7 @@ namespace mtl
 		// overlays lay out in (VKPresent.cpp:674).
 		void compose(MTL4::RenderCommandEncoder* encoder, constants_heap& constants, MTL::Texture* target,
 			const present_source& source, const areau& aspect, const areau& display_area,
-			f32 gamma, bool limited_range, bool stereo, rsx::overlays::display_manager* overlays);
+			f32 gamma, bool limited_range, bool stereo, const overlay_list& overlays);
 
 		// Run the FSR 1 upscale when the user asked for it and return the source the
 		// compose should draw, or `source` unchanged.  The result is the aspect
@@ -112,7 +127,7 @@ namespace mtl
 		// wrote them has completed (HLD-06 §2.7).
 		void request_capture(command_recorder& recorder, constants_heap& constants,
 			const present_source& source, bool screenshot, bool with_overlays,
-			rsx::overlays::display_manager* overlays);
+			const overlay_list& overlays);
 
 		// The slot's previous frame has completed, so its capture is readable.
 		void on_slot_complete(u32 slot);
@@ -120,10 +135,10 @@ namespace mtl
 		// Hand the slot's completed capture to the frame.  False when it holds none.
 		bool deliver(u32 slot, GSFrameBase& frame);
 
-		// Drop the temporary images of every overlay that left the manager's active
-		// list, then retire those overlays.  A frame calls this once, after it
+		// Drop the temporary images of the overlays whose uids left the active list
+		// before the flip this frame composed.  A frame calls this once, after it
 		// submitted its output (GLPresent.cpp:283, VKPresent.cpp:256).
-		void retire_overlays(rsx::overlays::display_manager* overlays, bool retire_shared = true);
+		void retire_overlays(const std::vector<u32>& uids);
 
 	private:
 		// One pending capture per frame slot, so a readback never races the frame

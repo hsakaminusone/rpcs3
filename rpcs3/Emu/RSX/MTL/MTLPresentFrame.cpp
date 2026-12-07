@@ -22,6 +22,7 @@
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
 #include "Emu/RSX/Overlays/overlay_debug_overlay.h"
+#include "Emu/RSX/Overlays/overlay_manager.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
 #include "Emu/system_config.h"
@@ -1263,6 +1264,28 @@ namespace mtl
 
 		present_source source{ image, image2, buffer_width, buffer_height };
 
+		// C-22: the overlay list and the uids that left the active list are RSX
+		// core state, and the composition runs on the present thread.  Snapshot
+		// both once, here, while the RSX thread owns them: the shared_ptr copies
+		// keep an overlay alive after the manager drops it, and both output tiers
+		// retire the same uid set (C-38).
+		mtl::overlay_list overlay_views;
+		std::vector<u32> retired_overlays;
+
+		if (rsx::overlays::display_manager* const manager = RSX(m_ctx)->overlay_manager())
+		{
+			manager->lock_shared();
+
+			overlay_views.assign(manager->get_views().begin(), manager->get_views().end());
+
+			for (const auto& view : manager->get_dirty())
+			{
+				retired_overlays.push_back(view->uid);
+			}
+
+			manager->unlock_shared();
+		}
+
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 5; MTL_PROBE_VARIANT=freeze-present[=<frames>].  A
 		// capture window latches the current source and the output chain then draws
@@ -1311,7 +1334,7 @@ namespace mtl
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "present/flip/capture");
 			resources.output.request_capture(resources.recorder, resources.constants, source, user_asked_for_screenshot,
-				g_cfg.video.record_with_overlays.get(), RSX(m_ctx)->overlay_manager());
+				g_cfg.video.record_with_overlays.get(), overlay_views);
 		}
 
 #if MTL_DEBUG_LOGS
@@ -1384,6 +1407,11 @@ namespace mtl
 
 		mtl::present_request request{};
 		request.source = handover_source;
+
+		// C-22: the composition draws this snapshot instead of reaching into the
+		// RSX overlay manager from the present thread.
+		request.overlays = std::move(overlay_views);
+		request.retire_overlays = retired_overlays;
 
 		// The compose reads the AV state on the present thread.  Capture it here,
 		// while the RSX thread still owns it, instead of reading avconf from the
@@ -1473,9 +1501,28 @@ namespace mtl
 			// N38: the RSX-side output tier still needs the retire for the
 			// capture-with-overlays renderer.  The present ring's output tier is
 			// present-owned and is retired by the present thread after its compose.
-			// B-6: drop this tier's temporary images, but leave the manager's shared
-			// dirty list for the present tier, which owns the final dispose.
-			resources.output.retire_overlays(RSX(m_ctx)->overlay_manager(), false);
+			// B-6/C-38: both tiers retire the flip's uid snapshot, so a uid that went
+			// dirty after the snapshot stays on the manager's dirty list for the next
+			// flip instead of losing this tier's images.
+			resources.output.retire_overlays(retired_overlays);
+
+			// C-22: the manager's dispose is RSX core state.  The present worker
+			// publishes the uids it retired, so the dispose runs here, on the thread
+			// that owns the manager, and not on the present thread.
+			if (rsx::overlays::display_manager* const manager = RSX(m_ctx)->overlay_manager())
+			{
+				std::vector<u32> disposed;
+
+				{
+					std::lock_guard lock(m_overlay_dispose_mutex);
+					disposed.swap(m_overlay_dispose);
+				}
+
+				if (!disposed.empty())
+				{
+					manager->dispose(disposed);
+				}
+			}
 
 			// The cache retires the temporary subresources and the predictor state of
 			// the frame that just ended (GLPresent.cpp:535).
@@ -1743,11 +1790,19 @@ namespace mtl
 
 				// A-9: the present ring's overlay temporary images belong to the
 				// composition that just ran, so the present side retires them here
-				// rather than the RSX flip touching present-owned state.  The overlay
-				// manager is locked by the retire, as it is by the compose.
+				// rather than the RSX flip touching present-owned state.  C-22: the
+				// uids come from the request's snapshot, and the manager's dispose is
+				// handed back to the RSX thread, so this thread reads no RSX state.
 				if (m_present_resources)
 				{
-					m_present_resources->output.retire_overlays(RSX(m_ctx)->overlay_manager());
+					m_present_resources->output.retire_overlays(request->retire_overlays);
+
+					if (!request->retire_overlays.empty())
+					{
+						std::lock_guard lock(m_overlay_dispose_mutex);
+						m_overlay_dispose.insert(m_overlay_dispose.end(),
+							request->retire_overlays.begin(), request->retire_overlays.end());
+					}
 				}
 
 				// F-6: publish the present queue's timeline value once the composition
@@ -1977,7 +2032,7 @@ namespace mtl
 			emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
 
 			resources.output.compose(encoder, resources.constants, drawable, output_source, aspect, display_area,
-				request.gamma, request.limited_range, request.stereo, RSX(m_ctx)->overlay_manager());
+				request.gamma, request.limited_range, request.stereo, request.overlays);
 		}
 		else
 		{

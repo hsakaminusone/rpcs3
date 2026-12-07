@@ -275,6 +275,13 @@ namespace mtl
 		// A flip that never blocks the RSX thread is worth a stale display frame.
 		std::atomic<u64> m_present_dropped{0};
 
+		// C-22: the overlay uids the present worker retired for its own output
+		// tier.  The overlay manager is RSX core state, so its dispose runs on the
+		// RSX thread; the worker hands the uids back here and the next flip drains
+		// them.
+		std::mutex m_overlay_dispose_mutex;
+		std::vector<u32> m_overlay_dispose;
+
 		// Write the bound surfaces into the context's layout identity and tell the
 		// caches which ranges the surface store now owns.
 		void reconcile_render_targets();
