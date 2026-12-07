@@ -208,29 +208,20 @@ namespace mtl
 
 			const u32 source_size = get_pixel_size(tex->pixelFormat());
 
-			if (!source_size || source_size != pixel_size)
-			{
-				// One report per run: a format pair the display cannot bitcast is a
-				// guest/driver condition, not a per-frame event.
-				static bool bitcast_refused_reported = false;
-
-				if (!bitcast_refused_reported)
-				{
-					bitcast_refused_reported = true;
-					rsx_log.error("Metal 4: display format 0x%x cannot be bitcast from the present source (source %u bytes, expected %u)",
-						format, source_size, pixel_size);
-				}
-
-				return;
-			}
-
 			const u32 convert_width = static_cast<u32>(tex->width());
 			const u32 convert_height = static_cast<u32>(tex->height());
 			MTL::Texture*& convert = m_flip_convert[eye];
 
-			if (!convert || convert->width() != convert_width || convert->height() != convert_height ||
-				convert->pixelFormat() != expected_format)
+			// The conversion image, in the format the display expects, at the
+			// source's own size.  Both routes below fill it.
+			const auto ensure_convert = [&]() -> MTL::Texture*
 			{
+				if (convert && convert->width() == convert_width && convert->height() == convert_height &&
+					convert->pixelFormat() == expected_format)
+				{
+					return convert;
+				}
+
 				if (convert)
 				{
 					resources.resources.defer_release(convert);
@@ -248,10 +239,50 @@ namespace mtl
 
 				if (!convert)
 				{
-					return;
+					return nullptr;
 				}
 
 				resources.resources.make_persistent(convert);
+				return convert;
+			};
+
+			if (!source_size || source_size != pixel_size)
+			{
+				// C-34: a pair whose texels are different sizes cannot be bitcast, but
+				// the guest bytes are still the display's bytes.  When a
+				// bit-preserving route exists (a 16-bit colour word read under the
+				// display's 16-bit format, and so on), the copy kernel reinterprets
+				// them into the conversion image instead of the frame being dropped.
+				if (MTL::Texture* target = ensure_convert())
+				{
+					const areai full_rect = { 0, 0, static_cast<s32>(convert_width), static_cast<s32>(convert_height) };
+					const command_recorder::typeless_region source_region{ tex, full_rect, 0, 0, 0, false };
+					const command_recorder::typeless_region target_region{ target, full_rect, 0, 0, 0, false };
+
+					if (resources.recorder.copy_typeless(resources.recorder, source_region, target_region))
+					{
+						tex = target;
+						return;
+					}
+				}
+
+				// One report per run: a format pair the display can neither bitcast
+				// nor reinterpret is a guest/driver condition, not a per-frame event.
+				static bool bitcast_refused_reported = false;
+
+				if (!bitcast_refused_reported)
+				{
+					bitcast_refused_reported = true;
+					rsx_log.error("Metal 4: display format 0x%x cannot be bitcast from the present source (source %u bytes, expected %u)",
+						format, source_size, pixel_size);
+				}
+
+				return;
+			}
+
+			if (!ensure_convert())
+			{
+				return;
 			}
 
 			// A texture-to-texture copy would need two pixel formats Metal treats as

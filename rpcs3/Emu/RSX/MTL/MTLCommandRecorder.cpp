@@ -384,6 +384,16 @@ kernel void rsx_swap_16(device uint* data [[buffer(0)]], uint i [[thread_positio
 			return false;
 		}
 
+		// C-28: the range is guest-derived.  A dispatch past the end of the buffer
+		// writes into whatever neighbours it in the heap, so it is clamped to the
+		// allocation here rather than trusted.
+		if (offset >= buffer->length())
+		{
+			return false;
+		}
+
+		size = std::min<u64>(size, buffer->length() - offset);
+
 		const bool has_first = first != typeless_shuffle::none;
 		const bool has_second = second != typeless_shuffle::none;
 
