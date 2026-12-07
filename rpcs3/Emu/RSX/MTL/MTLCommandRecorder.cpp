@@ -419,6 +419,16 @@ kernel void rsx_swap_16(device uint* data [[buffer(0)]], uint i [[thread_positio
 		return emit_barrier(encoder, barrier_spec{MTL::StageDispatch, consumer, MTL4::VisibilityOptionDevice, false});
 	}
 
+	bool command_recorder::can_swap_bytes(u32 element_size) const
+	{
+		if (element_size != 2 && element_size != 4)
+		{
+			return false;
+		}
+
+		return shuffle_pipeline((element_size == 2) ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32) != nullptr;
+	}
+
 	bool command_recorder::swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size)
 	{
 		if (!encoder || !buffer || !size || (element_size != 2 && element_size != 4))

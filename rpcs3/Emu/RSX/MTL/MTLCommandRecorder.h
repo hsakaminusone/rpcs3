@@ -354,6 +354,12 @@ namespace mtl
 		// order bytes as host-order.
 		bool swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size);
 
+		// C-16: whether swap_bytes can run at all on this device.  A caller that
+		// has not encoded its fill yet asks first, because encoding the GPU copy
+		// and then discovering the kernel is refused would leave the CPU path
+		// racing that copy.
+		bool can_swap_bytes(u32 element_size) const;
+
 		// N10: run the two-pass colour shuffle the planner chose (MTLFormats.h,
 		// plan_typeless_shuffle) over `size` bytes of `buffer`, with `producer` and
 		// `consumer` naming the stages around it.  The passes and the edges are

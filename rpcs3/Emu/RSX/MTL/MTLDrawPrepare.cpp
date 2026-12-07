@@ -1831,6 +1831,17 @@ u32 diagnostic_sampled_count = 0;
 			// so the draw needs a depth attachment to mirror.  With none the hardware
 			// test leaves the coverage mask untouched, which is what happens here.
 			fragment_key.ctrl |= RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION;
+
+			// C-7: the mirror repeats the attachment's type and sample count, so a
+			// multisampled depth buffer needs the multisampled declaration and the
+			// per-sample fetch.  The promotion is the one the graph engine already
+			// applies to the emulated depth compare; without it this variant would
+			// declare a plain texture2D over a multisample image and read sample
+			// zero for every fragment.
+			if (frame.attachments.sample_count() > 1)
+			{
+				fragment_key.ctrl |= RSX_SHADER_CONTROL_ROP_MULTISAMPLED;
+			}
 		}
 		// The guest bit can be set while the bound surface is still single-sample;
 		// a mask write on a one-sample target has no effect but still forces the
@@ -1846,8 +1857,11 @@ u32 diagnostic_sampled_count = 0;
 		// comparing keys, and a draw-state group change does not clear it.  The N4
 		// bits are not part of the guest program, so a toggle between draws has to
 		// invalidate it here or the old variant is reused (R3-8).
+		// C-7: the multisampled promotion is added here rather than by the core, so
+		// it is part of what the hint must notice changing between draws.
 		const u32 emulation_bits = fragment_key.ctrl &
-			(RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION | RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION);
+			(RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION | RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION |
+				RSX_SHADER_CONTROL_ROP_MULTISAMPLED);
 
 		if (emulation_bits != m_last_emulation_bits)
 		{
@@ -1889,7 +1903,6 @@ u32 diagnostic_sampled_count = 0;
 		// state interpreter-only mode may wait on; a refusal or a failed link is
 		// what the synchronous real build covers.
 		interpreter_status interpreter_state = interpreter_status::refused;
-		bool interpreter_requested = false;
 		pipeline_properties interpreter_properties = properties;
 
 		if (interpreter_only || !program || !program->state)
@@ -1901,8 +1914,6 @@ u32 diagnostic_sampled_count = 0;
 				frame.interpreter.build_request(*m_ctx, m_ctx->program.vertex_program, fragment_key,
 					m_ctx->program.vp_metadata, m_ctx->program.fp_metadata, interpreted_request))
 			{
-				interpreter_requested = true;
-
 				// The interpreter declares only the outputs it writes.  The real
 				// pipeline still sees the unmodified mask, so the trim is a copy.
 				for (u32 index = interpreted_request.output_count; index < interpreter_properties.write_mask.size(); ++index)

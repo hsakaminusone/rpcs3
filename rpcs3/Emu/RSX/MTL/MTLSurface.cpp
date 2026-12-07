@@ -1054,15 +1054,35 @@ namespace mtl
 					return false;
 				}
 
+				// C-16: the exchange path is chosen before the fill is encoded.  The
+				// GPU copy would otherwise be in flight when the CPU path discovered
+				// the kernel was unavailable and wrote the same bytes.
+				if (cmd.can_swap_bytes(element_size))
 				{
 					// R1-window: a range that was mapped after the window import resolves
 					// to its own import; the common case is still the window.
 					u32 source_offset = base_addr;
 					MTL::Buffer* source = m_resources->guest_buffer_for(base_addr, staging_size, source_offset);
 					encoder->copyFromBuffer(source, source_offset, staging.buffer, staging.offset, staging_size);
-				}
 
-				cmd.swap_bytes(encoder, staging.buffer, staging.offset, staging_size, element_size);
+					if (!cmd.swap_bytes(encoder, staging.buffer, staging.offset, staging_size, element_size))
+					{
+						rsx_log.error("Metal 4: the surface background byte exchange was refused after the fill was encoded");
+						return false;
+					}
+				}
+				else
+				{
+					const u8* guest = m_resources->guest_contents_for(base_addr, staging_size);
+
+					if (!guest)
+					{
+						return false;
+					}
+
+					std::memcpy(staging.data, guest, staging_size);
+					swap_guest_words(staging.data, staging_size, element_size);
+				}
 
 				encoder->copyFromBuffer(staging.buffer, staging.offset, rsx_pitch, staging_size,
 					MTL::Size::Make(target_w, target_h, 1),
@@ -1380,7 +1400,16 @@ namespace mtl
 			return plane;
 		};
 
-		if (!depth_decode && !packed_convert && !scaled)
+		// T2: swap only when this surface format's guest words are big-endian, as
+		// the shared format table says.  Depth is always swapped.  C-16: the path
+		// is chosen before the fill is encoded, so a device without the exchange
+		// kernel takes the CPU conversion below instead of staging through a GPU
+		// copy whose words it would then have to reverse in place.
+		const bool needs_swap = m_depth || rsx::get_compatible_gcm_format(color_format).second;
+		const u32 element_size = needs_swap ? guest_endian_element_size(bpp) : 0;
+		const bool gpu_exchange = !element_size || cmd.can_swap_bytes(element_size);
+
+		if (!depth_decode && !packed_convert && !scaled && gpu_exchange)
 		{
 			// Unscaled colour: the guest row is the host row and the guest pitch is
 			// the blit row pitch, so the GPU can fill the staging buffer directly.
@@ -1401,14 +1430,22 @@ namespace mtl
 			// texture copy has not written yet (S1).
 			emit_barrier(encoder, barrier_spec{ MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false });
 
-			// T2: swap only when this surface format's guest words are big-endian,
-			// as the shared format table says.  Depth is always swapped.
-			const bool needs_swap = m_depth || rsx::get_compatible_gcm_format(color_format).second;
-			if (needs_swap)
+			if (element_size)
 			{
-				if (const u32 element_size = guest_endian_element_size(bpp))
+				if (!cmd.swap_bytes(encoder, scratch.buffer, scratch.offset, span, element_size))
 				{
-					cmd.swap_bytes(encoder, scratch.buffer, scratch.offset, span, element_size);
+					// The kernel was available at the query and refused at the encode.
+					// Exchange the staged bytes on the CPU after one bounded wait, as
+					// the unaligned path below does.
+					cmd.flush_for_readback();
+					swap_guest_words(static_cast<u8*>(scratch.data) + row_offset, bytes, element_size);
+
+					if (u8* const dst = static_cast<u8*>(target->contents()))
+					{
+						std::memcpy(dst + dst_offset, static_cast<u8*>(scratch.data) + row_offset, bytes);
+					}
+
+					return;
 				}
 			}
 

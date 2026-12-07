@@ -10,6 +10,38 @@ namespace mtl
 		return decoded_remap.remap<MTL::TextureSwizzle>(layout, MTL::TextureSwizzleZero, MTL::TextureSwizzleOne);
 	}
 
+	void swap_guest_words(void* data, u64 size, u32 element_size)
+	{
+		u8* const bytes = static_cast<u8*>(data);
+
+		if (!bytes)
+		{
+			return;
+		}
+
+		if (element_size == 2)
+		{
+			for (u64 offset = 0; offset + 2 <= size; offset += 2)
+			{
+				const u8 first = bytes[offset];
+				bytes[offset] = bytes[offset + 1];
+				bytes[offset + 1] = first;
+			}
+		}
+		else if (element_size == 4)
+		{
+			for (u64 offset = 0; offset + 4 <= size; offset += 4)
+			{
+				const u8 first = bytes[offset];
+				const u8 second = bytes[offset + 1];
+				bytes[offset] = bytes[offset + 3];
+				bytes[offset + 1] = bytes[offset + 2];
+				bytes[offset + 2] = second;
+				bytes[offset + 3] = first;
+			}
+		}
+	}
+
 	texture* texture::get_view(const rsx::texture_channel_remap_t& remap)
 	{
 		if (m_image != this)

@@ -75,6 +75,13 @@ namespace mtl
 	// remap vector (GLTexture.cpp:894).
 	std::array<MTL::TextureSwizzle, 4> apply_swizzle_remap(const std::array<MTL::TextureSwizzle, 4>& layout, const rsx::texture_channel_remap_t& decoded_remap);
 
+	// Reverse every 16- or 32-bit element in place.  It is the CPU half of the
+	// byte-exchange kernel (P-13): a staging buffer that holds guest big-endian
+	// words is brought to host order before the GPU reads it.  Callers use it
+	// when the kernel is unavailable, so the bytes a blit reads are never wrong
+	// (C-16).
+	void swap_guest_words(void* data, u64 size, u32 element_size);
+
 	// Every texture (root or view) gets a process-unique id.  An id is never
 	// reused, so a unit's resolved binding can be matched against a retirement
 	// without keeping a pointer that the retirement destroys.

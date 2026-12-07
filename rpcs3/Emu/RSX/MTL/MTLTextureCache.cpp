@@ -40,36 +40,6 @@ namespace mtl
 		}
 	}
 
-	// The CPU fallback for P-13's GPU exchange.  The staging holds guest big-endian
-	// words; reversing each element restores host order.  It runs only when the
-	// shuffle kernel is unavailable, so the bytes the blit reads are never wrong.
-	static void swap_staging_words(void* data, u64 size, u32 element_size)
-	{
-		u8* const bytes = static_cast<u8*>(data);
-
-		if (element_size == 2)
-		{
-			for (u64 offset = 0; offset + 2 <= size; offset += 2)
-			{
-				const u8 first = bytes[offset];
-				bytes[offset] = bytes[offset + 1];
-				bytes[offset + 1] = first;
-			}
-		}
-		else if (element_size == 4)
-		{
-			for (u64 offset = 0; offset + 4 <= size; offset += 4)
-			{
-				const u8 first = bytes[offset];
-				const u8 second = bytes[offset + 1];
-				bytes[offset] = bytes[offset + 3];
-				bytes[offset + 1] = bytes[offset + 2];
-				bytes[offset + 2] = second;
-				bytes[offset + 3] = first;
-			}
-		}
-	}
-
 	texture_extent normalize_texture_extent(MTL::TextureType type, u16 width, u16 height, u16 depth, u8 mipmaps)
 	{
 		texture_extent extent;
@@ -582,7 +552,7 @@ namespace mtl
 					!cmd.swap_bytes(encoder, staging.buffer, staging.offset + span.offset,
 						span.size, span.swap_element_size))
 				{
-					swap_staging_words(staging_data, span.size, span.swap_element_size);
+					swap_guest_words(staging_data, span.size, span.swap_element_size);
 				}
 
 				encoder->copyFromBuffer(staging.buffer, staging.offset + span.offset,
@@ -1301,7 +1271,7 @@ namespace mtl
 		{
 			// P-13 fallback: the GPU could not exchange the words, and the wait
 			// above makes the bytes valid, so the CPU restores guest order now.
-			swap_staging_words(static_cast<u8*>(m_staging->value()->contents()) + m_deferred_swap_offset,
+			swap_guest_words(static_cast<u8*>(m_staging->value()->contents()) + m_deferred_swap_offset,
 				m_deferred_swap_length, m_deferred_swap_element);
 			m_deferred_swap_element = 0;
 		}
