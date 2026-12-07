@@ -59,10 +59,6 @@ namespace mtl
 		void create_color(u32 address, rsx::surface_color_format format, u16 width, u16 height, u16 pitch, rsx::surface_antialiasing antialias, const rsx::surface_scaling_config_t& scaling);
 		void create_depth(u32 address, rsx::surface_depth_format2 format, u16 width, u16 height, u16 pitch, rsx::surface_antialiasing antialias, const rsx::surface_scaling_config_t& scaling);
 
-		// Write a byte range of the surface into the guest window, for the DMA path
-		// (surface_store.h:1001).
-		void write_to_memory(command_recorder& cmd, MTL::Buffer* target, u32 dst_offset, u32 src_offset, u32 write_length);
-
 		// The depth-input mirror (REALISATION.md, "The depth/stencil-as-texture
 		// cluster").  A render pass cannot read the texture it holds as its depth
 		// attachment, so the emulated depth compare samples a copy.  The mirror

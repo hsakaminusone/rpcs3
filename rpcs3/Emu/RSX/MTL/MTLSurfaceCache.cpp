@@ -341,60 +341,6 @@ namespace mtl
 		return result;
 	}
 
-	void surface_cache_traits::write_render_target_to_memory(command_list_type cmd, buffer_object_type bo, surface_type surface, u32 dst_offset, u32 src_offset, u32 write_length)
-	{
-		// The read makes the contents valid first: a pending resolve or an
-		// uninitialised background would otherwise be copied out stale
-		// (VKRenderTargets.h:643).
-		surface->read_barrier(cmd);
-
-		// The buffer object is a range of the guest window or of a per-block
-		// import, so the destination offset inside the buffer is separate from the
-		// guest address (N35).
-		surface->write_to_memory(cmd, bo->value(), bo->offset_in_buffer + dst_offset, src_offset, write_length);
-	}
-
-	template <u32 BlockSize>
-	surface_cache_traits::buffer_object_storage_type surface_cache_traits::merge_bo_list(command_list_type cmd, const std::vector<buffer_object_type>& bo_list)
-	{
-		u32 base = 0;
-		u32 length = 0;
-		bool resolved = false;
-
-		for (buffer_object_type entry : bo_list)
-		{
-			if (entry)
-			{
-				if (!resolved)
-				{
-					base = entry->base_address;
-					resolved = true;
-				}
-
-				length += entry->range_length;
-				continue;
-			}
-
-			if (!resolved)
-			{
-				base += BlockSize;
-			}
-
-			length += BlockSize;
-		}
-
-		// The guest window covers the whole range, so the merge records the range and
-		// copies nothing (HLD-02 §3.5).  A range that was mapped after the window
-		// import borrows its own import instead (R1-window).
-		auto result = std::make_unique<buffer>(&cmd.resources());
-		u32 source_offset = base;
-		MTL::Buffer* source = cmd.resources().guest_buffer_for(base, length, source_offset);
-		result->borrow(source, base, source_offset, length);
-		return result;
-	}
-
-	template surface_cache_traits::buffer_object_storage_type surface_cache_traits::merge_bo_list<0x400000>(command_list_type, const std::vector<buffer_object_type>&);
-
 	void surface_cache::trim(command_recorder& cmd, rsx::problem_severity severity)
 	{
 		// B-5: present reads the snapshot, not this store's surfaces, so a busy

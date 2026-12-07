@@ -47,10 +47,6 @@ namespace mtl
 		static void clone_surface(command_list_type cmd, surface_storage_type& sink, surface_type ref, u32 address, barrier_descriptor_t& prev, const rsx::surface_scaling_config_t& scaling);
 		static surface_storage_type convert_pitch(command_list_type cmd, surface_storage_type& src, u32 out_pitch);
 
-		static void write_render_target_to_memory(command_list_type cmd, buffer_object_type bo, surface_type surface, u32 dst_offset, u32 src_offset, u32 write_length);
-
-		template <u32 BlockSize>
-		static buffer_object_storage_type merge_bo_list(command_list_type cmd, const std::vector<buffer_object_type>& bo_list);
 	};
 
 	// The generic store is not forked (HLD-02 I10); only the traits above are Metal.
