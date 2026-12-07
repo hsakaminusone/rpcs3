@@ -4457,6 +4457,36 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		{
 			recent->gpu_start.store(feedback->GPUStartTime(), std::memory_order_relaxed);
 			recent->gpu_end.store(feedback->GPUEndTime(), std::memory_order_relaxed);
+
+			// C-26: the system abandons a cross-queue wait after about four
+			// seconds.  The dependent commit then starts with the waited timeline
+			// still behind it and runs on incomplete data, with no error.  Detect
+			// it from the feedback and flag the commit, so its outputs are treated
+			// as dirty instead of silently wrong.
+			const u64 wait = recent->wait_value.load(std::memory_order_relaxed);
+			MTL::SharedEvent* const event = recent->wait_event.load(std::memory_order_relaxed);
+			const u64 submitted_ns = recent->submitted_ns.load(std::memory_order_relaxed);
+			const f64 start = feedback->GPUStartTime();
+
+			if (wait && event && submitted_ns && start > 0.0)
+			{
+				const f64 submitted = static_cast<f64>(submitted_ns) * 1e-9;
+
+				if (start - submitted >= 3.9 && event->signaledValue() < wait)
+				{
+					recent->unsynchronised.store(1, std::memory_order_relaxed);
+					const u32 count = m_unsynchronised_commits.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+					// One line per run: this is a driver/OS escalation, not a
+					// per-commit event.
+					if (count == 1)
+					{
+						rsx_log.error("Metal 4: a cross-queue wait was abandoned after %.1f s (waiting for %llu, event at %llu); the dependent commit ran unsynchronised",
+							start - submitted, static_cast<unsigned long long>(wait),
+							static_cast<unsigned long long>(event->signaledValue()));
+					}
+				}
+			}
 		}
 
 		if (NS::Error* error = feedback->error())

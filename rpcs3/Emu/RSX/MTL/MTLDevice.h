@@ -42,6 +42,11 @@ namespace mtl
 	{
 		bool metal4_family = false; // GPUFamilyMetal4 probe result
 		bool compiler_ok = false;   // MTL4::Compiler created (W11: one per device)
+		// PF-5: the native depth-bounds test exists from GPU family Apple10 (M5 /
+		// A19).  On Apple9 the emulated compare keeps its depth mirror; where this
+		// is set the bounds are also applied to the encoder, so the draw no longer
+		// depends on the mirror for the test itself.
+		bool native_depth_bounds = false;
 	};
 
 	// The RSX address space is 32-bit, so the guest projection is 4 GiB.

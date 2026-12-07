@@ -1,4 +1,5 @@
 #include "MTLEncoderState.h"
+#include "MTLStats.h"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -87,6 +88,7 @@ namespace mtl
 	}
 
 	void apply_encoder_state(MTL4::RenderCommandEncoder* encoder, const encoder_state& state, const MTL::ScissorRect& scissor, depth_stencil_cache& depth_cache,
+		bool native_depth_bounds,
 		const encoder_state* previous, const MTL::ScissorRect* previous_scissor)
 	{
 		if (encoder == nullptr)
@@ -99,6 +101,10 @@ namespace mtl
 		// gets every field.
 		const bool full = previous == nullptr;
 		const auto changed = [&](auto member) { return full || (state.*member) != (previous->*member); };
+
+		// PF-11: a release counter for the per-draw state cost, whether the state
+		// was applied in full or diffed against the previous draw.
+		stats::get().state_sets.fetch_add(1, std::memory_order_relaxed);
 
 		if (full || !(state.depth_stencil == previous->depth_stencil))
 		{
@@ -125,15 +131,18 @@ namespace mtl
 			encoder->setDepthClipMode(state.depth_clip_mode);
 		}
 
-		// The RSX depth-bounds test has no usable native path on this driver.  The
-		// encoder setter reaches -[AGXG17FamilyRenderContext_mtlnext
-		// setDepthTestMinBound:maxBound:] and traps there (EXC_BREAKPOINT, SIGTRAP;
-		// crash report 2026-10-18 01:07, frame 0), which is the design's position:
-		// LLD-depth-rop §3.4 maps the test to a fragment-shader discard fed by
-		// fragment constants and §4 records the drop as the bring-up fallback, the
-		// same fallback the VK path takes on a device without support
-		// (VKPipelineCompiler.cpp:118-125).  The captured bounds stay in the state,
-		// unread until that epilogue lands.
+		// PF-5: the native depth-bounds test exists from GPU family Apple10 (M5 /
+		// A19).  On the Apple9 driver the setter reaches
+		// -[AGXG17FamilyRenderContext_mtlnext setDepthTestMinBound:maxBound:] and
+		// traps there (EXC_BREAKPOINT; crash report 2026-10-18 01:07), which is why
+		// this is probed and not assumed.  On Apple9 the bounds are still the
+		// fragment-shader emulation fed by the depth mirror (LLD-depth-rop §3.4).
+		if (native_depth_bounds &&
+			(full || state.depth_bounds_min != previous->depth_bounds_min ||
+				state.depth_bounds_max != previous->depth_bounds_max))
+		{
+			encoder->setDepthTestBounds(state.depth_bounds_min, state.depth_bounds_max);
+		}
 
 		// The RSX has no depth-bias clamp term (LLD-raster §3.4).  The guest
 		// constant is expressed in units of R = 2^24 - 1, one D24 step.  Metal's

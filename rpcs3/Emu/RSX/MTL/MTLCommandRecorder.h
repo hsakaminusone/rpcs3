@@ -220,6 +220,11 @@ namespace mtl
 		// P-3: wait for one completion value without exposing the recorder's poll
 		// loop to a cached section.
 		bool await_readback_value(u64 value, const char* what) { return await_value(value, what); }
+
+		// C-26: a commit whose cross-queue wait the system abandoned.  The count
+		// is drained by the renderer, which then treats the sampled outputs as
+		// dirty.
+		u32 take_unsynchronised_commits() { return m_unsynchronised_commits.exchange(0, std::memory_order_acq_rel); }
 		u64 signaled_value() const { return (m_completion_event ? m_completion_event->signaledValue() : 0); }
 
 		// N40: the timeline a consumer on another queue waits on.  The value is the
@@ -863,6 +868,11 @@ namespace mtl
 			std::atomic<u64> wait_signaled_issue{0};
 			std::atomic<u64> wait_signaled_commit{0};
 			std::atomic<MTL::SharedEvent*> wait_event{nullptr};
+			// C-26: the system abandons a cross-queue wait after about four
+			// seconds, and the dependent commit then runs without the edge.  This
+			// is set when the feedback shows that happened, so the RSX thread can
+			// treat the commit's outputs as unsynchronised.
+			std::atomic<u32> unsynchronised{0};
 			// EXCISE-BEGIN fault-witness-drawable-wait
 			// The present queue queues a drawable wait after the event wait.  If the
 			// failure is the drawable wait, the event value above is innocent; the
@@ -929,6 +939,8 @@ namespace mtl
 		// so this names the value the RSX queue never reached.  The waited event's
 		// own progress is printed by its owning recorder, which knows its type.
 		std::atomic<u64> m_last_wait_value{0};
+		// C-26: commits whose wait the system abandoned (see recent_submit).
+		std::atomic<u32> m_unsynchronised_commits{0};
 		// The wait the next commit carries.  A recorder issues at most one cross-
 		// queue wait before the commit that depends on it; the commit records and
 		// clears these so the witness names the exact commit and value.

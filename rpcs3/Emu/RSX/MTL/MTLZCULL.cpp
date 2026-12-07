@@ -380,10 +380,19 @@ namespace mtl
 
 			if (!query_ready(*entry))
 			{
-				// The feedback did not arrive in the bound.  Report the current value
-				// rather than block the RSX thread, and let release_counter defer the
-				// counter until a later commit of the slot proves the work done (K8).
-				rsx_log.error("Metal 4: the ZPASS readback did not become final in time, the result may be partial");
+				// C-19: a partial count is worse than a wait.  The guest consumes the
+				// value to decide whether to run a whole block, so an unfinished
+				// counter can drop visible work.  Wait for the timeline the counter is
+				// gated on, exactly as a texture read-back does; the wait is bounded
+				// by the recorder's own loss policy and returns false only when the
+				// device is gone.
+				if (!m_recorder->await_readback_value(entry->end_value, "ZPASS readback"))
+				{
+					rsx_log.error("Metal 4: the ZPASS readback never became final; reporting the unknown sentinel");
+					query->result = -1;
+					release_counter(*entry);
+					return;
+				}
 			}
 		}
 

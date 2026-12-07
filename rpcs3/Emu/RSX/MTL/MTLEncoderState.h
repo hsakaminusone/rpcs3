@@ -85,7 +85,7 @@ namespace mtl
 	// state the same encoder already carries; when it is non-null only the changed
 	// fields are re-applied (QW4/P-3).
 	void apply_encoder_state(MTL4::RenderCommandEncoder* encoder, const encoder_state& state, const MTL::ScissorRect& scissor, depth_stencil_cache& depth_cache,
-		const encoder_state* previous = nullptr, const MTL::ScissorRect* previous_scissor = nullptr);
+		bool native_depth_bounds, const encoder_state* previous = nullptr, const MTL::ScissorRect* previous_scissor = nullptr);
 }
 
 #endif // RSX_ENABLE_METAL4

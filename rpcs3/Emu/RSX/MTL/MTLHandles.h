@@ -164,8 +164,13 @@ namespace mtl
 			}
 
 			m_views.clear();
-			retire_view(m_format_view);
-			m_format_view_format = MTL::PixelFormat::PixelFormatInvalid;
+
+			for (auto& [key, view] : m_format_views)
+			{
+				retire_view(view);
+			}
+
+			m_format_views.clear();
 		}
 
 		std::array<MTL::TextureSwizzle, 4> get_native_component_layout() const { return m_native_layout; }
@@ -191,8 +196,9 @@ namespace mtl
 		texture* m_image = nullptr;
 		u64 m_view_id = 0;
 		std::unordered_map<u32, std::unique_ptr<texture>> m_views;
-		std::unique_ptr<texture> m_format_view;
-		MTL::PixelFormat m_format_view_format = MTL::PixelFormat::PixelFormatInvalid;
+		// C-33: one format view per (pixel format, channel map), owned by the root
+		// image.  The key is built in get_format_view().
+		std::unordered_map<u64, std::unique_ptr<texture>> m_format_views;
 		u32 m_gcm_format = 0;
 		MTL::TextureSwizzleChannels m_view_channels{};
 		bool m_view_channels_set = false;

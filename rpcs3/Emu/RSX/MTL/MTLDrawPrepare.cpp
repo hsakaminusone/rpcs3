@@ -2528,6 +2528,7 @@ u32 diagnostic_sampled_count = 0;
 
 		MTL::ScissorRect scissor = build_scissor_rect(scissor_region.x1, scissor_region.y1, scissor_region.x1 + scissor_region.width(), scissor_region.y1 + scissor_region.height(), encoder_state.raster_width, encoder_state.raster_height);
 		apply_encoder_state(encoder, encoder_state, scissor, frame.depth_cache,
+			m_device->f().native_depth_bounds,
 			fresh_encoder ? nullptr : &frame.last_encoder_state,
 			fresh_encoder ? nullptr : &frame.last_scissor);
 

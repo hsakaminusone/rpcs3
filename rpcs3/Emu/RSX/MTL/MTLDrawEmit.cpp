@@ -1170,6 +1170,12 @@ namespace mtl
 			}
 		}
 
+		if (required.first || required.second)
+		{
+			// PF-11: a release counter for the per-subdraw ring reservation.
+			stats::get().env_uploads.fetch_add(1, std::memory_order_relaxed);
+		}
+
 		if (required.second)
 		{
 			volatile_data = frame.constants.volatile_stream().alloc(required.second, volatile_base);
@@ -3319,11 +3325,14 @@ namespace mtl
 			{
 				encoder->setArgumentTable(vertex_argument_table, MTL::RenderStageVertex);
 				frame.last_vertex_table = vertex_argument_table;
+				// PF-11: one release counter for the per-subdraw table cost.
+				stats::get().table_binds.fetch_add(1, std::memory_order_relaxed);
 			}
 
 			if (frame.table_encoder != encoder || frame.last_fragment_table != fragment_argument_table)
 			{
 				encoder->setArgumentTable(fragment_argument_table, MTL::RenderStageFragment);
+				stats::get().table_binds.fetch_add(1, std::memory_order_relaxed);
 				frame.last_fragment_table = fragment_argument_table;
 			}
 

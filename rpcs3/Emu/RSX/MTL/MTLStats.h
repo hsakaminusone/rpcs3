@@ -48,6 +48,12 @@ namespace mtl
 		std::atomic<u64> latched_failures{0};
 		std::atomic<u64> upload_bytes{0};
 		std::atomic<u64> readback_bytes{0};
+		// PF-11: the per-draw CPU work a release build can count without the
+		// diagnostics: ring fills, encoder-state applications and argument-table
+		// binds.  These are the three costs the target names.
+		std::atomic<u64> env_uploads{0};
+		std::atomic<u64> state_sets{0};
+		std::atomic<u64> table_binds{0};
 		std::atomic<u64> memory_pressure_events{0};
 		std::atomic<u64> section_evictions{0};
 		std::atomic<u64> surfaces_freed{0};
@@ -69,6 +75,7 @@ namespace mtl
 					 &wait_microseconds, &pass_restarts, &draws_skipped, &ring_drops, &draws_skipped_compiling,
 					 &interpreter_draws, &interpreter_refusals, &latched_failures, &upload_bytes, &readback_bytes,
 					 &memory_pressure_events, &section_evictions, &surfaces_freed, &guest_import_evictions,
+					 &env_uploads, &state_sets, &table_binds,
 					 &pool_waits, &readback_commits, &hint_commits, &deferred_faults, &readbacks})
 			{
 				counter->store(0, std::memory_order_relaxed);

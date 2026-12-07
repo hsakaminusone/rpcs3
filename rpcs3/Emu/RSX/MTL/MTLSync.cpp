@@ -231,6 +231,15 @@ namespace mtl
 			m_offloader_deadlock.store(false, std::memory_order_release);
 		}
 
+		// C-26: a commit whose cross-queue wait the system abandoned ran on
+		// incomplete data.  Nothing can be rolled back, so every resolved unit is
+		// re-resolved on the next draw instead of keeping an image the commit
+		// filled without its edge.
+		if (m_frame_resources && m_frame_resources->recorder.take_unsynchronised_commits())
+		{
+			invalidate_samplers();
+		}
+
 		if (m_flush_queue && m_frame_resources)
 		{
 			// TODO(excise): level 1; block timer.

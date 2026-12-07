@@ -488,6 +488,7 @@ namespace mtl
 
 		m_features.metal4_family = true;
 		m_features.compiler_ok = true;
+		m_features.native_depth_bounds = m_device->supportsFamily(MTL::GPUFamily::GPUFamilyApple10);
 
 		if (!import_guest_window())
 		{
