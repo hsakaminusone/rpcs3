@@ -2170,25 +2170,12 @@ u32 diagnostic_sampled_count = 0;
 			}
 			else
 			{
-				// The block is copied from live guest memory, while its key and its
-				// length were measured at prefetch.  If the guest rewrote the ucode
-				// between the two, the copy can lack the END bit the key names.  Refuse
-				// the interpreter for this draw instead of running the wrong block;
-				// the real pipeline's async build is already in flight.  Both halves
-				// of the 128-bit identity are checked: a rewrite that happens to
-				// preserve the weak rotation-sum still changes the fingerprint.
+				// C-10: the ucode is copied once, and every step after that reads the
+				// copy.  Hashing the live guest image and then copying it read the same
+				// bytes twice, so a guest write between the two staged a block the key
+				// did not describe, and the draw was dropped until the cache
+				// re-prefetched.
 				const auto& fragment = m_ctx->program.fragment_program;
-
-				if (program_hash_util::fragment_program_utils::get_fragment_program_ucode_hash(fragment) !=
-						m_ctx->program.fp_metadata.ucode_hash ||
-					program_hash_util::ucode_fingerprint(fragment.get_data(), fragment.ucode_length) !=
-						m_ctx->program.fp_metadata.ucode_fingerprint)
-				{
-					note_draw_dropped("interpreter-fragment-mutated");
-					MTL_PROBE_LATCH(2, "interpreter/reject mutated fragment ucode");
-					frame.interpreter_active = false;
-					return false;
-				}
 
 				const u64 block_size = 16 + m_ctx->program.fp_metadata.program_ucode_length;
 				u32 offset = 0;
@@ -2201,12 +2188,47 @@ u32 diagnostic_sampled_count = 0;
 					return false;
 				}
 
+				auto* image = static_cast<std::byte*>(block) + 16;
+				std::memcpy(image, fragment.get_data(), m_ctx->program.fp_metadata.program_ucode_length);
+
+				// The identity of the staged copy.  Both halves of the 128-bit key are
+				// checked: a rewrite that preserves the weak rotation-sum still changes
+				// the fingerprint.  A mismatch means the guest rewrote the program
+				// after the cache measured it, so the block is described by the copy's
+				// own metadata instead of the stale key.
+				u32 staged_length = m_ctx->program.fp_metadata.program_ucode_length;
+				usz staged_hash = program_hash_util::fragment_program_utils::get_fragment_program_ucode_hash(image, staged_length);
+				usz staged_fingerprint = program_hash_util::ucode_fingerprint(image, staged_length);
+
+				if (staged_hash != m_ctx->program.fp_metadata.ucode_hash ||
+					staged_fingerprint != m_ctx->program.fp_metadata.ucode_fingerprint)
+				{
+					MTL_PROBE_LATCH(2, "interpreter/reanalyse mutated fragment ucode");
+
+					const auto staged = program_hash_util::fragment_program_utils::analyse_fragment_program(image);
+
+					if (staged.program_ucode_length > block_size - 16)
+					{
+						// The rewrite is longer than the block the ring reserved.
+						note_draw_dropped("interpreter-fragment-mutated");
+						frame.interpreter_active = false;
+						return false;
+					}
+
+					staged_length = staged.program_ucode_length;
+					staged_hash = staged.ucode_hash;
+					staged_fingerprint = staged.ucode_fingerprint;
+
+					fragment_key.ucode_hash = staged_hash;
+					fragment_key.ucode_fingerprint = staged_fingerprint;
+					fragment_key.ucode_length = staged_length;
+				}
+
 				u32* header = static_cast<u32*>(block);
 				header[0] = m_ctx->register_state->shader_control();
-				header[1] = m_ctx->program.fragment_program.texture_state.texture_dimensions;
+				header[1] = fragment.texture_state.texture_dimensions;
 				header[2] = resident;
-				header[3] = m_ctx->program.fp_metadata.program_ucode_length / 16;
-				std::memcpy(static_cast<std::byte*>(block) + 16, m_ctx->program.fragment_program.get_data(), m_ctx->program.fp_metadata.program_ucode_length);
+				header[3] = staged_length / 16;
 
 				frame.interpreter_fragment_instructions = ring.address_of(offset);
 				frame.interpreter_fragment_blocks.emplace(fragment_key, frame.interpreter_fragment_instructions);

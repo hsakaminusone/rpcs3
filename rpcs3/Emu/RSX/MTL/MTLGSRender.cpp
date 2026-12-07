@@ -2485,16 +2485,24 @@ namespace mtl
 
 	void MTLGSRender::apply_retired_texture_views()
 	{
-		const u32 count = mtl::retired_view_count.exchange(0, std::memory_order_acq_rel);
+		// C-23: the ring belongs to the draw side's own resource manager.
+		if (!m_frame_resources)
+		{
+			return;
+		}
+
+		mtl::resource_manager& resources = m_frame_resources->resources;
+		const u32 count = resources.retired_view_count.exchange(0, std::memory_order_acq_rel);
 
 		if (!count)
 		{
 			// A previous overflow was already applied with the entries that fit.
-			mtl::retired_view_overflow.store(false, std::memory_order_relaxed);
+			resources.retired_view_overflow.store(false, std::memory_order_relaxed);
 			return;
 		}
 
-		if (count > mtl::retired_view_capacity || mtl::retired_view_overflow.exchange(false, std::memory_order_acq_rel))
+		if (count > mtl::resource_manager::retired_view_capacity ||
+			resources.retired_view_overflow.exchange(false, std::memory_order_acq_rel))
 		{
 			// More retirements than the ring can name: fall back to the old
 			// behaviour for this draw rather than miss a unit.
@@ -2504,7 +2512,7 @@ namespace mtl
 
 		for (u32 slot = 0; slot < count; ++slot)
 		{
-			const u64 id = mtl::retired_view_ids[slot].load(std::memory_order_acquire);
+			const u64 id = resources.retired_view_ids[slot].load(std::memory_order_acquire);
 
 			for (u32 i = 0; i < rsx::limits::fragment_textures_count; ++i)
 			{

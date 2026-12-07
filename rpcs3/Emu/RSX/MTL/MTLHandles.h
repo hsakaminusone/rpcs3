@@ -87,15 +87,9 @@ namespace mtl
 	// without keeping a pointer that the retirement destroys.
 	inline std::atomic<u64> texture_view_serial{0};
 
-	// Retirements since the renderer last drained them.  The view generation used
-	// to be one global counter, which forced every unit to re-resolve when any
-	// unit's view was retired.  Recording the ids lets the renderer dirty only the
-	// units that actually sampled the retired view.  Both ends run on the RSX
-	// thread; the atomics are for the shutdown path, not for cross-thread traffic.
-	inline constexpr u32 retired_view_capacity = 64;
-	inline std::array<std::atomic<u64>, retired_view_capacity> retired_view_ids{};
-	inline std::atomic<u32> retired_view_count{0};
-	inline std::atomic<bool> retired_view_overflow{false};
+	// The retirement ring that used to live here is now a member of
+	// `resource_manager`: the draw and present sides have separate managers, and a
+	// view retired by one is never sampled by the other (C-23).
 
 	// One Metal texture.  It is the surface store's image_storage_type, so it is
 	// always owned by a std::unique_ptr (HLD-01 §3.3; HLD-02 §3.2).  It is

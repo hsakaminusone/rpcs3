@@ -149,6 +149,15 @@ namespace mtl
 		MTL::Buffer* new_buffer(u64 length, MTL::StorageMode storage);
 		MTL::Texture* new_texture(MTL::TextureDescriptor* descriptor, MTL::StorageMode storage);
 
+		// C-23: retirements since the renderer last drained them.  The ring used to
+		// be process-global, shared by the draw and present managers; it is per
+		// manager now, because a view retired by the present side was never sampled
+		// by a draw unit.  Both ends of a ring run on their manager's thread.
+		static constexpr u32 retired_view_capacity = 64;
+		std::array<std::atomic<u64>, retired_view_capacity> retired_view_ids{};
+		std::atomic<u32> retired_view_count{0};
+		std::atomic<bool> retired_view_overflow{false};
+
 		// A transient attachment that lives only in the tile of the render pass
 		// that uses it (REVIEW VI §7.5).  Metal gives a memoryless image no heap
 		// span and no backing store, so it must be created directly rather than

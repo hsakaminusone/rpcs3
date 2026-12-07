@@ -187,17 +187,17 @@ namespace mtl
 			view->disown();
 			m_resources->defer_release(image);
 
-			const u32 slot = retired_view_count.fetch_add(1, std::memory_order_acq_rel);
+			const u32 slot = m_resources->retired_view_count.fetch_add(1, std::memory_order_acq_rel);
 
-			if (slot < retired_view_capacity)
+			if (slot < resource_manager::retired_view_capacity)
 			{
-				retired_view_ids[slot].store(view->view_id(), std::memory_order_release);
+				m_resources->retired_view_ids[slot].store(view->view_id(), std::memory_order_release);
 			}
 			else
 			{
 				// More views retired between two draws than the ring holds.  The
 				// renderer falls back to dirtying every unit for that draw.
-				retired_view_overflow.store(true, std::memory_order_release);
+				m_resources->retired_view_overflow.store(true, std::memory_order_release);
 			}
 		}
 
