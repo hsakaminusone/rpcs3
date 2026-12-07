@@ -984,6 +984,12 @@ u32 diagnostic_sampled_count = 0;
 
 		m_profiler.start();
 
+		// PF-17: the staging of this clause runs here, before the draw opens its
+		// pass, so the ring fills cannot force a tile store and reload in the
+		// middle of a render pass.  The encode replays what this walk staged.
+		m_prepared_staging.clear();
+		m_prepared_fragment = {};
+
 		// A host pointer that is not guest memory (the immediate element buffer)
 		// has no guest range to resolve.
 		const auto pre_invalidate = [&](const void* data, usz size)
@@ -1052,6 +1058,17 @@ u32 diagnostic_sampled_count = 0;
 			});
 		}
 
+		// PF-17: the fragment literal block is the same block for every subdraw of
+		// the clause, and it is a CPU fill into the frame ring.  Staging it here
+		// keeps the fill out of the open pass; the encode only reads the offset.
+		{
+			draw_parameters scratch{};
+			usz count = 0;
+			m_prepared_fragment.valid = stage_fragment_constants(&scratch, false, count);
+			m_prepared_fragment.offset = scratch.fs_constants_offset;
+			m_prepared_fragment.count = count;
+		}
+
 		// The vertex state of this subdraw (GLDraw.cpp:730-760).  The encode runs
 		// the same update from the same registers.
 		const auto update_layout = [&](rsx::flags32_t vertex_state)
@@ -1086,13 +1103,14 @@ u32 diagnostic_sampled_count = 0;
 		const u32 index_generation = frame.constants.index_ring().generation();
 		frame.prepared_inputs.clear();
 
-		const auto resolve_subdraw = [&]()
+		const auto resolve_subdraw = [&](rsx::flags32_t dependencies)
 		{
 			if (!frame.vertex_layout.validate())
 			{
 				// Keep the cache index aligned with the subdraw's position; the
 				// encode takes the same early return.
 				frame.prepared_inputs.push_back({});
+				m_prepared_staging.push_back({});
 				return;
 			}
 
@@ -1112,6 +1130,12 @@ u32 diagnostic_sampled_count = 0;
 			vertex_input_state input = build_draw_command(index_ring_dropped);
 			input.ring_dropped = index_ring_dropped;
 			frame.prepared_inputs.push_back(input);
+
+			// PF-17: this subdraw's vertex ring fill (and the transform-constant
+			// block it depends on) runs now, with no encoder open.  A subdraw with
+			// no vertices still pushes an empty entry so the encode's index stays
+			// aligned.
+			m_prepared_staging.push_back(input.vertex_draw_count ? stage_vertex_upload(input, dependencies) : vertex_upload{});
 
 			if (input.vertex_draw_count == 0)
 			{
@@ -1220,12 +1244,15 @@ u32 diagnostic_sampled_count = 0;
 
 			for (;;)
 			{
+				const rsx::flags32_t dependencies = (sub_index == 0)
+					? 0u
+					: draw_call.execute_pipeline_dependencies(m_ctx);
 				const rsx::flags32_t vertex_state = (sub_index == 0)
 					? rsx::vertex_arrays_changed
-					: (draw_call.execute_pipeline_dependencies(m_ctx) & vertex_state_mask);
+					: (dependencies & vertex_state_mask);
 
 				update_layout(vertex_state);
-				resolve_subdraw();
+				resolve_subdraw(dependencies);
 
 				++sub_index;
 
@@ -1256,7 +1283,7 @@ u32 diagnostic_sampled_count = 0;
 		else
 		{
 			update_layout(rsx::vertex_arrays_changed);
-			resolve_subdraw();
+			resolve_subdraw(0u);
 		}
 
 		// A-7: a ring growth starts a fresh buffer and leaves every earlier
@@ -1270,6 +1297,7 @@ u32 diagnostic_sampled_count = 0;
 		else
 		{
 			frame.prepared_inputs.clear();
+			m_prepared_staging.clear();
 			frame.prepared_valid = false;
 		}
 

@@ -868,17 +868,46 @@ namespace mtl
 		// straight memcpy (texture_cache_utils.h:1612).
 		const u32 dst_offset = region.byte_offset;
 
-		// F-4: zero the rows this copy owns before it writes them.  A clamped copy
+		// F-4: zero what this copy does not write before it runs.  A clamped copy
 		// leaves the right-hand columns (and any short rows) at a defined value
 		// rather than at whatever the pooled staging buffer held.
+		//
+		// PF-7: only the complement of the copied rectangle is cleared.  A full-row
+		// copy used to memset the whole guest span for bytes it then overwrote.
 		if (void* staging = m_staging->value()->contents())
 		{
 			const u64 length = m_staging->value()->length();
+			const u64 pitch = rsx_pitch;
+			const u64 rows = readback_height;
+
+			const auto zero = [&](u64 offset, u64 bytes)
+			{
+				if (offset < length && bytes)
+				{
+					std::memset(static_cast<u8*>(staging) + offset, 0, std::min<u64>(bytes, length - offset));
+				}
+			};
 
 			if (dst_offset < length)
 			{
-				std::memset(static_cast<u8*>(staging) + dst_offset, 0,
-					std::min<u64>(static_cast<u64>(rsx_pitch) * readback_height, length - dst_offset));
+				// Rows above and below the copied rectangle.
+				zero(dst_offset, std::min<u64>(static_cast<u64>(transfer_y) * pitch, pitch * rows));
+				zero(dst_offset + static_cast<u64>(transfer_y + transfer_height) * pitch,
+					static_cast<u64>(rows > transfer_y + transfer_height ? rows - (transfer_y + transfer_height) : 0) * pitch);
+
+				// The left and right margins of the copied rows.
+				const u64 covered_from = static_cast<u64>(transfer_x) * block_size;
+				const u64 covered_to = static_cast<u64>(transfer_x + transfer_width) * block_size;
+
+				if (covered_from || covered_to < pitch)
+				{
+					for (u32 row = 0; row < transfer_height; ++row)
+					{
+						const u64 row_start = dst_offset + static_cast<u64>(transfer_y + row) * pitch;
+						zero(row_start, std::min<u64>(covered_from, pitch));
+						zero(row_start + std::min<u64>(covered_to, pitch), pitch - std::min<u64>(covered_to, pitch));
+					}
+				}
 			}
 		}
 
@@ -1328,16 +1357,15 @@ namespace mtl
 		temporary_texture* dst = nullptr;
 		const u64 match_key = encode_properties(format, dst_type, width, height, depth, mipmaps);
 
-		for (auto& e : m_temporary_surfaces)
-		{
-			if (e->has_refs())
-			{
-				continue;
-			}
+		// PF-12: the shapes of a frame are few, so the index bucket is short; the
+		// point is that a lookup no longer walks the whole pool.
+		const auto candidates = m_temporary_index.equal_range(match_key);
 
-			if (e->properties_encoding == match_key)
+		for (auto it = candidates.first; it != candidates.second; ++it)
+		{
+			if (!it->second->has_refs())
 			{
-				dst = e.get();
+				dst = it->second;
 				break;
 			}
 		}
@@ -1355,6 +1383,7 @@ namespace mtl
 			dst = data.get();
 			dst->properties_encoding = match_key;
 			m_temporary_surfaces.emplace_back(std::move(data));
+			m_temporary_index.emplace(match_key, dst);
 		}
 
 		dst->add_ref();

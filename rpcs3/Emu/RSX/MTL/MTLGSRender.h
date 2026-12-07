@@ -307,6 +307,22 @@ namespace mtl
 		// tears it down.  The published pointer is the guest side's only handle.
 		std::atomic<frame_resources*> m_frame_published{nullptr};
 
+		// PF-17: the per-subdraw staging the pre-pass performed before this draw
+		// opened its pass.  Indexed exactly like `prepared_inputs` and valid under
+		// the same generation, so the encode replays the ring offsets instead of
+		// filling them with the render encoder open.
+		std::vector<vertex_upload> m_prepared_staging;
+
+		// PF-17: the fragment literal block of the clause, staged in the pre-pass.
+		// It is one block for every subdraw, so it is staged once.
+		struct prepared_fragment_constants
+		{
+			u32 offset = 0;
+			usz count = 0;
+			bool valid = false;
+		};
+		prepared_fragment_constants m_prepared_fragment;
+
 		// P-2: the counter the vertex stage reads while a conditional region is
 		// active.  Zero selects zcull's all-ones word.
 		u64 m_conditional_render_predicate = 0;

@@ -210,13 +210,17 @@ namespace mtl
 
 			const u32 convert_width = static_cast<u32>(tex->width());
 			const u32 convert_height = static_cast<u32>(tex->height());
+			// PF-19: the allocation is rounded up to the 8-pixel grid the block
+			// formats need, while the logical extent above stays the copy's rect.
+			const u32 convert_alloc_width = utils::align<u32>(convert_width, 8);
+			const u32 convert_alloc_height = utils::align<u32>(convert_height, 8);
 			MTL::Texture*& convert = m_flip_convert[eye];
 
 			// The conversion image, in the format the display expects, at the
 			// source's own size.  Both routes below fill it.
 			const auto ensure_convert = [&]() -> MTL::Texture*
 			{
-				if (convert && convert->width() == convert_width && convert->height() == convert_height &&
+				if (convert && convert->width() == convert_alloc_width && convert->height() == convert_alloc_height &&
 					convert->pixelFormat() == expected_format)
 				{
 					return convert;
@@ -231,8 +235,8 @@ namespace mtl
 				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
 				descriptor->setTextureType(MTL::TextureType2D);
 				descriptor->setPixelFormat(expected_format);
-				descriptor->setWidth(convert_width);
-				descriptor->setHeight(convert_height);
+				descriptor->setWidth(convert_alloc_width);
+				descriptor->setHeight(convert_alloc_height);
 				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
 				convert = resources.resources.new_texture(descriptor, MTL::StorageModePrivate);
 				descriptor->release();
@@ -529,7 +533,13 @@ namespace mtl
 
 		MTL::Texture*& scratch = m_flip_scratch[eye];
 
-		if (!scratch || scratch->width() != width || scratch->height() != height || scratch->pixelFormat() != expected_format)
+		// PF-19: rounded allocation, logical extent.  The copy below still
+		// addresses `width` by `height`; the padding is never read.
+		const u32 scratch_alloc_width = utils::align<u32>(width, 8);
+		const u32 scratch_alloc_height = utils::align<u32>(height, 8);
+
+		if (!scratch || scratch->width() != scratch_alloc_width || scratch->height() != scratch_alloc_height ||
+			scratch->pixelFormat() != expected_format)
 		{
 			if (scratch)
 			{
@@ -540,8 +550,8 @@ namespace mtl
 			MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
 			descriptor->setTextureType(MTL::TextureType2D);
 			descriptor->setPixelFormat(expected_format);
-			descriptor->setWidth(width);
-			descriptor->setHeight(height);
+			descriptor->setWidth(scratch_alloc_width);
+			descriptor->setHeight(scratch_alloc_height);
 			descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
 			scratch = m_frame_resources->resources.new_texture(descriptor, MTL::StorageModePrivate);
 			descriptor->release();
@@ -1650,18 +1660,16 @@ namespace mtl
 			return false;
 		}
 		//
-		// F4: the wait is bounded.  A present side that stops draining (a hidden
-		// layer, a stalled drawable, a lost device) must not hold the RSX thread
-		// for the rest of the run, so past the bound the oldest queued request is
-		// dropped and the newest composition wins.  The dropped flip is a display
-		// frame the user does not see; the emulated frame itself was already
-		// delivered and its buffer accounting is unchanged.
+		// F4/PF-8: the queue is a ring, not a wait.  A full queue means the present
+		// side is behind (a hidden layer, a stalled drawable, a lost device), and the
+		// RSX thread must not block on it: the oldest queued flip is dropped and the
+		// newest composition wins.  The dropped flip is a display frame the user does
+		// not see; the emulated frame itself was already delivered and its buffer
+		// accounting is unchanged.
 		{
-			constexpr auto present_back_pressure_timeout = std::chrono::milliseconds(500);
 			std::unique_lock lock(m_present_mutex);
 
-			if (!m_present_space.wait_for(lock, present_back_pressure_timeout,
-				[this] { return m_present_quit || m_present_queue.size() < 2; }))
+			if (!m_present_quit && m_present_queue.size() >= 2)
 			{
 				// The dropped composition never reads its source, so its fence hold is
 				// abandoned without a value; leaving it held would stall releases.
@@ -1679,8 +1687,7 @@ namespace mtl
 				// finding, and one line per dropped flip would be a log storm.
 				if (m_present_dropped.load(std::memory_order_relaxed) == 1)
 				{
-					MTL_NOTE(2, "Metal 4: present side is %llu ms behind; the oldest queued flip is dropped",
-						static_cast<unsigned long long>(present_back_pressure_timeout.count()));
+					MTL_NOTE(2, "Metal 4: the present queue overflowed; the oldest queued flip is dropped");
 				}
 				// EXCISE-END present-drop-notice
 			}

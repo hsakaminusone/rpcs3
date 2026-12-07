@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace mtl
@@ -380,6 +381,12 @@ namespace mtl
 
 		std::vector<std::unique_ptr<temporary_texture>> m_temporary_surfaces;
 
+		// PF-12: the pool is consulted for every temporary view, and a linear
+		// walk of up to 256 entries was paid per lookup.  The entries are indexed
+		// by their property encoding; the vector stays the owner (its order drives
+		// the trim) and the index is kept in step with it.
+		std::unordered_multimap<u64, temporary_texture*> m_temporary_index;
+
 		// Scaled read-backs used to allocate a private image per call.  The image
 		// only needs to outlive the copies encoded into the current queue, so a
 		// small cache keyed by shape and format reuses it; work on one queue is
@@ -436,6 +443,7 @@ namespace mtl
 		{
 			baseclass::clear();
 			m_temporary_surfaces.clear();
+			m_temporary_index.clear();
 		}
 
 		static u64 encode_properties(MTL::PixelFormat format, MTL::TextureType type, u16 width, u16 height, u16 depth, u8 mipmaps)
@@ -1009,7 +1017,48 @@ namespace mtl
 				}
 				// EXCISE-END texture-upload-poison
 
-				clear_texture(cmd, section->get_raw_texture(), gcm_format, 0, mipmaps, clear_word);
+				// PF-2: only the levels this upload does not write are cleared.  The
+				// supplied levels are overwritten by the upload immediately after, so
+				// clearing the whole chain doubled the bytes of every partial upload.
+				// The levels are walked in runs, so a hole costs one clear.
+				u32 supplied_levels = 0;
+
+				for (const rsx::subresource_layout& subresource : subresource_layout)
+				{
+					if (subresource.level < 32)
+					{
+						supplied_levels |= 1u << subresource.level;
+					}
+				}
+
+				if (mipmaps > 32)
+				{
+					// A chain this long has no bitmask; clear all of it as before.
+					clear_texture(cmd, section->get_raw_texture(), gcm_format, 0, mipmaps, clear_word);
+				}
+				else
+				{
+					for (u32 level = 0; level < mipmaps;)
+					{
+						if (supplied_levels & (1u << level))
+						{
+							++level;
+							continue;
+						}
+
+						u32 run_end = level;
+
+						while (run_end < mipmaps && !(supplied_levels & (1u << run_end)))
+						{
+							++run_end;
+						}
+
+						clear_texture(cmd, section->get_raw_texture(), gcm_format,
+							static_cast<u8>(level), static_cast<u8>(run_end - level), clear_word);
+
+						level = run_end;
+					}
+				}
 			}
 
 			upload_texture_data(cmd, section->get_raw_texture(), gcm_format, input_swizzled, subresource_layout);
@@ -1137,6 +1186,18 @@ namespace mtl
 				{
 					if (!(*it)->has_refs())
 					{
+						temporary_texture* entry = it->get();
+						const auto range = m_temporary_index.equal_range(entry->properties_encoding);
+
+						for (auto index = range.first; index != range.second; ++index)
+						{
+							if (index->second == entry)
+							{
+								m_temporary_index.erase(index);
+								break;
+							}
+						}
+
 						it = m_temporary_surfaces.erase(it);
 					}
 					else

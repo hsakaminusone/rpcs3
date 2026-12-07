@@ -2040,9 +2040,21 @@ namespace mtl
 			return;
 		}
 
-		// §7.1 stage: the vertex upload is its own stage.  The encode keeps the
-		// names it used inline, so binding and encoding below are unchanged.
-		const vertex_upload stage = stage_vertex_upload(input, dependencies);
+		// §7.1 stage: the vertex upload is its own stage.  PF-17: the pre-pass
+		// already ran it, with no encoder open, so the encode replays that result;
+		// it only stages here when the pre-pass cache was discarded (an index-ring
+		// growth, or a subdraw the cache does not describe).
+		vertex_upload stage;
+
+		if (frame.prepared_valid && frame.prepared_generation == frame.constants.index_ring().generation() &&
+			sub_index < m_prepared_staging.size())
+		{
+			stage = m_prepared_staging[sub_index];
+		}
+		else
+		{
+			stage = stage_vertex_upload(input, dependencies);
+		}
 
 		if (!stage.ok)
 		{
@@ -2424,9 +2436,15 @@ namespace mtl
 		}
 #endif // MTL_DEBUG_LOGS
 
-		usz fragment_constant_count = 0;
+		// PF-17: the literal block was filled by the pre-pass, before the pass
+		// opened.  A pre-pass that could not stage it drops the subdraw here.
+		usz fragment_constant_count = m_prepared_fragment.count;
 
-		if (!stage_fragment_constants(params, trace, fragment_constant_count))
+		if (m_prepared_fragment.valid)
+		{
+			params->fs_constants_offset = m_prepared_fragment.offset;
+		}
+		else if (!stage_fragment_constants(params, trace, fragment_constant_count))
 		{
 			return;
 		}

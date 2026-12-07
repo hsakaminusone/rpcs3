@@ -252,12 +252,93 @@ namespace mtl
 		sink->set_old_contents_region(prev, false);
 	}
 
-	surface_cache_traits::surface_storage_type surface_cache_traits::convert_pitch(command_list_type, surface_storage_type& src, u32)
+	surface_cache_traits::surface_storage_type surface_cache_traits::convert_pitch(command_list_type cmd, surface_storage_type& src, u32 out_pitch)
 	{
-		// No Metal surface is pitch-converted.  The store discards the source and
-		// rebuilds the target from the guest contents (surface_store.h:486).
-		src->state_flags = rsx::surface_state_flags::erase_bkgnd;
-		return {};
+		surface* ref = src.get();
+
+		if (!ref || !ref->value() || ref->get_rsx_pitch() == out_pitch)
+		{
+			return {};
+		}
+
+		// PF-2: the surface is a decoded image; the pitch is only the guest row
+		// stride, so a change of pitch neither resizes nor reinterprets the
+		// pixels.  The conversion is the old contents moved into an image created
+		// at the new pitch, and the store inherits that image instead of
+		// discarding the contents and reloading them from guest memory.
+		//
+		// A multisampled image cannot be the source of a blit, and its mosaic is
+		// a separate allocation with its own layout.  Those keep the reload.
+		if (ref->samples() > 1)
+		{
+			ref->state_flags = rsx::surface_state_flags::erase_bkgnd;
+			return {};
+		}
+
+		auto result = std::make_unique<surface>(cmd.resources(), cmd.get_blitter());
+		const u16 width = ref->get_surface_width<rsx::surface_metrics::pixels>();
+		const u16 height = ref->get_surface_height<rsx::surface_metrics::pixels>();
+
+		if (ref->is_depth_surface())
+		{
+			result->create_depth(ref->base_addr, ref->get_surface_depth_format(), width, height,
+				static_cast<u16>(out_pitch), ref->get_aa_mode(), ref->resolution_scaling_config);
+		}
+		else
+		{
+			result->create_color(ref->base_addr, ref->get_surface_color_format(), width, height,
+				static_cast<u16>(out_pitch), ref->get_aa_mode(), ref->resolution_scaling_config);
+		}
+
+		if (!result->value())
+		{
+			ref->state_flags = rsx::surface_state_flags::erase_bkgnd;
+			return {};
+		}
+
+		result->add_ref();
+		result->format_info = ref->format_info;
+		result->stencil_init_flags = ref->stencil_init_flags;
+		result->memory_usage_flags = ref->memory_usage_flags;
+		result->sample_layout = ref->sample_layout;
+		result->state_flags = rsx::surface_state_flags::ready;
+		result->msaa_flags = rsx::surface_state_flags::ready;
+
+		// The converted image stands in for the source's contents, so it also
+		// inherits the guest tag, the raster layout and any texture-cache lock
+		// (surface_utils.h:850).
+		result->on_clone_from(ref);
+
+		// `on_clone_from` carries the source pitch, which is the one replaced.
+		result->rsx_pitch = out_pitch;
+
+		// The copy reads the source's stored depth or colour, so a pending
+		// background load, a partial write and a resolve all have to reach the
+		// image first.
+		ref->memory_barrier(cmd, rsx::surface_access::transfer_read);
+
+		// Same format, same rectangle: the typeless copy is one texture-to-texture
+		// blit (MTLCommandRecorder.cpp, copy_typeless).
+		const areai rect = { 0, 0,
+			static_cast<s32>(std::min(ref->value()->width(), result->value()->width())),
+			static_cast<s32>(std::min(ref->value()->height(), result->value()->height())) };
+
+		const command_recorder::typeless_region source_region{ ref->value(), rect, 0, 0, 0, false };
+		const command_recorder::typeless_region target_region{ result->value(), rect, 0, 0, 0, false };
+
+		if (!cmd.copy_typeless(cmd, source_region, target_region))
+		{
+			// Handing the store a blank image would lose contents the guest cannot
+			// reproduce; the reload is the safe answer.
+			ref->state_flags = rsx::surface_state_flags::erase_bkgnd;
+			return {};
+		}
+
+		// EXCISE-BEGIN surface-diag
+		result->diag_note(rsx::surface_diag::event_kind::clone_from, static_cast<u32>(ref->base_addr));
+		// EXCISE-END surface-diag
+
+		return result;
 	}
 
 	void surface_cache_traits::write_render_target_to_memory(command_list_type cmd, buffer_object_type bo, surface_type surface, u32 dst_offset, u32 src_offset, u32 write_length)
