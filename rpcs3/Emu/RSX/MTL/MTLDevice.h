@@ -38,6 +38,11 @@ namespace mtl
 	// (N27).
 	u32 active_frame_slot_count();
 
+	// G-19: Metal reads its debug layer from the environment when the first
+	// device is created.  The launcher calls this before any thread exists, so
+	// the environment is never mutated while another thread may read it.
+	void apply_debug_layer_environment();
+
 	struct features
 	{
 		bool metal4_family = false; // GPUFamilyMetal4 probe result

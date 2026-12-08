@@ -29,6 +29,18 @@
 
 namespace mtl
 {
+	void apply_debug_layer_environment()
+	{
+		// Called from the launcher before QApplication and the emulator start any
+		// thread.  `overwrite` is 0, so a value the user set in their own
+		// environment wins.  Metal reads these when the first device is created.
+		if (g_cfg.video.debug_output)
+		{
+			setenv("MTL_DEBUG_LAYER", "1", 0);
+			setenv("MTL_DEBUG_LAYER_ERROR_MODE", "nslog", 0);
+		}
+	}
+
 	std::atomic<bool> g_abandoned_worker{false};
 
 	u32 msl_math_mode_id()
@@ -387,16 +399,9 @@ namespace mtl
 		}
 #endif
 
-		// The debug-output setting is the validation switch on this backend, as it is
-		// for OpenGL's debug context (gl_gs_frame.cpp:22-25) and Vulkan's validation
-		// layers.  Metal reads its debug layer from the environment, and only at the
-		// first device, so it is set here and never later.  `overwrite` is 0, so a
-		// value the user set in their own environment wins.
-		if (g_cfg.video.debug_output)
-		{
-			setenv("MTL_DEBUG_LAYER", "1", 0);
-			setenv("MTL_DEBUG_LAYER_ERROR_MODE", "nslog", 0);
-		}
+		// G-19: the debug layer's environment was set by the launcher before any
+		// thread existed (apply_debug_layer_environment).  Setting it here raced
+		// getenv in every other thread, so it is deliberately not done again.
 
 		m_device = MTL::CreateSystemDefaultDevice();
 		if (!m_device)
