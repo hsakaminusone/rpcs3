@@ -69,7 +69,7 @@ The rest of the document is the evidence, the comparative research, the design, 
 ### 1.2 Out of scope
 
 - Phase 1 only: a forked LLVM, a private scheduling model, or an LLVM dependency upstream cannot consume. Phase 2 deliberately revisits this trade (§13.4).
-- SVE/SME codegen. Both are advertised but inert in user space on the reference OS (Appendix A.11).
+- SVE/SME codegen. SVE is absent; SME is reachable from user space, but its streaming mode is unusable for translator output (Appendix A.11).
 - Linux/ARM64, Windows/ARM64, or non-Apple changes.
 - Replacing the RSX/Metal/Vulkan renderer. GPU work is a separate document.
 - Emulating a PS3 hypervisor. There is no guest/host ISA equivalence to exploit: the guest is 64-bit PowerPC, the host is AArch64.
@@ -154,7 +154,7 @@ Any credible Apple Silicon design must solve this without giving up direct memor
 | LSE / LSE2 | 1 / 1 | `hw.optional.arm.FEAT_LSE*` |
 | DotProd / I8MM / BF16 | 1 / 1 / 1 | `hw.optional.arm.FEAT_*` |
 | SHA3 / SHA512 | 1 / 1 | `hw.optional.arm.FEAT_*` |
-| SME / SME2 | 1 / 1, but inert in user space | measured, Appendix A.11 |
+| SME / SME2 | 1 / 1, streaming mode works in user space | measured, Appendix A.11 |
 | SVE / SVE2 | absent | `hw.optional.arm.FEAT_SVE*` |
 
 ### 3.2 Toolchain
@@ -171,7 +171,7 @@ Any credible Apple Silicon design must solve this without giving up direct memor
 - **Use `apple-m4` for ISA features.** Do not trust `-mcpu` for scheduling. Do not build a performance claim on LLVM's scheduler.
 - **Detect features at runtime.** A build may run on M1 through M5. LSE/LSE2, DotProd, I8MM, and SME all need probes or compile-time guards.
 - **Treat 16 KB pages and per-thread W^X as invariants.** They are not optional configurations.
-- **Do not design around SME/SVE.** They are advertised, but `SVCR` stays 0 after `smstart`, `CNTB/CNTW/CNTD/RDSVL` return 0, and ZA reads back zero. Plain SVE/SME without OS streaming mode traps.
+- **Do not design around SME/SVE.** SVE is absent. SME streaming mode is reachable (`SVCR = 0x3`, 64-byte `SVL` on the probe), but it is the wrong target for guest code: entry and exit are expensive, NEON is unavailable while streaming, and a 512-bit vector does not fit the 128-bit SPU register file.
 
 ### 3.4 Microarchitecture facts, and the ones we do not have
 
@@ -226,7 +226,7 @@ Platform constants and the API that owns each one:
 
 - `AppleM4` uses `HasV8_7aOps`, which implies `HasV8_4aOps`, which includes `FeatureLSE2`. So `+lse2` is present even though the processor definition spells only `FeatureLSE`.
 - `+dotprod`, `+i8mm`, `+bf16`, `+sha3`, `+fp16`, `+fp16fml`, `+crc`, `+aes`, `+sha2`, `+complxnum`, `+js`, `+pauth`, `+fpac`, `+ras`, `+rcpc`, `+rdm` are present.
-- No `+sve`, no `+sve2`. SME is present in the feature list but inert (§3.3, Appendix A.11).
+- No `+sve`, no `+sve2`. SME is present and streaming mode works, but it is not a target for translator output (§3.3, Appendix A.11).
 
 The design consequence is stated once and applies throughout: **subtract instructions, spills, branches, and memory traffic first; schedule second, and only when a model exists.** On a 6-wide out-of-order core, removing a store beats assigning it a better latency.
 
@@ -1836,7 +1836,7 @@ One engineer can do it serially in 14–20 months. Three or more has diminishing
 ### 12.4 Deliberately not in this design
 
 - A forked LLVM or a private scheduling model as a **Phase 1** merge requirement. Phase 2 carries a vendored patch series instead (§13.4).
-- SVE/SME codegen (inert in user space on the reference OS).
+- SVE/SME codegen (SVE absent; SME streaming reachable but unsuitable).
 - A WFE-based spinlock (measured to burn a core).
 - Replacing `SCHED_RR` by default before a real-title p99 A/B.
 - Linux/ARM64 or non-Apple platform changes.
@@ -1861,7 +1861,7 @@ Phase 2 is a separate branch and a separate configuration (`cpu_native_abi = v2`
 | Codegen | One pass from guest op to LLVM IR | Guest-level liveness, alias metadata, non-volatile T0, machine peepholes |
 | Dispatch | Static loop-first regions, link areas, IBTC, RSB | Hotness tiering, guarded traces, jump-table specialization |
 | Compilation | Synchronous on first entry | Tier 0 interpret, tier 1 baseline, tier 2 optimize, all off-thread |
-| SIMD | NEON only | NEON only (SVE absent, SME inert — §13.5) |
+| SIMD | NEON only | NEON only (SVE absent, SME streaming unsuitable — §13.5) |
 | Upstreamability | Hard requirement | Not a requirement; a patch series with a written rationale |
 
 The costs are real: a forked LLVM build, a bigger test surface, and two JIT engines to keep alive during migration. Phase 2 is justified only if the gates in §13.9 pass; otherwise the corresponding piece is reverted, not defended.
@@ -2082,9 +2082,9 @@ These are small, local, and measurable with the codegen-count harness from Phase
 This one is not an upstreamability sacrifice. It is a hardware fact:
 
 - SVE and SVE2 are **absent** from every Apple CPU; there is no `hw.optional.sve`.
-- SME and SME2 are advertised, but on macOS 27.2 `SVCR` stays zero after `smstart`, the count registers read zero, and ZA reads zero (Appendix A.11). User space cannot use them.
+- SME and SME2 are advertised, and on macOS 27 `smstart` enters streaming mode (`SVCR = 0x3`, 64-byte `SVL`). They are still the wrong target: entry and exit cost more than the vector work saves, NEON is unavailable while streaming, and 512-bit vectors do not fit the 128-bit SPU registers (Appendix A.11).
 
-Phase 2 therefore does **not** generate SVE or SME. It adds a startup probe and a single, contained exception: if a future OS enables streaming mode, use SME only for bulk `memset`/`memcpy`-shaped helpers, never for translator output. The translator keeps NEON, which is what the hardware actually executes.
+Phase 2 therefore does **not** generate SVE or SME. It adds a startup probe and a single, contained exception: use SME only for bulk `memset`/`memcpy`-shaped helpers, never for translator output. The translator keeps NEON, which is what the hardware actually executes without a mode switch.
 
 The performance work in SIMD is elsewhere: full-width `LD1/ST1` for `lvx/stvx`, `TBX`-based shuffle lowering, `CNT`/`UADDLV` for popcount and sum, and `AES`/`SHA` for the crypto instructions that the guest uses. Those are in Phase 1 because they do not need a fork; Phase 2 only widens them where the ISA allows.
 
@@ -2181,7 +2181,7 @@ The order is deliberate. Background tiering and ORCv2 come before the ABI becaus
 ### 13.11 What Phase 2 still does not do
 
 - No SVE codegen (hardware absent).
-- No SME codegen (OS-inert), only an optional bulk-memory helper if a future OS enables it.
+- No SME codegen (streaming mode is unsuitable), only an optional bulk-memory helper.
 - No hypervisor, no guest/host ISA equivalence.
 - No GPU work.
 - No replacement of LLVM with a hand-written backend. The backend is not the problem; the IR shape and the ABI are.
@@ -2508,14 +2508,12 @@ This measurement rules out the assumption that "LLVM allocates its own frame." I
 
 ### A.11 SME and SVE in user space
 
-Probe results on the reference machine:
+Probe results on the reference machine (M5 Pro, macOS 27):
 
-- `SVCR` remains 0 after `smstart`.
-- `CNTB`, `CNTW`, `CNTD`, and `RDSVL` all return 0.
-- Reads from the ZA array return zero.
-- Plain SVE or SME instructions without OS streaming mode trap.
+- `smstart` enters streaming mode: `SVCR` reads `0x3` and `RDSVL` reports a 64-byte streaming vector length.
+- Plain SVE or SME instructions outside streaming mode trap; SVE and SVE2 are absent from the feature set entirely.
 
-The hardware advertises `FEAT_SME` and `FEAT_SME2`, and the OS does not expose them to user space. Therefore: do not design around them, do not generate them, and re-probe at startup in debug builds in case a future OS enables streaming mode. SVE and SVE2 are absent from the feature set entirely.
+The hardware advertises `FEAT_SME` and `FEAT_SME2` and the OS exposes streaming mode to user space. That does not make SME a target for the translator: entering and leaving streaming mode costs far more than a short vector sequence saves, NEON is unavailable inside streaming mode, and a 512-bit vector does not fit the 128-bit SPU register file. Therefore: do not generate SME for guest code, and re-probe at startup in debug builds so a future change to the mode cost is visible.
 
 ---
 
@@ -2637,7 +2635,7 @@ Every research question this document opened is listed below with its dispositio
 | 7 | Does the guest use `lwarx`/`stwcx` heavily? | answered | No: tens of static occurrences against hundreds of thousands of plain loads. Appendix A.5 |
 | 8 | Is `m_use_avx` doing anything on ARM? | rejected | No. Every use is under `ARCH_X64` or an x86-only branch; it is a dead flag. D7 in §7.1 |
 | 9 | Does WFE save power on macOS 26+? | rejected | No. On macOS 27.2/A18 Pro it burns about a full core at 0.74 M ops/s. Appendix A.6 |
-| 10 | Does macOS expose SME or SVE to user space? | answered | Advertised but inert: `SVCR`, the count registers, and ZA all read zero. Appendix A.11 |
+| 10 | Does macOS expose SME or SVE to user space? | answered | SME streaming mode works (`SVCR = 0x3`, 64-byte `SVL`); SVE is absent. Still unsuitable for translator output. Appendix A.11 |
 | 11 | Is there an Apple-silicon LLVM scheduling model? | answered | No. Every Apple CPU binds the 2014 Cyclone model; `TuneAppleM4/M5/M6` is tuning, not scheduling. §3.2 |
 | 12 | Do the SPU caches miss a codegen-environment key? | rejected | No. The `.dat` file holds raw guest code and the `llvm/` objects are debug-only. Appendix A.9 |
 | 13 | What does a decommit cost on 16 KB pages? | answered | 130 µs for `mprotect`, 207 µs for `madvise`, 285 µs for `munmap`+`mmap`, per 64 MB. Appendix A.7 |
@@ -2667,7 +2665,7 @@ Every research question this document opened is listed below with its dispositio
 | 37 | Does a Firestorm scheduling model change real execution time? | deferred (Phase 2) | Build the model, diff `llvm-mca`, then measure. Drop the patch series if the answer is under 1%. §13.4 |
 | 38 | Do guarded traces beat static loop regions? | deferred (Phase 2) | Needs the executed-edge histogram. If they do not, the static loop-first design is kept. §13.6.2 |
 | 39 | Does non-volatile T0 with alias metadata preserve correctness? | deferred (Phase 2) | Fault injection plus the v1/v2 differential; abandon if a failure is not explained by the memory model. §13.7 |
-| 40 | Will macOS ever expose SME to user space? | deferred | Re-probe `SVCR` and the count registers at startup; no codegen until the probe succeeds. §13.5, Appendix A.11 |
+| 40 | Will macOS ever expose SME to user space? | answered for macOS 27 | Streaming mode is live (`SVCR = 0x3`, 64-byte `SVL`); no codegen because the mode switch costs more than it saves. Re-probe if that changes. §13.5, Appendix A.11 |
 
 ---
 
