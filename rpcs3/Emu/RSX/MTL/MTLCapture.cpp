@@ -444,7 +444,7 @@ namespace mtl::capture
 			return;
 		}
 
-		emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 		encoder->copyFromTexture(image, 0, 0, MTL::Origin::Make(0, 0, 0), MTL::Size::Make(width, height, 1),
 			slot->buffer, 0, row_pitch, row_pitch * height);
 		recorder.close_encoder();

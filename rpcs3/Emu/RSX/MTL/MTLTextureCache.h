@@ -1178,10 +1178,31 @@ namespace mtl
 			// this pool, so trimming before the base releases them destroys images the
 			// shared cache still hands out.  Only unreferenced entries leave, so a
 			// temporary the current frame still samples survives the trim.
-			if (m_temporary_surfaces.size() > max_cached_image_pool_size)
+			// M-5: the pool is bounded by bytes as well as count.  A 256-entry pool of
+			// full-resolution temporaries is hundreds of MB on an 8 GB machine, and
+			// the count alone never noticed.
+			const auto temporary_bytes = [this]
+			{
+				u64 bytes = 0;
+
+				for (const auto& entry : m_temporary_surfaces)
+				{
+					if (entry && entry->value())
+					{
+						bytes += static_cast<u64>(entry->width()) * entry->height() * entry->value()->depth() * 4u;
+					}
+				}
+
+				return bytes;
+			};
+
+			constexpr u64 max_cached_image_bytes = 64u << 20;
+			u64 cached_bytes = temporary_bytes();
+
+			if (m_temporary_surfaces.size() > max_cached_image_pool_size || cached_bytes > max_cached_image_bytes)
 			{
 				for (auto it = m_temporary_surfaces.begin();
-					m_temporary_surfaces.size() > max_cached_image_pool_size / 2 &&
+					(m_temporary_surfaces.size() > max_cached_image_pool_size / 2 || cached_bytes > max_cached_image_bytes / 2) &&
 					it != m_temporary_surfaces.end();)
 				{
 					if (!(*it)->has_refs())
@@ -1196,6 +1217,11 @@ namespace mtl
 								m_temporary_index.erase(index);
 								break;
 							}
+						}
+
+						if (entry->value())
+						{
+							cached_bytes -= static_cast<u64>(entry->width()) * entry->height() * entry->value()->depth() * 4u;
 						}
 
 						it = m_temporary_surfaces.erase(it);

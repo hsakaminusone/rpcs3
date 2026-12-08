@@ -853,7 +853,7 @@ namespace mtl
 
 		// The draw just closed its encoder, so the patch is the state that draw
 		// left behind; one barrier orders that write before every copy below.
-		emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 
 		for (u32 slot = 0; slot < pending_count; ++slot)
 		{

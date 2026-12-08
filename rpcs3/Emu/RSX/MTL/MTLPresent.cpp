@@ -330,7 +330,7 @@ namespace mtl
 			// Without it the capture can observe the frame's tiles before they are
 			// flushed, and a photographed frame shows content the final image does
 			// not.
-			emit_queue_barrier(pass_encoder, barrier_spec{ MTL::StageAll, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
+			emit_queue_barrier(pass_encoder, barrier_spec{ all_write_stages, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
 
 			m_scale.run(pass_encoder, constants, full, m_capture_target, image);
 
@@ -376,7 +376,7 @@ namespace mtl
 
 		// The source is written by the frame's own encoders, so the read needs the
 		// queue form of the edge (HLD-03 §2.1 item 6).
-		emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 
 		encoder->copyFromTexture(image, 0, 0, MTL::Origin::Make(0, 0, 0), MTL::Size::Make(width, height, 1),
 			buffer, 0, row_pitch, row_pitch * height);

@@ -34,7 +34,7 @@ namespace mtl
 		// too early, and only the address and the extent tell the two apart.
 		MTL_NOTE(3, "Metal 4: content transfer %s, address 0x%x, %ux%u, pitch %u, bpp %u",
 			reason, target.base_addr, target.width(), target.height(), target.rsx_pitch, target.get_bpp());
-		emit_producer_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageAll });
+		emit_producer_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageAll });
 	}
 
 	texture* surface::get_surface(rsx::surface_access access_type)
@@ -263,7 +263,7 @@ namespace mtl
 
 		// The copy reads the surface the previous pass wrote, and this pass reads the
 		// mirror, so both edges cross an encoder and are queue-scope.
-		emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 		encoder->copyFromTexture(value(), 0, 0,
 			MTL::Origin::Make(0, 0, 0), MTL::Size::Make(width(), height(), 1),
 			mirror->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
@@ -459,7 +459,7 @@ namespace mtl
 		// The copies read source surfaces an earlier pass wrote, so that edge crosses
 		// an encoder too.  It is the queue-scope form every other copy in the backend
 		// takes (mirror_depth, copy_transfer_regions_impl).
-		emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit | MTL::StageDispatch, MTL4::VisibilityOptionDevice, true });
+		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit | MTL::StageDispatch, MTL4::VisibilityOptionDevice, true });
 
 		u64 newest_tag = 0;
 		bool optimize_copy = true;

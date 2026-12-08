@@ -54,6 +54,10 @@ namespace mtl
 			// A dedicated heap holds exactly one span, so it can be retired as soon
 			// as that span is free; a pooled block always stays.
 			bool dedicated = false;
+			// M-3: the driver may round a dedicated heap's size.  The empty test
+			// compares against the size that was requested, not heap->size(), or a
+			// rounded heap never retires and its span joins the first-fit scan.
+			u64 requested_size = 0;
 		};
 
 		MTL::Heap* create_heap(u64 size);

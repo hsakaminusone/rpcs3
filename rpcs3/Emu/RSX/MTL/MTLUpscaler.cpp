@@ -733,7 +733,7 @@ kernel void fsr_rcas_kernel(texture2d<float, access::read> source [[texture(@FSR
 
 		// The source was written by the frame's own encoders, so the read needs the
 		// queue form of the edge (HLD-03 §2.1 item 6).
-		emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true });
+		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true });
 
 		// Only EASU gathers, so only its table carries the sampler.
 		easu_table->setSamplerState(m_sampler->gpuResourceID(), fsr::sampler_slot);

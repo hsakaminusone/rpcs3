@@ -114,9 +114,20 @@ namespace mtl
 		// session.
 		u64 upload_high_water = 0;
 		u32 upload_idle_frames = 0;
+		// M-1: bytes this slot uploaded in the current frame.  A mid-frame ring
+		// growth used to reset the offset, so the high-water mark only saw the
+		// bytes written after the swap and the shrink then cut a ring the next
+		// heavy frame immediately regrew.
+		u64 frame_upload_bytes = 0;
 		// A single upload larger than the ring cap lives here until the slot is
 		// recycled; it is not allowed to grow the ring without bound.
 		std::vector<MTL::Buffer*> transient_uploads;
+		// M-1: the ring is capped.  An upload that does not fit the remaining ring
+		// space is bumped out of a spill chunk instead of doubling the ring past
+		// the cap, so one heavy frame cannot leave a 390 MB ring behind it.
+		MTL::Buffer* spill_buffer = nullptr;
+		u64 spill_capacity = 0;
+		u64 spill_offset = 0;
 		// C-27: an MTL4 encoder does not retain the pipeline state it is set to.
 		// The program cache and the interpreter cache may evict or replace a
 		// pipeline while the frame's command buffers are still recorded, so the

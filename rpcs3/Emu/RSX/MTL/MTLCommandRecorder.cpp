@@ -1160,7 +1160,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// The multisampled image was written by an earlier encoder, so the dispatch
 		// reads it through the encoder boundary the open closed.  The dispatch's own
 		// write is fenced for a copy that follows in this encoder.
-		emit_barrier(encoder, barrier_spec{MTL::StageAll, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true});
+		emit_barrier(encoder, barrier_spec{all_write_stages, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true});
 
 		blit_table()->setTexture(multisampled->gpuResourceID(), 0);
 		blit_table()->setTexture(mosaic->gpuResourceID(), 1);
@@ -1188,7 +1188,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
-		emit_barrier(encoder, barrier_spec{MTL::StageAll, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true});
+		emit_barrier(encoder, barrier_spec{all_write_stages, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true});
 
 		blit_table()->setTexture(mosaic->gpuResourceID(), 0);
 		blit_table()->setTexture(output->gpuResourceID(), 1);
@@ -2241,6 +2241,24 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.upload_buffer = nullptr;
 			slot.upload_capacity = 0;
 			slot.upload_offset = 0;
+			slot.frame_upload_bytes = 0;
+		}
+
+		// M-1: a slot abandoned with live spill or transient chunks must not leak
+		// them; every one is retired on the timeline like the ring.
+		for (MTL::Buffer* transient : slot.transient_uploads)
+		{
+			m_resources->defer_release(transient);
+		}
+
+		slot.transient_uploads.clear();
+
+		if (slot.spill_buffer)
+		{
+			m_resources->defer_release(slot.spill_buffer);
+			slot.spill_buffer = nullptr;
+			slot.spill_capacity = 0;
+			slot.spill_offset = 0;
 		}
 
 		// EXCISE-BEGIN encoder-provenance-release-slot
@@ -3105,7 +3123,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// P-11: shrink the ring to the high-water mark of the last few frames.
 		// The slot is idle, so the old buffer can be released on the timeline.
-		slot.upload_high_water = std::max(slot.upload_high_water, slot.upload_offset);
+		// M-1: the frame total, not the live offset, is what a mid-frame growth
+		// would otherwise undercount.
+		slot.upload_high_water = std::max(slot.upload_high_water, slot.frame_upload_bytes);
+		slot.frame_upload_bytes = 0;
 
 		if (++slot.upload_idle_frames >= 4 && slot.upload_buffer && !upload_ring_presize())
 		{
@@ -3132,6 +3153,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		slot.transient_uploads.clear();
+
+		// M-1: the spill chunk is retired with the slot that referenced it.
+		if (slot.spill_buffer)
+		{
+			m_resources->defer_release(slot.spill_buffer);
+			slot.spill_buffer = nullptr;
+			slot.spill_capacity = 0;
+			slot.spill_offset = 0;
+		}
+
 		slot.upload_offset = 0;
 
 		// C-27: the slot's last commit has completed, so no command buffer it
@@ -3785,36 +3816,74 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// rather than paying a heap search per upload.
 		static constexpr u64 initial_capacity = 1u << 20;
 		static constexpr u64 max_capacity = 64u << 20;
+		static constexpr u64 spill_chunk = 16u << 20;
 
 		frame_slot& slot = m_slots[m_slot];
 		const u64 align = std::max<u64>(alignment ? alignment : 1u, 1u);
 		u64 offset = utils::align<u64>(slot.upload_offset, align);
 
+		// M-1: bump out of a spill chunk.  The chunk is reused until full and then
+		// retired to the slot's transient list, so a frame that uploads more than
+		// the ring cap pays one bounded allocation per 16 MB instead of one per
+		// upload and never grows the per-slot ring past the cap.
+		const auto spill_alloc = [&](u64 needed) -> upload_allocation
+		{
+			upload_allocation spilled{};
+			u64 spill_offset = utils::align<u64>(slot.spill_offset, align);
+
+			if (!slot.spill_buffer || spill_offset + needed < spill_offset ||
+				spill_offset + needed > slot.spill_capacity)
+			{
+				const u64 capacity = utils::align<u64>(std::max<u64>(spill_chunk, needed), 0x1000);
+				MTL::Buffer* buffer = m_resources->new_buffer(capacity, MTL::StorageModeShared);
+
+				if (!buffer)
+				{
+					rsx_log.error("Metal 4: the %llu byte upload spill buffer could not be created",
+						static_cast<unsigned long long>(capacity));
+					return spilled;
+				}
+
+				// The previous chunk may still be read by this slot's command
+				// buffers, so it joins the transient list released at recycle.
+				if (slot.spill_buffer)
+				{
+					slot.transient_uploads.push_back(slot.spill_buffer);
+				}
+
+				slot.spill_buffer = buffer;
+				slot.spill_capacity = capacity;
+				slot.spill_offset = 0;
+				spill_offset = 0;
+			}
+
+			slot.spill_offset = spill_offset + needed;
+			slot.frame_upload_bytes += needed;
+			spilled.buffer = slot.spill_buffer;
+			spilled.offset = spill_offset;
+			spilled.data = static_cast<u8*>(slot.spill_buffer->contents()) + spill_offset;
+
+			return spilled;
+		};
+
 		// P-11: a one-off upload larger than the cap gets its own buffer instead
 		// of growing all three slots to that spike's size.
 		if (size + align > max_capacity)
 		{
-			const u64 capacity = utils::align<u64>(size, 0x1000);
-			MTL::Buffer* buffer = m_resources->new_buffer(capacity, MTL::StorageModeShared);
-
-			if (!buffer)
-			{
-				rsx_log.error("Metal 4: the %llu byte transient upload buffer could not be created",
-					static_cast<unsigned long long>(capacity));
-				return result;
-			}
-
-			slot.transient_uploads.push_back(buffer);
-			result.buffer = buffer;
-			result.offset = 0;
-			result.data = buffer->contents();
-			return result;
+			return spill_alloc(size);
 		}
 
 		if (!slot.upload_buffer || offset + size < offset || offset + size > slot.upload_capacity)
 		{
+			// The ring is capped.  When the remaining space cannot hold this
+			// upload, use the spill chunk rather than doubling the ring.
+			if (slot.upload_buffer && slot.upload_offset && offset + size > max_capacity)
+			{
+				return spill_alloc(size);
+			}
+
 			u64 capacity = std::max<u64>({ size + align, initial_capacity, slot.upload_capacity * 2 });
-			capacity = utils::align<u64>(capacity, 0x1000);
+			capacity = utils::align<u64>(std::min<u64>(capacity, max_capacity), 0x1000);
 
 			MTL::Buffer* buffer = m_resources->new_buffer(capacity, MTL::StorageModeShared);
 
@@ -3846,6 +3915,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		slot.upload_offset = offset + size;
+		slot.frame_upload_bytes += size;
 		result.buffer = slot.upload_buffer;
 		result.offset = offset;
 		result.data = data;
@@ -4045,7 +4115,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// A label is a release, so the write must not run before the work encoded
 		// ahead of it.  One queue-scope barrier covers the whole batch (HLD-03 §2.1).
-		emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 
 		for (u32 i = 0; i < m_pending_count; ++i)
 		{

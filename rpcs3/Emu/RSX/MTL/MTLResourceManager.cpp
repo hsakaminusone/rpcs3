@@ -135,11 +135,15 @@ namespace mtl
 		{
 			// M-7: an empty dedicated heap of the same size class already completed
 			// its last user, so reuse it before growing the pool again.
+			// M-3: the driver may report a rounded size, so a heap up to twice the
+			// request is as good as an exact match.
 			MTL::Heap* dedicated = nullptr;
 
 			for (auto it = m_empty_heaps.begin(); it != m_empty_heaps.end(); ++it)
 			{
-				if ((*it)->size() == size)
+				const u64 actual = (*it)->size();
+
+				if (actual >= size && actual <= size * 2)
 				{
 					dedicated = *it;
 					m_empty_heaps.erase(it);
@@ -169,13 +173,17 @@ namespace mtl
 				{
 					entry.heap = dedicated;
 					entry.free_spans.clear();
+					entry.requested_size = size;
 					block_index = static_cast<u32>(index);
 					return dedicated;
 				}
 			}
 
 			block_index = static_cast<u32>(m_blocks.size());
-			m_blocks.push_back({dedicated, {}, true});
+			block& created = m_blocks.emplace_back();
+			created.heap = dedicated;
+			created.dedicated = true;
+			created.requested_size = size;
 			return dedicated;
 		}
 
@@ -275,7 +283,12 @@ namespace mtl
 		// leaves it empty.  It is retired once the ring reaches a safe point; the
 		// entry stays behind so the block indices already handed out keep naming
 		// their heap (L7).
-		if (entry.dedicated && spans.size() == 1 && spans[0].first == 0 && spans[0].second == entry.heap->size())
+		// M-3: compare the span against the request that created the heap.  A
+		// driver that rounds heap->size() up would otherwise leave the heap live
+		// forever.
+		const u64 expected = entry.requested_size ? entry.requested_size : entry.heap->size();
+
+		if (entry.dedicated && spans.size() == 1 && spans[0].first == 0 && spans[0].second == expected)
 		{
 			m_empty_heaps.push_back(entry.heap);
 			entry.heap = nullptr;
@@ -637,9 +650,15 @@ namespace mtl
 		constexpr u32 page_size = 0x10000;
 		const u32 base = address & ~(page_size - 1);
 
-		// A guest address is 32 bits, so its page always lies inside the imported
-		// window; the invariant is stated for the reader, not enforced at run time.
-		ensure(static_cast<u64>(base) + page_size <= guest_address_space);
+		// G-4: the label address is guest-driven.  A label in the last page, or in
+		// an unmapped page, must fall back to the caller's guest_buffer() path
+		// instead of aborting the release build or importing a page that is not
+		// committed.
+		if (static_cast<u64>(base) + page_size > guest_address_space || !vm::check_addr(address, vm::page_readable, sizeof(u32)))
+		{
+			rsx_log.error("Metal 4: the label address 0x%x is not a mapped guest page", address);
+			return nullptr;
+		}
 
 		for (const label_page& page : m_label_pages)
 		{

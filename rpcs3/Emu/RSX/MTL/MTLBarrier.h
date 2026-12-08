@@ -6,6 +6,14 @@
 
 namespace mtl
 {
+	// PF-6: the stages the backend can actually have written.  A queue-scope
+	// producer of a resource does not need the full StageAll: it needs every
+	// stage that could have run a draw, copy or dispatch.  Naming those lets the
+	// driver overlap an unrelated stage class, while `StageAll` as a *consumer*
+	// stays the safe backstop for an unknown successor (C-1).
+	constexpr MTL::Stages all_write_stages =
+		MTL::StageVertex | MTL::StageFragment | MTL::StageTile | MTL::StageBlit | MTL::StageDispatch;
+
 	// One hazard edge: the stages that must complete, the stages that must observe
 	// the completion, and the scope of the observation (HLD-03 §3.2).  The default
 	// scope is the device, because a weaker one under-orders an ordinary edge

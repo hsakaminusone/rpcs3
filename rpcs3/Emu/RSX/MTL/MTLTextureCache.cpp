@@ -649,7 +649,7 @@ namespace mtl
 		// the producer-side queue edge makes this encoder's writes visible to everything after it, matching
 		// the resolve path (MTLSurface.cpp:533) and clear_memory/load_background.  On untracked heaps there
 		// is no other edge before the next sample of this image.
-		emit_producer_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageAll, MTL4::VisibilityOptionDevice });
+		emit_producer_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageAll, MTL4::VisibilityOptionDevice });
 	}
 
 	void cached_texture_section::copy_texture(command_recorder& cmd, bool miss)
@@ -1427,7 +1427,7 @@ namespace mtl
 		// so nothing orders that pair on its own, and both halves cross an encoder:
 		// the edge is queue-scope, the same form every other copy in this backend
 		// takes (MTLSurface.cpp:155, REVIEW-FINDINGS.md I9).
-		emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 
 		const bool dst_3d = dst_image->value()->textureType() == MTL::TextureType3D;
 

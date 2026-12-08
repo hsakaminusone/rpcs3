@@ -971,6 +971,11 @@ namespace mtl
 		// mirror read-write first; memory_protect is the mprotect alone, where
 		// memory_commit would also prefault all 4 GiB with MADV_WILLNEED.
 		utils::memory_protect(vm::g_sudo_addr, guest_address_space, utils::protection::rw);
+
+		// M-8: the no-copy import may or may not count against currentAllocatedSize.
+		// Record both sides once, so a pressure threshold that is off by 4 GiB is
+		// visible in the log instead of being inferred.
+		const u64 allocated_before = m_device->currentAllocatedSize();
 		m_window.buffer = m_device->newBuffer(vm::g_sudo_addr, guest_address_space, MTL::ResourceStorageModeShared, nullptr);
 		if (!m_window.buffer)
 		{
@@ -978,6 +983,12 @@ namespace mtl
 			note_lost();
 			return false;
 		}
+
+		const u64 allocated_after = m_device->currentAllocatedSize();
+		rsx_log.notice("Metal 4: guest window accounting: allocated %llu before, %llu after a %llu byte import",
+			static_cast<unsigned long long>(allocated_before),
+			static_cast<unsigned long long>(allocated_after),
+			static_cast<unsigned long long>(guest_address_space));
 
 		m_window.gpu_address = m_window.buffer->gpuAddress();
 		return true;

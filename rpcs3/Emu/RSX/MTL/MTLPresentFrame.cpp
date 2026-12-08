@@ -145,7 +145,7 @@ namespace mtl
 					return source;
 				}
 
-				emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+				emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 				encoder->copyFromTexture(source.image, 0, 0, MTL::Origin::Make(0, 0, 0),
 					MTL::Size::Make(source.width, source.height, 1),
 					s_held, 0, 0, MTL::Origin::Make(0, 0, 0));
@@ -334,7 +334,7 @@ namespace mtl
 
 			// The source was written by this frame's encoders, so the read takes the
 			// queue form of the edge (HLD-03 §2.1 item 6).
-			emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+			emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 
 			encoder->copyFromTexture(tex, 0, 0, MTL::Origin::Make(0, 0, 0),
 				MTL::Size::Make(convert_width, convert_height, 1),
@@ -785,7 +785,7 @@ namespace mtl
 			// The source was written by an earlier encoder of this frame, so the
 			// copy takes the queue form of the edge.  The composition waits on the
 			// request's value, which orders it behind the commit carrying this copy.
-			emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+			emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 
 			encoder->copyFromTexture(image, 0, 0, MTL::Origin::Make(0, 0, 0),
 				MTL::Size::Make(image->width(), image->height(), 1),
@@ -2029,7 +2029,7 @@ namespace mtl
 			// wrote, and it is not an RSX pass, so the scheduler does not hold
 			// this edge.  The read is a later encoder, so the queue form
 			// applies (HLD-03 §2.1 item 6).
-			emit_queue_barrier(encoder, barrier_spec{ MTL::StageAll, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
+			emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
 
 			resources.output.compose(encoder, resources.constants, drawable, output_source, aspect, display_area,
 				request.gamma, request.limited_range, request.stereo, request.overlays);
