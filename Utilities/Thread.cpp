@@ -3962,6 +3962,17 @@ void thread_ctrl::set_native_priority(int priority)
 #endif
 }
 
+#ifdef __APPLE__
+void thread_ctrl::restore_native_priority(qos_class_t qos, int relative)
+{
+	// CPU-2: the pair saved by scoped_priority, not a class derived from zero.
+	if (int err = pthread_set_qos_class_self_np(qos, relative))
+	{
+		sig_log.error("pthread_set_qos_class_self_np() failed: %d", err);
+	}
+}
+#endif
+
 u64 thread_ctrl::get_process_affinity_mask()
 {
 	static const u64 mask = []() -> u64
