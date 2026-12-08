@@ -1480,9 +1480,10 @@ extern thread_local std::string(*g_tls_log_prefix)();
 
 void spu_thread::cpu_task()
 {
-#ifdef __APPLE__
-	pthread_jit_write_protect_np(true);
-#endif
+	// CPU-7: start the task in execute mode regardless of what ran before, and
+	// reset the guard's nesting counter for the new task.
+	jit_write_guard::enable_execute();
+
 	start_time = 0;
 
 	// Get next PC and SPU Interrupt status

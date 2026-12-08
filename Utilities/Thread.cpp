@@ -2716,7 +2716,11 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
 		{
 			s_tls_last_cause_is_executing = is_executing;
 			s_tls_is_attempting_recovery = true;
-			pthread_jit_write_protect_np(is_executing ? true : false);
+
+			// CPU-7: the handler cannot take a scope (it returns into the faulting
+			// instruction), so it goes through the guard's recover hook and leaves
+			// the nesting counter to the enclosing scope, if there is one.
+			jit_write_guard::recover(is_executing);
 
 			sys_log.error("\n%s", msg);
 			sys_log.notice("\n%s", dump_useful_thread_info());

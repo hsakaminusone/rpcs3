@@ -2795,10 +2795,9 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 
 void ppu_thread::exec_task()
 {
-#ifdef __APPLE__
-	// Ensure correct state before executing JIT code
-	pthread_jit_write_protect_np(true);
-#endif
+	// CPU-7: a task must never inherit a write window from whatever ran on this
+	// thread before, and no scope from a previous task can still be live.
+	jit_write_guard::enable_execute();
 
 	if (g_cfg.core.ppu_decoder != ppu_decoder_type::_static)
 	{
@@ -5545,10 +5544,8 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #endif
 		}, runtime.get(), true);
 
-#ifdef __APPLE__
-		// Restore write-protection state (modified by build_function_asm)
-		pthread_jit_write_protect_np(false);
-#endif
+		// CPU-7: build_function_asm nested a jit_write_guard under the scope this
+		// function already holds, so the thread is still in write mode.
 
 		// Full sample may exist already, but is very far away
 		// So in this case, a new sample is written
@@ -6015,9 +6012,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				// Set low priority
 				thread_ctrl::scoped_priority low_prio(-1);
 
-#ifdef __APPLE__
-				pthread_jit_write_protect_np(false);
-#endif
+				// CPU-7: a worker thread does not inherit the caller's write window.
+				jit_write_guard jit_guard;
+
 				for (usz i = (*work_cv)++; i < workload.size(); i = (*work_cv)++, (*work_done)++, g_progr_pdone++)
 				{
 					if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
@@ -6174,10 +6171,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		return compiled_new;
 	}
 
-	// Jit can be null if the loop doesn't ever enter.
-#ifdef __APPLE__
-	pthread_jit_write_protect_np(false);
-#endif
+	// Jit can be null if the loop doesn't ever enter.  CPU-7: the enclosing
+	// jit_write_guard still holds the write window for this thread, so no extra
+	// toggle is needed here.
+
 	// Try to patch all single and unregistered BLRs with the same function (TODO: Maybe generalize it into PIC code detection and patching)
 	ppu_intrp_func_t BLR_func = nullptr;
 
@@ -6208,11 +6205,13 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #ifdef __APPLE__
 		named_thread sym_worker("PPU Symbol Resolver", [&]()
 		{
-			// jit_compiler::get() may write to executable memory (relocations)
-			pthread_jit_write_protect_np(false);
 #else
 		{
 #endif
+			// CPU-7: resolving relocations writes executable memory.  The guard
+			// restores execute mode before the resolvers are called below.
+			jit_write_guard _jit_guard;
+
 			if (is_first)
 			{
 				ppu_log.notice("Resolving %u symbol resolver functions", jit_mod.symbol_resolvers.size());
@@ -6229,11 +6228,6 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			}
 
 			ppu_log.notice("Executing %u symbol resolvers", jit_mod.symbol_resolvers.size());
-
-#ifdef __APPLE__
-			// Virtual memory mapped by MAP_JIT cannot be executed until pthread_jit_write_protect_np(true)
-			pthread_jit_write_protect_np(true);
-#endif
 
 			index = umax;
 

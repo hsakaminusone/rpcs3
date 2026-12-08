@@ -69,17 +69,18 @@ namespace
 		// handler, only this helper thread exits.
 		named_thread worker("LLVM JIT", [&]()
 		{
-#if defined(__APPLE__)
-			pthread_jit_write_protect_np(false);
-#endif
+			// CPU-7: codegen writes MAP_JIT pages, so the window must be opened on
+			// this thread.  It has to be a scope, not a pair of raw toggles: symbol
+			// resolution during codegen builds asmjit helpers that take their own
+			// scope, and those must nest inside this one instead of closing the
+			// write window halfway through the compile.
+			jit_write_guard write_guard;
+
 			g_llvm_fatal_message = &error;
 
 			std::forward<F>(func)();
 
 			g_llvm_fatal_message = nullptr;
-#if defined(__APPLE__)
-			pthread_jit_write_protect_np(true);
-#endif
 		});
 
 		worker();
@@ -220,8 +221,44 @@ struct JITAnnouncer : llvm::JITEventListener
 
 static atomic_t<usz> s_min_memory_reserve_addr = u64{128} << 32;
 
+namespace
+{
+	// Code written since the last publish point, kept so the flush covers exactly
+	// the object that was just loaded instead of the whole arena.
+	struct code_flush_range
+	{
+		u8* begin = nullptr;
+		u8* end = nullptr;
+
+		void note(u8* p, uptr size) noexcept
+		{
+			if (!p)
+			{
+				return;
+			}
+
+			if (!begin)
+			{
+				begin = p;
+			}
+
+			end = p + size;
+		}
+
+		void flush() noexcept
+		{
+			if (begin)
+			{
+				jit_flush_icache(begin, static_cast<usz>(end - begin));
+				begin = nullptr;
+				end = nullptr;
+			}
+		}
+	};
+}
+
 // Simple memory manager
-struct MemoryManager1 : llvm::RTDyldMemoryManager
+struct MemoryManager1 final : llvm::RTDyldMemoryManager, jit_code_publisher
 {
 	// 256 MiB for code or data
 	static constexpr u64 c_max_size = 0x1000'0000;
@@ -237,6 +274,9 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 	u64 code_ptr = 0;
 	u64 data_ro_ptr = 0;
 	u64 data_rw_ptr = 0;
+
+	// Code written since the last publish point, needed by the icache flush.
+	code_flush_range m_flush;
 
 	// First fallback for non-existing symbols
 	// May be a memory container internally
@@ -356,7 +396,9 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 
 	u8* allocateCodeSection(uptr size, uint align, uint /*sec_id*/, llvm::StringRef /*sec_name*/) override
 	{
-		return allocate(code_ptr, m_code_mems, size, align, utils::protection::wx);
+		u8* const p = allocate(code_ptr, m_code_mems, size, align, utils::protection::wx);
+		m_flush.note(p, size);
+		return p;
 	}
 
 	u8* allocateDataSection(uptr size, uint align, uint /*sec_id*/, llvm::StringRef /*sec_name*/, bool is_ro) override
@@ -370,8 +412,16 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 		return allocate(data_rw_ptr, m_data_rw_mems, size, align, utils::protection::rw);
 	}
 
+	void publish_code() noexcept override
+	{
+		m_flush.flush();
+	}
+
 	bool finalizeMemory(std::string* = nullptr) override
 	{
+		// RuntimeDyld has written this object's code and applied its relocations,
+		// so the sections may execute after this call.  See also publish_code().
+		m_flush.flush();
 		return false;
 	}
 
@@ -385,11 +435,14 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 };
 
 // Simple memory manager
-struct MemoryManager2 : llvm::RTDyldMemoryManager
+struct MemoryManager2 final : llvm::RTDyldMemoryManager, jit_code_publisher
 {
 	// First fallback for non-existing symbols
 	// May be a memory container internally
 	std::function<u64(const std::string&)> m_symbols_cement;
+
+	// Code written since the last publish point, needed by the icache flush.
+	code_flush_range m_flush;
 
 	MemoryManager2(std::function<u64(const std::string&)> symbols_cement = {}) noexcept
 		: m_symbols_cement(std::move(symbols_cement))
@@ -424,7 +477,9 @@ struct MemoryManager2 : llvm::RTDyldMemoryManager
 
 	u8* allocateCodeSection(uptr size, uint align, uint /*sec_id*/, llvm::StringRef /*sec_name*/) override
 	{
-		return jit_runtime::alloc(size, align, true);
+		u8* const p = jit_runtime::alloc(size, align, true);
+		m_flush.note(p, size);
+		return p;
 	}
 
 	u8* allocateDataSection(uptr size, uint align, uint /*sec_id*/, llvm::StringRef /*sec_name*/, bool /*is_ro*/) override
@@ -432,8 +487,15 @@ struct MemoryManager2 : llvm::RTDyldMemoryManager
 		return jit_runtime::alloc(size, align, false);
 	}
 
+	void publish_code() noexcept override
+	{
+		m_flush.flush();
+	}
+
 	bool finalizeMemory(std::string* = nullptr) override
 	{
+		// See MemoryManager1::finalizeMemory.
+		m_flush.flush();
 		return false;
 	}
 
@@ -741,17 +803,23 @@ jit_compiler::jit_compiler(const std::unordered_map<std::string, u64>& _link, st
 		// Auxiliary JIT (does not use custom memory manager, only writes the objects)
 		if (flags & 0x1)
 		{
-			mem = std::make_unique<MemoryManager1>(std::move(symbols_cement));
+			auto manager = std::make_unique<MemoryManager1>(std::move(symbols_cement));
+			m_code_publisher = manager.get();
+			mem = std::move(manager);
 		}
 		else
 		{
-			mem = std::make_unique<MemoryManager2>(std::move(symbols_cement));
+			auto manager = std::make_unique<MemoryManager2>(std::move(symbols_cement));
+			m_code_publisher = manager.get();
+			mem = std::move(manager);
 			null_mod->setTargetTriple(llvm::Triple(jit_compiler::triple2()));
 		}
 	}
 	else
 	{
-		mem = std::make_unique<MemoryManager1>(std::move(symbols_cement));
+		auto manager = std::make_unique<MemoryManager1>(std::move(symbols_cement));
+		m_code_publisher = manager.get();
+		mem = std::move(manager);
 	}
 
 	std::vector<std::string> attributes;
@@ -950,6 +1018,15 @@ bool jit_compiler::add(std::unique_ptr<llvm::MemoryBuffer> object, const std::st
 	if (auto object_file = llvm::object::ObjectFile::createObjectFile(*object))
 	{
 		m_engine->addObjectFile(llvm::object::OwningBinary<llvm::object::ObjectFile>(std::move(*object_file), std::move(object)));
+
+		if (m_code_publisher)
+		{
+			// addObjectFile has applied the relocations but RuntimeDyld does not
+			// call finalizeMemory for it, so publish the bytes explicitly before
+			// anything can branch into them.
+			m_code_publisher->publish_code();
+		}
+
 		jit_log.trace("ObjectCache: Successfully added %s", path);
 		return true;
 	}
