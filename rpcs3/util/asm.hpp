@@ -212,11 +212,21 @@ namespace utils
 	{
 #ifdef ARCH_ARM64
 		const u64 stop = get_tsc() + ((cycles / 100) * arm_timer_scale);
+
+		// CPU-4: WFE is the architectural wait hint; an ISB spin keeps the core
+		// awake and repeats a barrier that changes nothing.  The timer bound keeps
+		// the loop finite even if no event arrives, and the event stream wakes it
+		// periodically.
+		do
+		{
+			__asm__ volatile("wfe" ::: "memory");
+		}
+		while (get_tsc() < stop);
 #else
 		const u64 stop = get_tsc() + cycles;
-#endif
 		do pause();
 		while (get_tsc() < stop);
+#endif
 	}
 
 #ifdef ARCH_X64
