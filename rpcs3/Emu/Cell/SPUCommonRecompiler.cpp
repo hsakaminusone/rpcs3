@@ -9009,6 +9009,13 @@ struct spu_llvm_worker
 
 	void operator()()
 	{
+		// CPU-1: the background compiler group is created at the interactive
+		// class like every other thread, but it competes with the PPU and SPU
+		// threads for the P-cores.  Compilation is latency-tolerant, so the
+		// worker drops a class for its whole life; the guard restores the
+		// creation class when the worker exits.
+		thread_ctrl::scoped_priority low_prio(-1);
+
 		// SPU LLVM Recompiler instance
 		std::unique_ptr<spu_recompiler_base> compiler;
 
