@@ -76,6 +76,9 @@ namespace mtl
 			// The no-attachment pass has no surface depth image, so its pass identity
 			// carries the scratch one instead.
 			MTL::Texture* scratch_depth = nullptr;
+			// C-31: a depth/stencil-only pass carries a DontCare dummy colour
+			// target, which is what makes Metal apply the shader's sample mask.
+			MTL::Texture* dummy_color = nullptr;
 			MTL::Buffer* visibility = nullptr;
 			u8 color_count = 0;
 			u8 sample_count = 1;
@@ -92,12 +95,25 @@ namespace mtl
 		// its extent and sample count matter.
 		void ensure_scratch_depth(command_recorder& cmd, u8 samples);
 
+		// C-31 (KosmicKrisp WA7): Metal drops a fragment shader's [[sample_mask]]
+		// write when the pass has no colour attachment, so a depth/stencil-only
+		// pass that relies on the guest sample mask silently loses its coverage.
+		// A memoryless colour target with DontCare load and store costs no memory
+		// and makes the write take effect.  The image is not a guest surface and
+		// never enters the logical colour count, so pipelines and blend state are
+		// unchanged.
+		void ensure_dummy_color(command_recorder& cmd, u8 samples);
+
 		std::array<surface*, 4> m_color{};
 		surface* m_depth = nullptr;
 		MTL::Texture* m_scratch_depth = nullptr;
 		u16 m_scratch_width = 0;
 		u16 m_scratch_height = 0;
 		u8 m_scratch_samples = 0;
+		MTL::Texture* m_dummy_color = nullptr;
+		u16 m_dummy_width = 0;
+		u16 m_dummy_height = 0;
+		u8 m_dummy_samples = 0;
 		bool m_use_scratch = false;
 		MTL::Buffer* m_visibility = nullptr;
 		rsx::framebuffer_layout m_layout{};

@@ -45,6 +45,7 @@ namespace mtl
 			&& color == other.color
 			&& depth == other.depth
 			&& scratch_depth == other.scratch_depth
+			&& dummy_color == other.dummy_color
 			&& visibility == other.visibility
 			&& color_count == other.color_count
 			&& sample_count == other.sample_count
@@ -78,6 +79,10 @@ namespace mtl
 		}
 
 		key.scratch_depth = m_use_scratch ? m_scratch_depth : nullptr;
+
+		// C-31: the dummy is part of the descriptor, so a rebuilt dummy is a new
+		// pass even when the guest set is unchanged.
+		key.dummy_color = (m_color_count == 0 && m_depth) ? m_dummy_color : nullptr;
 
 		return key;
 	}
@@ -236,6 +241,57 @@ namespace mtl
 		m_scratch_samples = samples;
 	}
 
+	void framebuffer::ensure_dummy_color(command_recorder& cmd, u8 samples)
+	{
+		samples = std::max<u8>(samples, 1);
+
+		// C-31: the same tile-padded extent as the scratch depth image, so a
+		// one-texel guest change does not reallocate it.  Both actions are
+		// DontCare, so the image never needs a heap span.
+		const u16 alloc_width = utils::align<u16>(std::max<u16>(m_width, 1), 8);
+		const u16 alloc_height = utils::align<u16>(std::max<u16>(m_height, 1), 8);
+
+		if (m_dummy_color && m_dummy_width == alloc_width && m_dummy_height == alloc_height &&
+			m_dummy_samples == samples)
+		{
+			return;
+		}
+
+		if (m_dummy_color)
+		{
+			cmd.resources().defer_release(m_dummy_color);
+			m_dummy_color = nullptr;
+		}
+
+		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
+		descriptor->setTextureType(samples > 1 ? MTL::TextureType2DMultisample : MTL::TextureType2D);
+		// Any renderable colour format works; the guest has no colour target in
+		// this pass, so no byte of it is ever read.
+		descriptor->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
+		descriptor->setWidth(alloc_width);
+		descriptor->setHeight(alloc_height);
+		descriptor->setSampleCount(samples);
+		descriptor->setMipmapLevelCount(1);
+		descriptor->setArrayLength(1);
+		descriptor->setUsage(MTL::TextureUsageRenderTarget);
+
+		m_dummy_color = cmd.resources().new_transient_texture(descriptor);
+		descriptor->release();
+
+		if (!m_dummy_color)
+		{
+			rsx_log.error("Metal 4: the %ux%u sample-mask dummy colour image could not be created", m_width, m_height);
+			m_dummy_width = 0;
+			m_dummy_height = 0;
+			m_dummy_samples = 0;
+			return;
+		}
+
+		m_dummy_width = alloc_width;
+		m_dummy_height = alloc_height;
+		m_dummy_samples = samples;
+	}
+
 	MTL4::RenderCommandEncoder* framebuffer::open_pass(command_recorder& cmd, u32 clear_mask, const surface_state& state)
 	{
 		// TODO(excise): level 1; block timer.
@@ -315,6 +371,24 @@ namespace mtl
 		// EXCISE-END sentinel-clear
 		const bool clear_depth = (clear_mask & RSX_GCM_CLEAR_DEPTH_BIT) != 0;
 		const bool clear_stencil = (clear_mask & RSX_GCM_CLEAR_STENCIL_BIT) != 0 && state.clear_stencil_fast;
+
+		// C-31 (KosmicKrisp WA7): a depth/stencil-only pass needs a colour
+		// attachment for Metal to honour the fragment stage's [[sample_mask]]
+		// write.  The target is transient and DontCare on both sides; it is not
+		// added to m_color_count, so pipelines and blend state still see the
+		// guest's zero colour targets.
+		if (m_color_count == 0 && m_depth)
+		{
+			ensure_dummy_color(cmd, m_sample_count);
+
+			if (m_dummy_color)
+			{
+				MTL::RenderPassColorAttachmentDescriptor* attachment = descriptor->colorAttachments()->object(0);
+				attachment->setTexture(m_dummy_color);
+				attachment->setLoadAction(MTL::LoadActionDontCare);
+				attachment->setStoreAction(MTL::StoreActionDontCare);
+			}
+		}
 
 		for (u32 index = 0; index < m_color_count; ++index)
 		{
