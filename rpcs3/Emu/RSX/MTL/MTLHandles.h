@@ -25,6 +25,15 @@ namespace mtl
 		handle(const handle&) = delete;
 		handle& operator=(const handle&) = delete;
 
+		// Ownership has been handed to a timeline; the destructor must not release
+		// the allocation a second time.  A cache that outlives one use queues the
+		// release and then calls this, so eviction does not release twice.
+		void disown()
+		{
+			m_allocation = nullptr;
+			m_owned = false;
+		}
+
 	protected:
 		handle() = default;
 		explicit handle(resource_manager* resources) : m_resources(resources) {}
@@ -55,14 +64,6 @@ namespace mtl
 		}
 
 		MTL::Allocation* allocation() const { return m_allocation; }
-
-		// Ownership has been handed to a timeline; the destructor must not release
-		// the allocation a second time.
-		void disown()
-		{
-			m_allocation = nullptr;
-			m_owned = false;
-		}
 
 		resource_manager* m_resources = nullptr;
 
@@ -114,6 +115,7 @@ namespace mtl
 		virtual ~texture() { retire_views(); }
 
 		void assign(MTL::Texture* value) { adopt(value); }
+
 		MTL::Texture* value() const { return static_cast<MTL::Texture*>(allocation()); }
 
 		MTL::ResourceID resource_id() const { return value()->gpuResourceID(); }

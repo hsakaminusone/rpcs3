@@ -61,6 +61,11 @@ namespace mtl
 		// means a title mapped more concurrent ranges than the cap, and the reads
 		// that fall back to the window may see the stale-page limitation.
 		std::atomic<u64> guest_import_evictions{0};
+		// G-22: format-table misses.  They are recoverable (the lookup substitutes
+		// BGRA8), so the log line is bounded and the count is what tells a release
+		// run that a title is sampling a layout the backend does not know.
+		std::atomic<u64> unknown_surface_formats{0};
+		std::atomic<u64> unknown_texture_formats{0};
 
 		static stats& get()
 		{
@@ -75,6 +80,7 @@ namespace mtl
 					 &wait_microseconds, &pass_restarts, &draws_skipped, &ring_drops, &draws_skipped_compiling,
 					 &interpreter_draws, &interpreter_refusals, &latched_failures, &upload_bytes, &readback_bytes,
 					 &memory_pressure_events, &section_evictions, &surfaces_freed, &guest_import_evictions,
+					 &unknown_surface_formats, &unknown_texture_formats,
 					 &env_uploads, &state_sets, &table_binds,
 					 &pool_waits, &readback_commits, &hint_commits, &deferred_faults, &readbacks})
 			{

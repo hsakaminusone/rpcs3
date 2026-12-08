@@ -50,6 +50,12 @@ namespace mtl
 		m_queue = queue;
 		m_view = view;
 
+		// G-14: the drawable set is the second half of the present queue's
+		// residency (the RSX manager's set is the first).  It must ride the queue
+		// the device presents on, not the RSX queue; the fallback that presents on
+		// the RSX queue is the one case where the two are the same object.
+		ensure(queue == dev.present_queue());
+
 		// The view's own CAMetalLayer is the layer the display composites, so it is
 		// the one to present with, and Qt owns it.  Only a view without one gets a
 		// layer here, and only that layer is this backend's to release.

@@ -325,6 +325,64 @@ Still open after this pass, with the reason:
 - **§8.4 upload ring / Memoryless MSAA, §8.8 MetalFX, §8.9 async transfer,
   §8.10 passthrough DMA** — deferred redesigns that depend on R1/R3/R6.
 
+### Change set 6 (2026-12-08) — review VII, PF/C/G track pass
+
+Working set on `metal4-dev` (uncommitted until the build pass):
+
+- **C-13.** `resource_manager::supported_sample_count` no longer folds a count
+  the device rejects up to 4x.  The resolve mosaic and the native pitch are laid
+  out from the guest `samples_x`/`samples_y`, so a different host count wrote the
+  wrong number of samples into that grid.  The surface now renders at 1x and
+  reports the lost antialiasing once per requested count.
+- **G-7.** The archive key now carries a hash of the device name and the OS build
+  (`kern.osversion`), not only the registry ID and the major version, and every
+  `archive-*` file whose key does not match is pruned at start.  Old
+  `pipelines/metal/vN` folders are pruned before the pipeline list loads, so a
+  layout bump reclaims the superseded set.
+- **G-8.** A present release deferred with no composition queued is stamped with
+  the published present value and collected as soon as that value is signalled,
+  instead of waiting for the next presentation to finish.  Only an entry
+  deferred while a composition is queued keeps the shared external hold,
+  because that composition's value is not known yet.
+- **G-14.** `residency_manager` tracks which queues carry its set (Metal has no
+  query), the renderer asserts the present queue carries the RSX set, and the
+  presenter asserts its drawable set rides the device's present queue.  Queue
+  recovery now moves every alias: a rebuilt present queue also moves the RSX
+  manager's set that the composition samples, and a present queue that fell
+  back to the RSX queue routes through the RSX recovery so the presenter, the
+  present ring and their sets are not left on the dead object.
+- **G-15.** The in-place blit staging image is cached by format and extent
+  (16 entries, LRU) instead of allocated and made persistent on every use, so a
+  per-draw in-place transfer stops churning the residency set.  The cache is
+  released from `texture_cache::destroy()`.
+- **G-18 (partial).** The macOS CI job's test step now runs with
+  `MTL_DEBUG_LAYER=1` and `MTL_SHADER_VALIDATION=1`.  The current MTL tests are
+  shader/state logic and create no device, so this is the hook for
+  device-creating tests and the capture replay, not coverage of them yet.
+- **G-21.** The 4 GiB mirror import is documented as a GPU window, not an access
+  check, and a debug build asserts the import aliases the mirror rather than
+  copying it.
+- **G-22.** Format-table misses are counted (`unknown_surface_formats`,
+  `unknown_texture_formats`) in release builds, beside the bounded log line.
+- **PF-18.** Decision: keep the whole-frame render graph deferred.  The pass
+  graph's prerequisites are PF-5 (one depth-mirror refresh per pass) and PF-17
+  (staging before the pass), and neither has landed; the per-pass stats
+  (`pass_restarts`, store bytes) are the measurement the decision needs.
+- **PF-12 (first item).** `heap_pool::allocate` no longer inserts a zero-length
+  free span when an aligned request ends exactly at a span's end, and the fresh
+  block's tail span is guarded against the same case.
+- **PF-19.** Verified already done: `framebuffer::ensure_scratch_depth` and the
+  flip scratch are both padded to 8 texels and keyed on the padded extent.
+
+Also verified in place, with no change needed: C-17 (the typeless-copy failure
+is logged once per format pair and the destination is cleared), C-18 (the depth
+word plans already route z24s8/z16 through two-byte and split-byte colour
+formats), G-9/G-10 (every loss site goes through `note_lost`, which moves the
+lifecycle and the flag together), G-11/C-6 (a read-back failure drops the
+transaction), G-16 (the compute kernels bound their work by the host-computed
+extent and the depth kernels test the extent), and G-20 (the deferred ZCULL list
+has its capacity check).
+
 ## 5. Deferred (needs its own change and capture)
 
 Section 5 was rewritten on 2026-11-28: every item that used to be listed here
@@ -619,6 +677,7 @@ is recorded in §5.
 | 2026-11-28 | R6: the present thread, `present_resources`, the presenter mutex, the composition wait (`f6ec238bc`) | not built | `-fsyntax-only`: `MTLGSRender.cpp`, `MTLCommandRecorder.cpp`, `MTLPresenter.cpp`, `MTLUpscaler.cpp`, `MTLFrameCapture.cpp` |
 | 2026-11-29 | 10: the Qt widgets (`8cc334f88`); F6: the draw clause begun before the prepare (`1b7d35f39`); F6: vertex ranges resolved before the pass and the host-page rule (`fbe984fc0`); C18: the refusal breakdown in the overlay | not built (instruction: no builds) | `-fsyntax-only`: `MTLGSRender.cpp`, `texture_cache.cpp` |
 | 2026-11-29 | R8: capture window/arming/watchdog into `MTLCapture.cpp`; the flip into `MTLPresentFrame.cpp`; `MTLFlushQueue.h`; the sync path into `MTLSync.cpp` | not built (instruction: no builds) | `-fsyntax-only`: `MTLCapture.cpp`, `MTLPresentFrame.cpp`, `MTLSync.cpp`, `MTLGSRender.cpp`, `MTLFrameCapture.cpp`; one definition per moved symbol |
+| 2026-12-08 | review VII PF/C/G pass: C-13, G-7, G-8, G-14 (with queue-recovery moves), G-15, G-18, G-21, G-22, PF-12 (zero-length spans); PF-18 decision recorded | not built in this session (user deferred build and scrub) | pending: `ninja rpcs3_test`, `MTL*` tests, `.metal4-release-scrub.py check\|parity` |
 
 ### Notes from this pass
 

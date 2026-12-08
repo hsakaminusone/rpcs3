@@ -10,8 +10,10 @@
 #include "Emu/cache_utils.hpp"
 #include "Emu/system_config.h"
 #include "rpcs3_version.h"
+#include "util/fnv_hash.hpp"
 #include "util/logs.hpp"
 #include "util/vm.hpp"
+#include "Utilities/File.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -84,6 +86,74 @@ namespace mtl
 		const char* domain = error->domain() ? error->domain()->utf8String() : "?";
 		const char* text = error->localizedDescription() ? error->localizedDescription()->utf8String() : "?";
 		return fmt::format("%s (%s, code %lld)", text, domain, static_cast<long long>(error->code()));
+	}
+
+	// G-7: the OS build, not only its major version.  A point release can carry a
+	// different Metal compiler, and an archive keyed only on "27" would then load
+	// binaries another build produced.
+	static std::string macos_build()
+	{
+		char build[64]{};
+		size_t length = sizeof(build);
+
+		if (sysctlbyname("kern.osversion", build, &length, nullptr, 0) != 0 || !build[0])
+		{
+			return "unknown";
+		}
+
+		return std::string(build);
+	}
+
+	// G-7: two devices can share a registryID value across boots, and a machine
+	// that switches GPUs would then load the other device's archive.  The name is
+	// part of the key, hashed because it contains spaces and can be long.
+	static u64 device_name_key(MTL::Device* device)
+	{
+		const char* name = (device && device->name()) ? device->name()->utf8String() : nullptr;
+		u64 hash = rpcs3::fnv_seed;
+
+		for (const char* it = name; it && *it; ++it)
+		{
+			hash = rpcs3::hash64(hash, static_cast<unsigned char>(*it));
+		}
+
+		return hash;
+	}
+
+	// G-7: an archive whose key does not match this device, OS build and code
+	// generation can never be loaded, and nothing else prunes it.  A stale
+	// archive is not just wasted disk: an old one can hold a pipeline this build
+	// no longer generates.
+	static void prune_stale_archives(const std::string& directory, const std::string& keep_prefix)
+	{
+		fs::dir entries(directory);
+
+		if (!entries)
+		{
+			return;
+		}
+
+		std::vector<std::string> stale;
+
+		for (auto&& entry : entries)
+		{
+			if (entry.is_directory || entry.name.rfind("archive-", 0) != 0)
+			{
+				continue;
+			}
+
+			if (entry.name.rfind(keep_prefix, 0) == 0)
+			{
+				continue;
+			}
+
+			stale.push_back(directory + "/" + entry.name);
+		}
+
+		for (const std::string& path : stale)
+		{
+			fs::remove_file(path);
+		}
 	}
 
 	u32 macos_major()
@@ -394,9 +464,17 @@ namespace mtl
 		if (const std::string cache_root = rpcs3::cache::get_ppu_cache();
 			g_cfg.video.metal_pipeline_archive && !g_cfg.video.disable_on_disk_shader_cache && !cache_root.empty())
 		{
-			m_archive_prefix = fmt::format("%sshaders_cache/metal/archive-%llx-%u-%s-",
-				cache_root, static_cast<unsigned long long>(m_device->registryID()), macos_major(),
-				code_generation_key());
+			// G-7: the directory is scanned once, so the pruning below uses the
+			// same spelling the files have.
+			const std::string archive_directory = cache_root + "shaders_cache/metal";
+			const u64 name_key = device_name_key(m_device);
+			const std::string build = macos_build();
+
+			const std::string archive_key_prefix = fmt::format("archive-%llx-%llx-%s-%s",
+				static_cast<unsigned long long>(m_device->registryID()),
+				static_cast<unsigned long long>(name_key), build, code_generation_key());
+
+			m_archive_prefix = archive_directory + "/" + archive_key_prefix + "-";
 
 			// EXCISE-BEGIN archive-diagnostic-suffix
 			// TODO(excise): diagnostic.  A switch that changes a shader (the
@@ -431,11 +509,14 @@ namespace mtl
 
 			if (!diagnostic_suffix.empty())
 			{
-				m_archive_prefix = fmt::format("%sshaders_cache/metal/archive-%llx-%u-%s%s-",
-					cache_root, static_cast<unsigned long long>(m_device->registryID()), macos_major(),
-					code_generation_key(), diagnostic_suffix);
+				m_archive_prefix = archive_directory + "/" + archive_key_prefix + diagnostic_suffix + "-";
 			}
 			// EXCISE-END archive-diagnostic-suffix
+
+			// The key, not the full name: a diagnostic variant is a suffix on the
+			// same key, and pruning with the variant's own name would delete the
+			// normal archive a probe run still wants to keep.
+			prune_stale_archives(archive_directory, archive_key_prefix);
 
 			// N48: the PID separates two sessions that start in the same second,
 			// which the previous one-second stamp could not.  A restart within a
@@ -970,6 +1051,13 @@ namespace mtl
 		// The emulator owns the region, so the deallocator must not free it.  Make the
 		// mirror read-write first; memory_protect is the mprotect alone, where
 		// memory_commit would also prefault all 4 GiB with MADV_WILLNEED.
+		//
+		// G-21: this makes the whole mirror writable, so the PROT_NONE trick that
+		// the guest view uses for fault detection is gone here.  That is deliberate:
+		// the mirror is only a window onto guest RAM for the GPU, never an access
+		// check.  Whether a guest page is mapped is decided from the guest view's
+		// page flags (vm::check_addr and the texture cache's write tracking), and no
+		// code may infer it from this range's protection.
 		utils::memory_protect(vm::g_sudo_addr, guest_address_space, utils::protection::rw);
 
 		// M-8: the no-copy import may or may not count against currentAllocatedSize.
@@ -983,6 +1071,14 @@ namespace mtl
 			note_lost();
 			return false;
 		}
+
+#ifndef NDEBUG
+		// G-21: the import aliases the mirror; a driver that copied the range
+		// would leave the GPU reading a stale snapshot while every guest write
+		// went to the original pages.
+		ensure(m_window.buffer->storageMode() == MTL::StorageModeShared);
+		ensure(m_window.buffer->contents() == vm::g_sudo_addr);
+#endif
 
 		const u64 allocated_after = m_device->currentAllocatedSize();
 		rsx_log.notice("Metal 4: guest window accounting: allocated %llu before, %llu after a %llu byte import",

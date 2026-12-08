@@ -764,6 +764,86 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		return m_pass->scale_depth_image(cmd, values, src, dst, src_stencil);
 	}
 
+	texture* blitter::acquire_scratch(u32 width, u32 height, MTL::PixelFormat format,
+		const std::array<MTL::TextureSwizzle, 4>& layout) const
+	{
+		const u64 serial = ++m_scratch_serial;
+
+		for (scratch_image& entry : m_scratch_images)
+		{
+			if (entry.width == width && entry.height == height && entry.format == format)
+			{
+				entry.serial = serial;
+				entry.image->set_native_component_layout(layout);
+				return entry.image.get();
+			}
+		}
+
+		if (!m_resources)
+		{
+			return nullptr;
+		}
+
+		if (m_scratch_images.size() >= max_scratch_images)
+		{
+			const auto oldest = std::min_element(m_scratch_images.begin(), m_scratch_images.end(),
+				[](const scratch_image& a, const scratch_image& b) { return a.serial < b.serial; });
+
+			if (oldest != m_scratch_images.end())
+			{
+				// The evicted image may still be named by a command buffer, so it
+				// leaves through the timeline rather than with the handle.
+				m_resources->defer_release(oldest->image->value());
+				oldest->image->disown();
+				m_scratch_images.erase(oldest);
+			}
+		}
+
+		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(format, width, height, false);
+		descriptor->setUsage(MTL::TextureUsageShaderRead);
+
+		MTL::Texture* image = m_resources->new_texture(descriptor, MTL::StorageModePrivate);
+		descriptor->release();
+
+		if (!image)
+		{
+			return nullptr;
+		}
+
+		m_resources->make_persistent(image);
+
+		scratch_image entry;
+		entry.image = std::make_unique<texture>(m_resources);
+		entry.image->assign(image);
+		entry.image->set_native_component_layout(layout);
+		entry.format = format;
+		entry.width = width;
+		entry.height = height;
+		entry.serial = serial;
+		m_scratch_images.push_back(std::move(entry));
+		return m_scratch_images.back().image.get();
+	}
+
+	void blitter::shutdown()
+	{
+		for (scratch_image& entry : m_scratch_images)
+		{
+			if (!entry.image)
+			{
+				continue;
+			}
+
+			if (m_resources)
+			{
+				m_resources->defer_release(entry.image->value());
+			}
+
+			entry.image->disown();
+		}
+
+		m_scratch_images.clear();
+	}
+
 	void blitter::scale_image(command_recorder& cmd, texture* src, texture* dst,
 		areai src_area, areai dst_area, bool interpolate, const rsx::typeless_xfer& xfer) const
 	{
@@ -807,8 +887,6 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		// private copy and sample that instead (T5; VKTexture.cpp:631).  The copy
 		// keeps the raw guest bits, and the view above the copy applies the same
 		// channel map as the original source.
-		std::unique_ptr<texture> staging;
-
 		if (src->image() == dst->image())
 		{
 			resource_manager* resources = m_pass ? m_pass->resources() : nullptr;
@@ -854,26 +932,20 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 				return;
 			}
 
-			MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
-				source->pixel_format(), copy_width, copy_height, false);
-			descriptor->setUsage(MTL::TextureUsageShaderRead);
+			// G-15: the staging image is reused by format and extent, so an in-place
+			// blit does not add and remove a texture from the residency set on every
+			// draw.  N3: the view carries the source's channel map, so the staged
+			// copy samples the guest channels the unit asked for.
+			texture* staging_image = acquire_scratch(copy_width, copy_height,
+				source->pixel_format(), src->get_native_component_layout());
 
-			MTL::Texture* image = resources->new_texture(descriptor, MTL::StorageModePrivate);
-			descriptor->release();
-
-			if (!image)
+			if (!staging_image)
 			{
 				rsx_log.error("Metal 4: in-place blit could not allocate a staging texture");
 				return;
 			}
 
-			resources->make_persistent(image);
-
-			staging = std::make_unique<texture>(resources);
-			staging->assign(image);
-			// N3: carry the *view's* channel map, not the root image's, so the staged
-			// copy samples the guest channels the unit asked for.
-			staging->set_native_component_layout(src->get_native_component_layout());
+			MTL::Texture* image = staging_image->value();
 
 			MTL4::ComputeCommandEncoder* encoder = cmd.open_compute();
 
@@ -890,7 +962,7 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 				MTL::Size::Make(copy_width, copy_height, 1),
 				image, 0, 0, MTL::Origin::Make(0, 0, 0));
 
-			texture* staged = staging->get_view(rsx::default_remap_vector);
+			texture* staged = staging_image->get_view(rsx::default_remap_vector);
 
 			if (!staged || !staged->value())
 			{

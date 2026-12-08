@@ -205,7 +205,14 @@ namespace mtl
 				if (padding > 0)
 				{
 					span->second = padding;
-					entry.free_spans.insert(span + 1, { aligned + size, remaining });
+
+					// PF-12: a request that ends exactly at the span's end leaves no
+					// tail.  Inserting a zero-length span made every such allocation
+					// add an entry the scan then had to skip.
+					if (remaining > 0)
+					{
+						entry.free_spans.insert(span + 1, { aligned + size, remaining });
+					}
 				}
 				else if (remaining > 0)
 				{
@@ -233,7 +240,14 @@ namespace mtl
 		block_index = static_cast<u32>(m_blocks.size());
 		block& entry = m_blocks.emplace_back();
 		entry.heap = heap;
-		entry.free_spans.push_back({ size, m_block_size - size });
+
+		// PF-12: the pooled path only takes requests up to half a block, so the
+		// tail is never empty; the guard keeps a future change to that rule from
+		// reintroducing a zero-length span.
+		if (m_block_size > size)
+		{
+			entry.free_spans.push_back({ size, m_block_size - size });
+		}
 
 		offset = 0;
 		return heap;
@@ -337,6 +351,21 @@ namespace mtl
 
 		queue->addResidencySet(m_persistent);
 		m_extra_queues.push_back(queue);
+	}
+
+	bool residency_manager::attached_to(const MTL4::CommandQueue* queue) const
+	{
+		if (!queue)
+		{
+			return false;
+		}
+
+		if (queue == m_queue)
+		{
+			return true;
+		}
+
+		return std::find(m_extra_queues.begin(), m_extra_queues.end(), queue) != m_extra_queues.end();
 	}
 
 	void residency_manager::replace_queue(MTL4::CommandQueue* old_queue, MTL4::CommandQueue* new_queue)
@@ -915,14 +944,17 @@ namespace mtl
 
 	u8 resource_manager::supported_sample_count(u8 count) const
 	{
-		// Apple lists 4 samples as universal and 2 as "some devices", so a request
-		// the device rejects folds up to 4 and keeps the antialiasing.
-		if (count > 1 && !m_device->supportsTextureSampleCount(count))
+		// C-13: a rejected count cannot be folded to another one.  The resolve
+		// mosaic, the native pitch and the guest sample report are laid out from
+		// the guest samples_x/samples_y, so a host count that differs writes the
+		// wrong number of samples into that grid.  The surface renders at 1x and
+		// reports the lost antialiasing once instead.
+		if (count <= 1)
 		{
-			return 4;
+			return 1;
 		}
 
-		return count;
+		return m_device->supportsTextureSampleCount(count) ? count : 1;
 	}
 
 	MTL::Texture* resource_manager::new_texture(MTL::TextureDescriptor* descriptor, MTL::StorageMode storage)
@@ -1131,20 +1163,36 @@ namespace mtl
 			return;
 		}
 
-		// No open commit means no RSX work names the snapshot, but the present
-		// queue can still read it, so it keeps the external gate.
-		if (!m_open_commit_value)
+		// G-8: only a queued (or running) composition can still read the object
+		// without its value being known.  With no hold outstanding, every present
+		// timeline value that could name it is already published, so the release
+		// takes that fence as its present stamp and is collected as soon as the
+		// RSX timeline reaches its own value.  The old rule waited for the *next*
+		// presentation to finish, so a continuous present kept every snapshot
+		// pinned.
+		if (m_external_holds.load(std::memory_order_acquire) == 0)
 		{
-			m_pending_releases.push_back({ 0, allocation, nullptr, 0, true });
+			const external_fence fence = load_external_fence();
+
+			if (!m_open_commit_value && !fence.value)
+			{
+				// Nothing can name it: no RSX commit is open and no present value
+				// has ever been published.
+				retire(allocation);
+				return;
+			}
+
+			// The present value is the stamp, not the event: collect() reads the
+			// published fence and never keeps a pointer to an event the present
+			// recorder owns (A-3).
+			m_pending_releases.push_back({ m_open_commit_value, allocation, nullptr, fence.value, fence.value != 0 });
 			return;
 		}
 
-		defer_release(allocation);
-
-		if (!m_pending_releases.empty() && m_pending_releases.back().allocation == allocation)
-		{
-			m_pending_releases.back().external = true;
-		}
+		// A composition is queued or running and will signal a value that is not
+		// known yet, so the entry keeps the external gate until that value is
+		// published.  This is the only case that needs it.
+		m_pending_releases.push_back({ m_open_commit_value, allocation, nullptr, 0, true });
 	}
 
 	void resource_manager::hold_external()
@@ -1210,9 +1258,27 @@ namespace mtl
 			pending_release& entry = m_pending_releases[index];
 
 			const bool rsx_done = entry.value <= signaled_value;
-			const bool present_done = entry.external
-				? external_ready
-				: (!entry.event || entry.event->signaledValue() >= entry.event_value);
+			bool present_done;
+
+			if (!entry.external)
+			{
+				present_done = !entry.event || entry.event->signaledValue() >= entry.event_value;
+			}
+			else if (entry.event_value)
+			{
+				// G-8: the release carries the present value current when it was
+				// queued, so it leaves as soon as that composition finished and does
+				// not wait for a later one.  A cleared fence means the present
+				// recorder has drained, so nothing can read the object any more.
+				const external_fence fence = load_external_fence();
+				present_done = !fence.event || fence.event->signaledValue() >= entry.event_value;
+			}
+			else
+			{
+				// A composition was queued when the release was made and its value
+				// was not known yet, so the shared hold is the only correct gate.
+				present_done = external_ready;
+			}
 
 			if (rsx_done && present_done)
 			{

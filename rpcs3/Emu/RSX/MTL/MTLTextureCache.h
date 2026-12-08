@@ -1129,6 +1129,12 @@ namespace mtl
 		void destroy() override
 		{
 			clear();
+
+			// G-15: the in-place staging images outlive a transfer, so the cache
+			// returns them with the rest of its state.  The manager is still alive
+			// here (its own shutdown follows), and the timeline covers any command
+			// buffer that still names one.
+			m_blitter.shutdown();
 		}
 
 		bool is_depth_texture(u32 rsx_address, u32 rsx_size) override

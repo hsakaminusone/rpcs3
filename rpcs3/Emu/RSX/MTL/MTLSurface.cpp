@@ -74,6 +74,20 @@ namespace mtl
 		const u8 host_samples = m_resources->supported_sample_count(requested_samples);
 		sample_layout = (host_samples > 1) ? rsx::surface_sample_layout::ps3 : rsx::surface_sample_layout::null;
 
+		if (host_samples != requested_samples)
+		{
+			// C-13: the device rejected the guest sample count, so the surface is
+			// single-sample.  Once per count, so a title that creates thousands of
+			// 2x surfaces still leaves one line that names the lost mode.
+			static std::atomic<u32> reported{0};
+			const u32 bit = 1u << std::min<u32>(requested_samples, 31u);
+
+			if (!(reported.fetch_or(bit, std::memory_order_relaxed) & bit))
+			{
+				rsx_log.warning("Metal 4: the device does not support %u-sample rendering; AA is disabled for these surfaces", requested_samples);
+			}
+		}
+
 		// The guest row and the Metal row are two different numbers (HLD-02 §2.3).
 		// native_pitch is the exploded row, because get_bpp() divides it by the
 		// sampled width (surface_utils.h:256).

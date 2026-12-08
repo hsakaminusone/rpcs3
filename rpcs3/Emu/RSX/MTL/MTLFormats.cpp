@@ -1,5 +1,6 @@
 #include "MTLFormats.h"
 #include "MTLInstrumentation.h"
+#include "MTLStats.h"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -52,6 +53,10 @@ namespace mtl
 		{
 			// TODO(excise): level 2; an unsupported surface format reached the lookup.
 			MTL_PROBE_LATCH(2, "surface/unknown format");
+
+			// G-22: the bounded log cannot say how often a release run substitutes
+			// BGRA8, so every miss is counted.
+			stats::get().unknown_surface_formats.fetch_add(1, std::memory_order_relaxed);
 
 			static std::mutex guard;
 			static std::array<u32, 32> seen{};
@@ -945,6 +950,9 @@ namespace mtl
 		{
 			// TODO(excise): level 2; an unsupported texture format reached the lookup.
 			MTL_PROBE_LATCH(2, "texture/unknown format");
+
+			// G-22: see report_unknown_surface_format.
+			stats::get().unknown_texture_formats.fetch_add(1, std::memory_order_relaxed);
 
 			static std::mutex guard;
 			static std::array<u32, 32> seen{};

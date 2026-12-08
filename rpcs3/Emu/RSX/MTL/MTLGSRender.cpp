@@ -38,6 +38,9 @@
 #include "MTLTextureCache.h"
 #include "MTLZCULL.h"
 
+#include "Emu/cache_utils.hpp"
+#include "Utilities/File.h"
+
 #include "Emu/Memory/vm.h"
 #include "Emu/Memory/vm_locking.h"
 #include "util/fixed_typemap.hpp"
@@ -94,6 +97,50 @@ namespace mtl
 
 	namespace
 	{
+		// G-7: a pipeline list belongs to one layout version, and the folder of an
+		// older version is never read again.  Remove those before the load walks
+		// the directory, so a version bump reclaims the space it superseded.
+		void prune_pipeline_lists()
+		{
+			if (g_cfg.video.disable_on_disk_shader_cache)
+			{
+				return;
+			}
+
+			const std::string cache_root = rpcs3::cache::get_ppu_cache();
+
+			if (cache_root.empty())
+			{
+				return;
+			}
+
+			const std::string directory = cache_root + "shaders_cache/pipelines/metal";
+			fs::dir entries(directory);
+
+			if (!entries)
+			{
+				return;
+			}
+
+			const std::string keep = fmt::format("v%u", MTL_PIPELINE_LIST_VERSION);
+			std::vector<std::string> stale;
+
+			for (auto&& entry : entries)
+			{
+				if (!entry.is_directory || entry.name == keep)
+				{
+					continue;
+				}
+
+				stale.push_back(directory + "/" + entry.name);
+			}
+
+			for (const std::string& path : stale)
+			{
+				fs::remove_all(path);
+			}
+		}
+
 #if MTL_DEBUG_LOGS
 
 		// The window's arming policy, the pending flag and the present-gap
@@ -503,6 +550,12 @@ namespace mtl
 		// inline composition as well as the present thread.
 		m_frame_resources->resources.attach_residency(m_device->present_queue());
 
+		// G-14: Metal exposes no query for the sets a queue carries, so the
+		// manager tracks its own attachment.  Assert the attach above actually ran
+		// on the queue the presenter uses; a present commit that samples a surface
+		// whose heap is not resident faults in silence.
+		ensure(m_frame_resources->resources.residency_attached_to(m_device->present_queue()));
+
 		m_present_resources->constants.init(m_present_resources->resources, frame_slot_count);
 
 		if (!m_present_resources->output.init(*m_device, m_present_resources->resources))
@@ -522,6 +575,11 @@ namespace mtl
 			m_present_thread->renderer = this;
 			*m_present_thread = thread_state::created;
 		}
+
+		// G-7: the pipeline list is keyed on its own layout version, and a folder
+		// for an older layout is never read again.  Remove those now; they are
+		// whole pipeline sets, not a handful of files.
+		prune_pipeline_lists();
 
 		// A warm start: the pipeline set of a previous run is rebuilt here, off the
 		// draw path, so a draw never waits for a link (HLD-07 §4.1).  The list is
@@ -778,6 +836,21 @@ namespace mtl
 		// Drops the encoders and command buffers the dead queue will never run.
 		frame.recorder.adopt_queue(queue);
 
+		// G-14: when the present queue fell back to the RSX queue, the replacement
+		// is the present queue too.  The presenter, the present ring and the
+		// present manager's own residency set all name the old object, so they move
+		// with it or the next flip commits to a dead queue.
+		if (m_device->present_queue() == queue)
+		{
+			if (m_present_resources)
+			{
+				m_present_resources->resources.replace_residency_queue(old_queue, queue);
+				m_present_resources->recorder.adopt_queue(queue);
+			}
+
+			frame.present.adopt_queue(queue);
+		}
+
 		// The dropped commit's writes are gone, and a surface it half-wrote would
 		// otherwise be read as complete.  Marking the whole surface set
 		// erase-on-next-use makes each surface reload from guest memory, which is
@@ -793,6 +866,16 @@ namespace mtl
 	void MTLGSRender::recover_present_queue()
 	{
 		MTL4::CommandQueue* const old_queue = m_device->present_queue();
+
+		if (old_queue == m_device->queue())
+		{
+			// The present queue fell back to the RSX queue, so one failure takes
+			// both aliases.  Rebuilding only the present side would leave the RSX
+			// thread committing to the dead queue.
+			recover_gpu_queue();
+			return;
+		}
+
 		MTL4::CommandQueue* const queue = m_device->recreate_queue(true);
 
 		if (!queue || !m_present_resources)
@@ -805,6 +888,11 @@ namespace mtl
 
 		m_present_resources->resources.replace_residency_queue(old_queue, queue);
 		m_present_resources->recorder.adopt_queue(queue);
+
+		// G-14: the RSX manager's persistent set is attached to the present queue
+		// as well (the composition samples the RSX surfaces), so it has to move
+		// too, not only the present manager's own set.
+		m_frame_resources->resources.replace_residency_queue(old_queue, queue);
 
 		// The drawable residency set lives on the presenting queue.
 		m_frame_resources->present.adopt_queue(queue);

@@ -89,6 +89,12 @@ namespace mtl
 		// needs the same set attached, or its commits can see evicted heaps.
 		void attach(MTL4::CommandQueue* queue);
 
+		// G-14: the present queue carries this set as well as the layer's drawable
+		// set.  Metal has no query for the sets a queue holds, so the attachment is
+		// tracked here and the renderer asserts it rather than trusting the call
+		// order (a later change that moves the attach would otherwise be silent).
+		bool attached_to(const MTL4::CommandQueue* queue) const;
+
 		// ST-3: a replaced queue inherits the set, so the heaps that were resident
 		// on the old queue stay resident on the new one.  The dead queue is detached
 		// first: it will never submit again, and a set attached to it is a leak.
@@ -143,6 +149,12 @@ namespace mtl
 
 		// Attach this manager's residency set to another queue (N40).
 		void attach_residency(MTL4::CommandQueue* queue);
+
+		// G-14: whether the set is attached to `queue`.
+		bool residency_attached_to(const MTL4::CommandQueue* queue) const
+		{
+			return m_residency.attached_to(queue);
+		}
 
 		// ST-3: move the persistent residency set onto a replacement queue.
 		void replace_residency_queue(MTL4::CommandQueue* old_queue, MTL4::CommandQueue* new_queue)
@@ -199,9 +211,12 @@ namespace mtl
 		// is not inside the guest window.
 		MTL::Buffer* label_buffer(u32 address, u32& offset);
 
-		// Metal's sample-count support is per device: Apple's table lists 4 as
-		// universal and 2 as "some devices", so a host request the device rejects
-		// folds up to 4 and keeps the antialiasing.
+		// The host sample count for a guest AA mode.  Metal's support is per device,
+		// and a count the device rejects cannot be replaced by a different one:
+		// the resolve mosaic and the native pitch are laid out from the guest
+		// samples_x/samples_y, so 2x folded up to 4x would write four samples into
+		// a two-cell mosaic (C-13).  Such a surface therefore renders at 1x and the
+		// caller reports the lost antialiasing once.
 		u8 supported_sample_count(u8 count) const;
 
 		// A DXT texture is BC on a device that supports it and expanded BGRA8 on a
@@ -249,8 +264,10 @@ namespace mtl
 		void defer_release(MTL::Allocation* allocation, MTL::SharedEvent* event = nullptr, u64 event_value = 0);
 
 		// B-5: a snapshot the present queue samples must survive the present
-		// timeline as well as the RSX one.  Only these releases take the external
-		// gate; a surface, a ring block or a retired view does not.
+		// timeline as well as the RSX one.  Only these releases take the present
+		// gate; a surface, a ring block or a retired view does not.  G-8: with no
+		// composition queued, the release is stamped with the published present
+		// value and does not wait for a later presentation.
 		void defer_release_present(MTL::Allocation* allocation);
 
 		// The value the commit that is recording will signal (R2).  Zero means the
@@ -284,7 +301,8 @@ namespace mtl
 
 		// Release every queued object whose stamp the completion timeline has
 		// reached.  Called by the recorder after a commit and at a frame begin.
-		// Nothing leaves while a present composition is queued or still running.
+		// An entry stamped with a present value waits for that value only; one
+		// queued while a composition was outstanding waits for the shared hold.
 		void collect_releases(u64 signaled_value);
 
 		void garbage_collect();

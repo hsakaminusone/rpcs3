@@ -8,7 +8,9 @@
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
 
+#include <array>
 #include <unordered_map>
+#include <vector>
 
 namespace mtl
 {
@@ -84,7 +86,16 @@ namespace mtl
 		{
 			m_pass = pass;
 			m_constants = constants;
+
+			if (pass && pass->resources())
+			{
+				m_resources = pass->resources();
+			}
 		}
+
+		// G-15: release the in-place staging images.  They are persistent for the
+		// cache's life, so the one owner has to return them before the manager goes.
+		void shutdown();
 
 		// The opt-in predicate of the shared upload_scaled_image.  It must not
 		// mutate anything, because the caller is deciding whether to run its own
@@ -117,8 +128,31 @@ namespace mtl
 			MTL::Texture* src_stencil = nullptr) const;
 
 	private:
+		// G-15: the in-place blit's staging image, kept by format and size so a
+		// per-flip or per-draw in-place transfer does not add and remove a texture
+		// from the residency set every time.  The image is sampled by a view the
+		// texture handle caches, so the view survives between uses too.
+		struct scratch_image
+		{
+			std::unique_ptr<texture> image;
+			MTL::PixelFormat format = MTL::PixelFormat::PixelFormatInvalid;
+			u32 width = 0;
+			u32 height = 0;
+			u64 serial = 0;
+		};
+
+		texture* acquire_scratch(u32 width, u32 height, MTL::PixelFormat format,
+			const std::array<MTL::TextureSwizzle, 4>& layout) const;
+
 		blit_pass* m_pass = nullptr;
 		constants_heap* m_constants = nullptr;
+		resource_manager* m_resources = nullptr;
+		// The cache is small on purpose: a title in-place blits a handful of
+		// extents, and an entry that stops being used is evicted instead of
+		// growing the set.
+		static constexpr usz max_scratch_images = 16;
+		mutable std::vector<scratch_image> m_scratch_images;
+		mutable u64 m_scratch_serial = 0;
 	};
 }
 
