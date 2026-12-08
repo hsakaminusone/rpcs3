@@ -193,7 +193,10 @@ namespace mtl
 		// recorder submitting to a dead queue.
 		bool device_lost() const
 		{
-			return m_device_lost || (m_lost && m_lost->load(std::memory_order_acquire));
+			// G-9: one flag.  The lifecycle owns the state; `m_lost` is the hot
+			// boolean view that is only ever published alongside a lifecycle
+			// transition (device::note_lost or mark_device_lost below).
+			return m_lost && m_lost->load(std::memory_order_acquire);
 		}
 
 		// ST-3: a GPU fault the queue can survive.  A hang kills one commit; an
@@ -1122,7 +1125,8 @@ namespace mtl
 		// Set when the slot could not be recycled: every commit of the slot is
 		// abandoned and the slot holds fresh objects.  The next command uses them
 		// instead of waiting for a completion that will never arrive (L1).
-		std::atomic<bool> m_device_lost{false};
+		// G-9: the loss state lives in device_lifecycle; this recorder keeps no
+		// second latch, only the device's published view (m_lost).
 		// The device's own loss flag, so check_device_status() sees the same state.
 		std::atomic<bool>* m_lost = nullptr; // Feedback blocks capture this owner, not `this` (L3).
 		// The device's loss lifecycle, beside the flag it mirrors (review VI 7.3).

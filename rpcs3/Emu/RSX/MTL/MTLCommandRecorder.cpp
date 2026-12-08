@@ -2924,8 +2924,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
-		if (!m_device_lost.exchange(true, std::memory_order_acq_rel))
+		// G-9: report through the device's lifecycle, which is the only owner of
+		// the loss state.  The edge trigger lives there, so the fatal log is still
+		// written exactly once even when several subsystems see the same loss.
+		if (!m_lifecycle || m_lifecycle->note_loss())
 		{
+			if (m_lost)
+			{
+				m_lost->store(true, std::memory_order_release);
+			}
+
 			rsx_log.fatal("Metal 4: %s; the device is treated as lost", why);
 
 			// The submits that were in flight, oldest first.  A GPU hang has no
