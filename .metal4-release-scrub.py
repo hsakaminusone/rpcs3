@@ -1312,9 +1312,12 @@ def looks_like_declaration(code: str, name: str) -> bool:
 
 def orphan_candidates(original: str, transformed: str) -> dict[str, int]:
     """Identifiers used by a removed line that survive exactly once."""
-    removed = collections.Counter(original.splitlines())
+    # Compare with trailing whitespace ignored: the scrubber strips it from
+    # whitespace-only lines, and a vendor header that ends its lines with spaces
+    # must not look like an excised unit (C-32/R-1 detection).
+    removed = collections.Counter(line.rstrip() for line in original.splitlines())
     for line in transformed.splitlines():
-        removed[line] -= 1
+        removed[line.rstrip()] -= 1
     excised = "".join(f"{line}\n" for line, count in removed.items() if count > 0)
     if not excised.strip():
         return {}
@@ -1557,6 +1560,20 @@ def should_delete(rel: str) -> bool:
     return any(rel.startswith(prefix) for prefix in DELETE_PREFIXES)
 
 
+def normalise_scrubbed_text(text: str) -> str:
+    """Strip the whitespace an excised span leaves behind.
+
+    Removing a statement or a comment can leave the indentation of the line it
+    occupied, here a whitespace-only line, there a trailing space on a brace,
+    and a blank line at the end of the file.  That residue is the scrubber's
+    artefact, not the source's, and `git diff --check` (the release gate)
+    rejects it.  Trailing whitespace is never significant in the C++ and CMake
+    files the scrubber rewrites.
+    """
+    body = "\n".join(line.rstrip() for line in text.splitlines())
+    return body.rstrip("\n") + "\n" if body else ""
+
+
 def build_plan(root: Path) -> tuple[dict[str, str], dict[str, str], set[str], list[Edit], list[Review]]:
     files = tracked_files(root)
     original: dict[str, str] = {}
@@ -1589,7 +1606,7 @@ def build_plan(root: Path) -> tuple[dict[str, str], dict[str, str], set[str], li
             r = transform_source(rel, original[rel])
         else:
             continue
-        transformed[rel] = r.text
+        transformed[rel] = normalise_scrubbed_text(r.text)
         edits.extend(r.edits)
         reviews.extend(r.reviews)
 
@@ -1876,7 +1893,11 @@ def cmd_verify(root: Path, build_cmd: str | None) -> int:
         if list((root / "rpcs3/tests").glob(rel)):
             print(f"deleted test still present: {rel}")
             bad = 1
-    check = subprocess.run(["git", "-C", str(root), "diff", "--check"], capture_output=True, text=True)
+    # The tree carries CRLF files (unself.h, the GLSL snippets); for those, a CR
+    # before the LF is the line ending, not trailing whitespace.  Real trailing
+    # spaces are still reported.
+    check = subprocess.run(["git", "-C", str(root), "-c", "core.whitespace=cr-at-eol",
+                            "diff", "--check"], capture_output=True, text=True)
     if check.returncode:
         print(check.stdout or check.stderr)
         bad = 1
@@ -2400,8 +2421,12 @@ def cmd_release(root: Path, previous: str, push: bool, compile_commands: str | N
     head = git(root, "rev-parse", "HEAD").decode().strip()
 
     # Fetch the previous release tip so the parent and the push are checked
-    # against what the remote actually holds (R-3: never force).
-    subprocess.run(["git", "-C", str(root), "fetch", "--quiet", "origin", previous], check=False)
+    # against what the remote actually holds (R-3: never force).  `previous`
+    # names a remote-tracking ref, so the fetch takes the remote branch name,
+    # not the tracking name (a fetch rejects `origin/release/metal4`).
+    remote, _, branch = previous.partition("/")
+    if branch:
+        subprocess.run(["git", "-C", str(root), "fetch", "--quiet", remote, branch], check=False)
     parent_result = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", previous],
                                    capture_output=True, text=True)
     if parent_result.returncode:
