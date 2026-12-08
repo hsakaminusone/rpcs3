@@ -5,6 +5,7 @@
 #ifdef RSX_ENABLE_METAL4
 
 #include "Emu/RSX/Common/TextureUtils.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
 #include "Utilities/address_range.h"
 
 #include <deque>
@@ -17,6 +18,33 @@ namespace mtl
 	// columns of that table are the same mask for every row, so one function serves
 	// both.  vertex_stage selects the vertex half of the two shader rows.
 	MTL::Stages access_stages(rsx::surface_access access, bool vertex_stage);
+
+	// The guest bytes an RSX texture can sample.  The footprint is the texture's
+	// own guest size, across its mip chain, because the guest memory is what a
+	// hazard aliases.  The host image the cache binds may be a view, a temporary
+	// copy or a differently-sized section; none of that changes which guest
+	// bytes the draw reads.
+	template <typename Texture>
+	utils::address_range32 sampled_guest_range(const rsx::context* ctx, const Texture& texture)
+	{
+		if (!texture.enabled())
+		{
+			return {};
+		}
+
+		const u32 address = rsx::get_address(ctx, texture.offset(), texture.location());
+		const usz size = rsx::get_texture_size(texture);
+
+		if (!address || !size)
+		{
+			return {};
+		}
+
+		// The RSX address space is 32-bit.  A footprint that would run past the
+		// end cannot be expressed; the clamped range is still conservative.
+		const usz limit = 0x1'0000'0000ull - address;
+		return utils::address_range32::start_length(address, static_cast<u32>(std::min(size, limit)));
+	}
 
 	// The hazard-derived pass scheduler.  It is an optimiser, not the correctness
 	// authority (METAL4-ARCH-REDESIGN-2026-11-09.md C6).

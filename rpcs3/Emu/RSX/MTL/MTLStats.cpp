@@ -14,9 +14,7 @@
 
 namespace mtl
 {
-	namespace
-	{
-		// EXCISE-BEGIN mtl-gpu-capture allow-control-flow: the capture arm returns before the frame is encoded
+	// EXCISE-BEGIN mtl-gpu-capture allow-control-flow: the capture arm returns before the frame is encoded
 		// One capture per run.  Starting a second capture without stopping the
 		// first is an error the manager reports, and a hotkey that fires twice must
 		// not spam it.
@@ -38,11 +36,10 @@ namespace mtl
 				return 0;
 			}();
 
-			return from_env;
-		}
-	}
+							return from_env;
+			}
 
-	void capture_begin_frame(u64 frame, MTL::Device* device, MTL4::CommandQueue* queue)
+		void capture_begin_frame(u64 frame, MTL::Device* device, MTL4::CommandQueue* queue)
 	{
 		if (g_capture_done.load(std::memory_order_acquire) || !device || !queue)
 		{

@@ -977,8 +977,11 @@ namespace mtl
 		// Dumped once per loss: the present queue's timeout and the RSX thread's
 		// slot wait both notice the same loss, and the first one wins.
 		std::atomic<bool> m_hang_dumped{false};
-		const char* m_debug_name = "?";
 		// EXCISE-END fault-witness-state
+
+		// The recorder's name in every message that reports a failed commit, so
+		// it is production, not witness state.
+		const char* m_debug_name = "?";
 
 		// C-26: commits whose wait the system abandoned (see recent_submit).  The
 		// detection is diagnostic, but the count is production: the renderer drains

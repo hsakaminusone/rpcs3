@@ -19,32 +19,6 @@
 
 namespace mtl
 {
-	// The guest bytes an RSX texture can sample.  The footprint is the texture's
-	// own guest size, across its mip chain, because the guest memory is what a
-	// hazard aliases.  The host image the cache binds may be a view, a temporary
-	// copy or a differently-sized section; none of that changes which guest
-	// bytes the draw reads.
-	template <typename Texture>
-	utils::address_range32 sampled_guest_range(const rsx::context* ctx, const Texture& texture)
-	{
-		if (!texture.enabled())
-		{
-			return {};
-		}
-
-		const u32 address = rsx::get_address(ctx, texture.offset(), texture.location());
-		const usz size = rsx::get_texture_size(texture);
-
-		if (!address || !size)
-		{
-			return {};
-		}
-
-		// The RSX address space is 32-bit.  A footprint that would run past the
-		// end cannot be expressed; the clamped range is still conservative.
-		const usz limit = 0x1'0000'0000ull - address;
-		return utils::address_range32::start_length(address, static_cast<u32>(std::min(size, limit)));
-	}
 
 	// The capture window the draw path measures into lives in MTLCapture.cpp;
 	// this is its accessor, not a copy, so the draw path and the flip agree on
@@ -161,5 +135,6 @@ namespace mtl
 }
 
 #endif // MTL_DEBUG_LOGS
+
 
 #endif // RSX_ENABLE_METAL4
