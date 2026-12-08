@@ -35,7 +35,20 @@ namespace vm
 	extern u8* const g_exec_addr;
 	extern u8* const g_stat_addr;
 	extern u8* const g_free_addr;
-	extern u8 g_reservations[65536 / 128 * 64];
+	// CPU-6: a reservation slot must not share a host cache line with its
+	// neighbour, or a PUTLLC on one guest line contends with a poll on the next.
+	// Apple silicon cache lines are 128 bytes, so each guest 128-byte line gets
+	// a 128-byte slot there; elsewhere the historical 64-byte slot is kept and
+	// the table stays half the size.
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+	constexpr usz reservation_stride = 128;
+	constexpr u32 reservation_shift = 0;
+#else
+	constexpr usz reservation_stride = 64;
+	constexpr u32 reservation_shift = 1;
+#endif
+	constexpr usz reservation_table_size = 65536 / 128 * reservation_stride;
+	extern u8 g_reservations[reservation_table_size];
 
 	static constexpr u64 g_exec_addr_seg_offset = 0x2'0000'0000ULL;
 

@@ -853,8 +853,9 @@ void spu_cache::initialize(bool build_existing_cache)
 		return;
 	}
 
-	// SPU cache file (version + block size type)
-	const std::string filename = "spu-" + fmt::to_lower(g_cfg.core.spu_block_size.to_string()) + "-v1-tane.dat";
+	// SPU cache file (version + block size type).  CPU-6 changed the reservation
+	// slot layout the compiled code inlines, so the version moves with it.
+	const std::string filename = "spu-" + fmt::to_lower(g_cfg.core.spu_block_size.to_string()) + "-v2-tane.dat";
 	const std::string loc = ppu_cache + filename;
 	const std::string loc_debug = fs::get_cache_dir() + "DEBUG/" + filename;
 

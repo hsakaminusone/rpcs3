@@ -63,8 +63,9 @@ namespace vm
 	// For SPU
 	u8* const g_free_addr = g_stat_addr + 0x1'0000'0000;
 
-	// Reservation stats
-	alignas(4096) u8 g_reservations[65536 / 128 * 64]{0};
+	// Reservation stats (CPU-6: a slot per guest cache line, sized to the host
+	// line on Apple silicon)
+	alignas(128) u8 g_reservations[reservation_table_size]{0};
 
 	// Pointers to shared memory mirror or zeros for "normal" memory
 	alignas(4096) atomic_t<u64> g_shmem[65536]{0};
