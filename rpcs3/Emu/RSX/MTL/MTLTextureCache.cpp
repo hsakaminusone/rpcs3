@@ -192,11 +192,15 @@ namespace mtl
 			u32 swap_element_size = 0;
 		};
 
-		// The depth packs are decoded on the CPU from the guest words, which the
-		// uploader now leaves in place, so they are excluded from the GPU exchange.
+		// The depth packs are decoded from the guest words the uploader
+		// leaves in place.  When the conversion kernel exists the staging
+		// words join the GPU exchange like every other span and the kernel
+		// decodes them into the planes; without it they stay guest-ordered
+		// for the CPU decode.
 		rsx::surface_depth_format2 depth_decode_format{};
 		const bool depth_decoded = get_depth_texture_decode_format(gcm_format, depth_decode_format) &&
 			depth_format_needs_decode(depth_decode_format);
+		const bool gpu_depth_decode = depth_decoded && cmd.can_decode_depth_upload();
 
 		std::vector<upload_span> spans(layouts.size());
 		u64 total_size = 0;
@@ -286,7 +290,7 @@ namespace mtl
 			// A plain copy of guest words needs the exchange the CPU used to
 			// do.  The uploader reports it exactly for that path, and a decoded or
 			// expanded format reports none.
-			if (info.require_swap && !depth_decoded)
+			if (info.require_swap && (gpu_depth_decode || !depth_decoded))
 			{
 				spans[index].swap_element_size = static_cast<u32>(info.element_size);
 			}
@@ -490,17 +494,14 @@ namespace mtl
 		// on another and the copies below all read host-order bytes.
 		std::vector<command_recorder::swap_range> swap_ranges;
 
-		if (!depth_decoded)
+		for (const upload_span& span : spans)
 		{
-			for (const upload_span& span : spans)
+			if (!span.size || !span.swap_element_size)
 			{
-				if (!span.size || !span.swap_element_size)
-				{
-					continue;
-				}
-
-				swap_ranges.push_back({ staging.offset + span.offset, span.size, span.swap_element_size });
+				continue;
 			}
+
+			swap_ranges.push_back({ staging.offset + span.offset, span.size, span.swap_element_size });
 		}
 
 		if (!swap_ranges.empty() && !cmd.swap_bytes_batch(encoder, staging.buffer, swap_ranges))
@@ -555,44 +556,69 @@ namespace mtl
 					return;
 				}
 
-				// The staging holds the guest words unchanged, so the decode
-				// reads big-endian rather than the host-order buffer it used to see.
-				decode_depth_plane(plane.data, staging_data,
-					layout.width_in_texel, plane_rows, span.row_pitch,
-					rsx::get_format_block_size_in_bytes(gcm_format), depth_decode_format, source_order::guest_big_endian);
+				const bool want_stencil = rsx::is_depth_stencil_format(depth_decode_format);
+				const u32 stencil_pitch = utils::align<u32>(layout.width_in_texel, 4);
+
+				// The stencil plane is a separate resource that the depth copy
+				// does not touch.  VK scatters the pack's stencil bytes into it;
+				// without that the uploaded texture keeps whatever its
+				// allocation held, which a later blit or read-back would expose.
+				const command_recorder::upload_allocation stencil =
+					want_stencil ? cmd.alloc_upload(static_cast<u64>(stencil_pitch) * plane_rows)
+						: command_recorder::upload_allocation{};
+
+				if (want_stencil && !stencil.data)
+				{
+					rsx_log.error("Metal 4: the %llu byte stencil upload plane buffer could not be created",
+						static_cast<unsigned long long>(stencil_pitch) * plane_rows);
+				}
+
+				bool gpu_decoded = false;
+
+				if (gpu_depth_decode)
+				{
+					// The exchange above put the staging words in host order,
+					// which is what the kernel reads.  A refused batch fell
+					// back to the CPU exchange over the same bytes, so the
+					// kernel input is host order either way.
+					gpu_decoded = cmd.decode_depth_upload(encoder,
+						staging.buffer, staging.offset + span.offset, span.row_pitch,
+						plane.buffer, plane.offset, plane_pitch,
+						stencil.data ? stencil.buffer : nullptr, stencil.offset, stencil_pitch,
+						layout.width_in_texel, plane_rows, depth_decode_format);
+				}
+
+				if (!gpu_decoded)
+				{
+					// Without the GPU route the staging holds the guest words
+					// unchanged, so the decode reads big-endian.  With it (the
+					// kernel was refused after the exchange ran) the words are
+					// already host order and the decode reads them natively.
+					const source_order order = gpu_depth_decode ? source_order::host_native : source_order::guest_big_endian;
+
+					decode_depth_plane(plane.data, staging_data,
+						layout.width_in_texel, plane_rows, span.row_pitch,
+						rsx::get_format_block_size_in_bytes(gcm_format), depth_decode_format, order);
+
+					if (stencil.data)
+					{
+						decode_stencil_plane(stencil.data, staging_data,
+							layout.width_in_texel, plane_rows, span.row_pitch,
+							rsx::get_format_block_size_in_bytes(gcm_format), stencil_pitch, order);
+					}
+				}
 
 				encoder->copyFromBuffer(plane.buffer, plane.offset, plane_pitch, plane_pitch * layout.height_in_texel,
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
 					dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z),
 					get_depth_plane_option(dst->value()->pixelFormat(), false));
 
-				if (rsx::is_depth_stencil_format(depth_decode_format))
+				if (stencil.data)
 				{
-					// The stencil plane is a separate resource that the depth copy
-					// does not touch.  VK scatters the pack's stencil bytes into it
-					// without this the uploaded texture keeps
-					// whatever its allocation held, which a later blit or read-back
-					// would expose.
-					const u32 stencil_pitch = utils::align<u32>(layout.width_in_texel, 4);
-					const command_recorder::upload_allocation stencil =
-						cmd.alloc_upload(static_cast<u64>(stencil_pitch) * plane_rows);
-
-					if (stencil.data)
-					{
-						decode_stencil_plane(stencil.data, staging_data,
-							layout.width_in_texel, plane_rows, span.row_pitch,
-							rsx::get_format_block_size_in_bytes(gcm_format), stencil_pitch, source_order::guest_big_endian);
-
-						encoder->copyFromBuffer(stencil.buffer, stencil.offset, stencil_pitch, stencil_pitch * layout.height_in_texel,
-							MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
-							dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z),
-							get_depth_plane_option(dst->value()->pixelFormat(), true));
-					}
-					else
-					{
-						rsx_log.error("Metal 4: the %llu byte stencil upload plane buffer could not be created",
-							static_cast<unsigned long long>(stencil_pitch) * plane_rows);
-					}
+					encoder->copyFromBuffer(stencil.buffer, stencil.offset, stencil_pitch, stencil_pitch * layout.height_in_texel,
+						MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
+						dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z),
+						get_depth_plane_option(dst->value()->pixelFormat(), true));
 				}
 			}
 			else

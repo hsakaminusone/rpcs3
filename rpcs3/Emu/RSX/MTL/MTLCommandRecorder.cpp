@@ -2003,6 +2003,53 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return true;
 	}
 
+	bool command_recorder::decode_depth_upload(MTL4::ComputeCommandEncoder* encoder,
+		MTL::Buffer* packed, u64 packed_offset, u32 pack_stride,
+		MTL::Buffer* depth_plane, u64 depth_offset, u32 depth_stride,
+		MTL::Buffer* stencil_plane, u64 stencil_offset, u32 stencil_stride,
+		u32 width, u32 height, rsx::surface_depth_format2 format)
+	{
+		const u32 mode = depth_conversion_mode(format);
+
+		if (mode == UINT32_MAX || !m_pack_to_depth || !encoder || !packed || !depth_plane)
+		{
+			return false;
+		}
+
+		const upload_allocation params_block = alloc_upload(sizeof(convert_params), 16);
+
+		if (!params_block.data)
+		{
+			return false;
+		}
+
+		auto* params = static_cast<convert_params*>(params_block.data);
+		params->width = width;
+		params->height = height;
+		params->depth_stride = depth_stride;
+		params->pack_stride = pack_stride;
+		params->stencil_stride = stencil_plane ? stencil_stride : 0;
+		params->mode = mode;
+		params->reserved0 = 0;
+		params->reserved1 = 0;
+
+		// The exchange dispatch that put the packed span in host order ran
+		// in this encoder, so the decode dispatch is fenced from it, and the
+		// plane copies the caller encodes next are fenced from the decode.
+		emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false});
+
+		blit_table()->setAddress(packed->gpuAddress() + packed_offset, 0);
+		blit_table()->setAddress(depth_plane->gpuAddress() + depth_offset, 1);
+		blit_table()->setAddress(stencil_plane ? stencil_plane->gpuAddress() + stencil_offset : depth_plane->gpuAddress() + depth_offset, 2);
+		blit_table()->setAddress(params_block.buffer->gpuAddress() + params_block.offset, 3);
+		encoder->setComputePipelineState(m_pack_to_depth);
+		encoder->setArgumentTable(blit_table());
+		encoder->dispatchThreads(MTL::Size::Make(width, height, 1), MTL::Size::Make(16, 16, 1));
+
+		emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
+		return true;
+	}
+
 	// EXCISE-BEGIN encoder-provenance-impl allow-control-flow: the provenance arm returns after stamping the encoder
 	// TODO(excise): level 1; see encoder_stamp().
 	const char* command_recorder::encoder_event_name(encoder_event event)
