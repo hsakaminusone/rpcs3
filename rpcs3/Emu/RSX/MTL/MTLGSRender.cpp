@@ -668,6 +668,31 @@ namespace mtl
 
 		if (m_frame_resources)
 		{
+			const bool device_lost = m_device && m_device->lost_flag().load(std::memory_order_acquire);
+
+			// G-5/G-6: one teardown, one budget.  A lost device is drained as well --
+			// its completion handlers still run -- and leaked only when a ring really
+			// is still in flight.  Leaking every time the device is lost is what made
+			// a restart cost hundreds of MB.
+			auto leak_backend = [this](const char* reason)
+			{
+				rsx_log.error("Metal 4: %s; leaking the GPU objects rather than freeing memory the queue may still read", reason);
+				release_cpu_state_on_loss();
+				rsx::mm_flush();
+				m_present_resources.release();
+				m_frame_resources.release();
+				m_device.release();
+				destroy_frame_context();
+			};
+
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+			auto budget = [&]() -> u32
+			{
+				const auto left = std::chrono::duration_cast<std::chrono::seconds>(
+					deadline - std::chrono::steady_clock::now()).count();
+				return static_cast<u32>(std::max<s64>(left, 1));
+			};
+
 			// The compiler is the first owner that can outlive the renderer.  A
 			// timeout here leaves the frame resources and the device alive; the
 			// completion handler may still hold a program address.
@@ -675,38 +700,27 @@ namespace mtl
 			{
 				// TODO(excise): level 1; the shader registry did not drain.
 				MTL_PROBE_LATCH(1, "session/archive skipped after abort");
-				rsx_log.error("Metal: shader jobs did not drain; leaking the frame resources and device");
-
-				release_cpu_state_on_loss();
-				rsx::mm_flush();
 
 				// L-14: the present ring is independent of the shader registry, so it
 				// can still be drained here.  Leaving it open alongside the leaked
 				// device would keep its completion event and buffers alive too.
 				if (m_present_resources)
 				{
-					m_present_resources->recorder.shutdown();
+					m_present_resources->recorder.shutdown(budget());
 				}
 
-				m_frame_resources.release();
-				m_device.release();
-				destroy_frame_context();
+				leak_backend("shader jobs did not drain");
 				return;
 			}
 
-			if (m_device && m_device->lost_flag().load(std::memory_order_acquire))
+			if (device_lost)
 			{
-				// A removed device has no valid queue or compiler.  The archive flush
-				// and the ring shutdown both touch it, so leave both objects alive.
+				// A removed device has no compiler, so the archive cannot be written,
+				// but its rings and heaps are still releasable once the completion
+				// handlers have run.
 				// TODO(excise): level 1; the device disappeared during the session.
 				MTL_PROBE_LATCH(1, "device/removed at teardown");
-				rsx_log.error("Metal: device removed; leaking the frame resources and device");
-				release_cpu_state_on_loss();
-				rsx::mm_flush();
-				m_frame_resources.release();
-				m_device.release();
-				destroy_frame_context();
-				return;
+				rsx_log.error("Metal: device removed; draining its completion handlers before releasing it");
 			}
 
 			// The ring drains first: a frame that is still in flight refers to the
@@ -714,16 +728,10 @@ namespace mtl
 			// can fault the GPU and lose the very commit feedback the drain waits for.
 			// R6: the present ring drains before the layer's residency set is
 			// dropped, for the same reason as the frame ring below.
-			if (m_present_resources && !m_present_resources->recorder.shutdown())
+			if (m_present_resources && !m_present_resources->recorder.shutdown(budget()))
 			{
 				MTL_PROBE_LATCH(1, "session/present ring did not drain");
-				rsx_log.error("Metal 4: present work still in flight at shutdown; leaking the backend to stay safe");
-				release_cpu_state_on_loss();
-				rsx::mm_flush();
-				m_present_resources.release();
-				m_frame_resources.release();
-				m_device.release();
-				destroy_frame_context();
+				leak_backend("present work still in flight at shutdown");
 				return;
 			}
 
@@ -731,18 +739,13 @@ namespace mtl
 			// timeline before the recorder releases the event (A-3).
 			m_frame_resources->resources.clear_external_fence();
 
-			if (!m_frame_resources->recorder.shutdown())
+			if (!m_frame_resources->recorder.shutdown(budget()))
 			{
 				// L2: the drain failed, so the recorder's allocators, buffers and
 				// every ring they read may still run.  Freeing any of it is
 				// undefined; leak the backend instead.
 				MTL_PROBE_LATCH(1, "session/ring did not drain");
-				rsx_log.error("Metal 4: GPU work still in flight at shutdown; leaking the backend to stay safe");
-				release_cpu_state_on_loss();
-				rsx::mm_flush();
-				m_frame_resources.release();
-				m_device.release();
-				destroy_frame_context();
+				leak_backend("GPU work still in flight at shutdown");
 				return;
 			}
 			// The GPU has drained at this point, so the interpreter's pipeline
@@ -795,10 +798,10 @@ namespace mtl
 			m_frame_resources.reset();
 		}
 
-		if (m_device)
+		if (m_device && !m_device->lost_flag().load(std::memory_order_acquire))
 		{
 			// The compiled pipelines are written last, when no new one can join
-			// (HLD-07 §4.2).
+			// (HLD-07 §4.2).  A removed device has no compiler left to read them.
 			m_device->flush_pipeline_archive();
 		}
 

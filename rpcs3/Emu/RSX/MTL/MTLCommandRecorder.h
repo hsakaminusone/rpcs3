@@ -183,7 +183,10 @@ namespace mtl
 		bool init(device& dev, resource_manager& resources, MTL4::CommandQueue* queue = nullptr);
 		// False when the frame ring did not drain.  The caller then leaks the
 		// backend rather than freeing objects the GPU may still read (L2).
-		bool shutdown();
+		// G-6: the wait is bounded and the budget is the caller's.  The renderer
+		// gives the whole teardown one deadline instead of every ring spending a
+		// full timeout of its own, so a closed window never waits tens of seconds.
+		bool shutdown(u32 timeout_seconds = 10);
 
 		// True once a commit timed out or a feedback reported an error.  The core
 		// stops issuing draws and the UI can report the loss (L1, L3).

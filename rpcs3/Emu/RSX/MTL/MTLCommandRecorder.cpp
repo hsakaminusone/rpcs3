@@ -2511,7 +2511,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// EXCISE-END fault-witness-dtor-unregister
 	}
 
-	bool command_recorder::shutdown()
+	bool command_recorder::shutdown(u32 timeout_seconds)
 	{
 		// EXCISE-BEGIN fault-witness-peer-unregister
 		// Remove the recorder before any Metal object can be released: a peer that
@@ -2530,7 +2530,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			target = std::max(target, slot.completion_value);
 		}
 
-		const bool idle = await_value(target, "shutdown", 10, 1);
+		const bool idle = await_value(target, "shutdown", std::max<u32>(timeout_seconds, 1), 1);
 
 		if (!idle)
 		{
