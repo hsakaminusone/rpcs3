@@ -43,11 +43,17 @@ namespace mtl
 		return storage == MTL::StorageModePrivate ? MTL::ResourceStorageModePrivate : MTL::ResourceStorageModeShared;
 	}
 
-	void heap_pool::init(MTL::Device* device, MTL::StorageMode storage, u64 block_size)
+	void heap_pool::init(MTL::Device* device, MTL::StorageMode storage, u64 block_size, const device* owner)
 	{
 		m_device = device;
+		m_owner_device = owner;
 		m_storage = storage;
 		m_block_size = block_size;
+	}
+
+	void heap_pool::set_refusal_callback(std::function<void()> callback)
+	{
+		m_on_refused = std::move(callback);
 	}
 
 	void heap_pool::shutdown()
@@ -132,6 +138,21 @@ namespace mtl
 
 	MTL::Heap* heap_pool::create_heap(u64 size)
 	{
+		// B-13: refuse past 95% of the recommended working set.  Sub-allocations
+		// inside existing heaps do not grow the committed size and stay allowed;
+		// only growing the committed set hits this cap.
+		if (m_owner_device && !m_owner_device->can_allocate(size))
+		{
+			rsx_log.warning("Metal 4: heap of %llu bytes refused, past 95%% of the working set", size);
+
+			if (m_on_refused)
+			{
+				m_on_refused();
+			}
+
+			return nullptr;
+		}
+
 		MTL::HeapDescriptor* descriptor = MTL::HeapDescriptor::alloc()->init();
 		descriptor->setType(MTL::HeapTypePlacement);
 		descriptor->setStorageMode(m_storage);
@@ -585,14 +606,15 @@ namespace mtl
 	void resource_manager::init(const device& dev, u32 /*frame_count*/, MTL4::CommandQueue* queue)
 	{
 		m_device = dev.dev();
+		m_owner_device = &dev;
 		m_guest = dev.window().buffer;
 		m_supports_bc = m_device->supportsBCTextureCompression();
 
 		// TODO(excise): level 2; the compression capability decides the DXT path.
 		MTL_NOTE(2, "Metal 4: BC texture compression is %s", m_supports_bc ? "available" : "unavailable");
 
-		m_shared.init(m_device, MTL::StorageModeShared, shared_block_size);
-		m_private.init(m_device, MTL::StorageModePrivate, private_block_size);
+		m_shared.init(m_device, MTL::StorageModeShared, shared_block_size, &dev);
+		m_private.init(m_device, MTL::StorageModePrivate, private_block_size, &dev);
 		m_residency.init(m_device, queue ? queue : dev.queue());
 
 		// Every heap the pools create is published to the persistent set, so heap
@@ -600,9 +622,18 @@ namespace mtl
 		m_shared.set_residency(&m_residency);
 		m_private.set_residency(&m_residency);
 
+		const auto note_refused = [this] { m_allocation_refused.store(true, std::memory_order_release); };
+		m_shared.set_refusal_callback(note_refused);
+		m_private.set_refusal_callback(note_refused);
+
 		// The guest window is an application-lifetime resource, and every buffer
 		// binding refers to it (HLD-02 I5).
 		m_residency.make_persistent(dev.window().buffer);
+	}
+
+	bool resource_manager::take_allocation_refused()
+	{
+		return m_allocation_refused.exchange(false, std::memory_order_acq_rel);
 	}
 
 	void resource_manager::attach_residency(MTL4::CommandQueue* queue)
@@ -1087,6 +1118,15 @@ namespace mtl
 		// that attaches it, which is why only a render target with DontCare load
 		// and DontCare store may use it.
 		descriptor->setStorageMode(MTL::StorageModeMemoryless);
+
+		const u64 bytes = m_device->heapTextureSizeAndAlign(descriptor).size;
+
+		if (m_owner_device && !m_owner_device->can_allocate(bytes))
+		{
+			rsx_log.warning("Metal 4: transient texture of %llu bytes refused, past 95%% of the working set", bytes);
+			m_allocation_refused.store(true, std::memory_order_release);
+			return nullptr;
+		}
 
 		MTL::Texture* texture = m_device->newTexture(descriptor);
 		if (!texture)

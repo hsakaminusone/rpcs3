@@ -7,6 +7,7 @@
 #ifdef RSX_ENABLE_METAL4
 
 #include <array>
+#include <functional>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,8 +28,12 @@ namespace mtl
 	class heap_pool
 	{
 	public:
-		void init(MTL::Device* device, MTL::StorageMode storage, u64 block_size);
+		void init(MTL::Device* device, MTL::StorageMode storage, u64 block_size, const device* owner = nullptr);
 		void shutdown();
+
+		// Called when the working-set cap refuses a heap, so the owner can run
+		// one forced eviction at the next pass boundary and retry.
+		void set_refusal_callback(std::function<void()> callback);
 
 		// The pool publishes every heap it creates to the persistent residency set.
 		// A heap outlives all of its sub-allocations, so heap residency covers each
@@ -76,6 +81,8 @@ namespace mtl
 		MTL::Heap* create_heap(u64 size);
 
 		MTL::Device* m_device = nullptr;
+		const device* m_owner_device = nullptr;
+		std::function<void()> m_on_refused;
 		MTL::StorageMode m_storage = MTL::StorageModeShared;
 		u64 m_block_size = 0;
 		std::vector<block> m_blocks;
@@ -160,6 +167,11 @@ namespace mtl
 		// its own (N40), so its residency set must be attached to that queue.
 		void init(const device& dev, u32 frame_count, MTL4::CommandQueue* queue = nullptr);
 		void shutdown();
+
+		// True once since the last call when the working-set cap refused an
+		// allocation.  The present boundary consumes it to run one forced
+		// eviction (never mid-encoder) so the allocation can retry.
+		bool take_allocation_refused();
 
 		// Attach this manager's residency set to another queue (N40).
 		void attach_residency(MTL4::CommandQueue* queue);
@@ -365,6 +377,8 @@ namespace mtl
 		void check_residency(MTL::Heap* heap);
 
 		MTL::Device* m_device = nullptr;
+		const device* m_owner_device = nullptr;
+		std::atomic<bool> m_allocation_refused{false};
 		MTL::Buffer* m_guest = nullptr;
 		bool m_supports_bc = true;
 		residency_manager m_residency;

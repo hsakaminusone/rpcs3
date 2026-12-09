@@ -92,6 +92,16 @@ namespace mtl
 	// commits never reuses the previous build's binaries (C14).
 	std::string code_generation_key();
 
+	// The hard allocation cap: 95% of the recommended working set.  Past it the
+	// driver can overcommit the GPU address space into a kernel panic instead of
+	// an allocation failure (the KosmicKrisp cap), so new heaps are refused
+	// before the periodic severity check would next run.
+	inline bool allocation_fits_working_set(u64 allocated, u64 recommended, u64 bytes)
+	{
+		const u64 cap = recommended - recommended / 20; // 95%
+		return allocated + bytes <= cap;
+	}
+
 	// One MTL::Device + one MTL4::CommandQueue + one MTL4::Compiler
 	// (HLD-01 §3.4; one compiler per device, KosmicKrisp workaround W11).
 	class device
@@ -164,6 +174,12 @@ namespace mtl
 		// Metal has no allocator report of its own, so it uses what the device
 		// reports: allocated bytes against the recommended working set.
 		rsx::problem_severity memory_load_severity() const;
+
+		// True when `bytes` more can be allocated without passing 95% of the
+		// recommended working set.  The per-allocation hard cap: the severity
+		// above is only sampled periodically, so one allocation must not be
+		// able to overcommit between checks.
+		bool can_allocate(u64 bytes) const;
 
 	private:
 		device() = default;

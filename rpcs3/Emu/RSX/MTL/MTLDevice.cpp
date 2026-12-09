@@ -1149,6 +1149,17 @@ namespace mtl
 		return severity;
 	}
 
+	bool device::can_allocate(u64 bytes) const
+	{
+		if (!m_device)
+		{
+			return false;
+		}
+
+		return allocation_fits_working_set(m_device->currentAllocatedSize(),
+			m_device->recommendedMaxWorkingSetSize(), bytes);
+	}
+
 	void device::fill_backend_config(rsx::backend_configuration& cfg) const
 	{
 		// Metal 4 has no multi-draw command, and nothing in the tree reads this flag

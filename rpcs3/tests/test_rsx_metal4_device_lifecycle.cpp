@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include "Emu/RSX/MTL/MTLDevice.h"
 #include "Emu/RSX/MTL/MTLDeviceLifecycle.h"
 
 #include <atomic>
@@ -160,6 +161,28 @@ TEST(MTLDeviceLifecycle, CpuTimeoutIsNeverALoss)
 	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::cpu_timeout, false, 0), mtl::loss_action::wait);
 	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::cpu_timeout, false, 1), mtl::loss_action::wait);
 	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::cpu_timeout, true, 0), mtl::loss_action::wait);
+}
+
+TEST(MTLDeviceAllocation, FullWorkingSetDoesNotFit)
+{
+	// B-13: the cap is 95% of the real device's recommended working set, so the
+	// whole recommendation can never fit under it on top of what is allocated.
+	MTL::Device* raw = MTL::CreateSystemDefaultDevice();
+
+	if (!raw)
+	{
+		GTEST_SKIP() << "no Metal device on this host";
+	}
+
+	const u64 recommended = raw->recommendedMaxWorkingSetSize();
+	const u64 allocated = raw->currentAllocatedSize();
+	ASSERT_GT(recommended, 0u);
+
+	EXPECT_FALSE(mtl::allocation_fits_working_set(allocated, recommended, recommended));
+	EXPECT_TRUE(mtl::allocation_fits_working_set(0, recommended, recommended - recommended / 20));
+	EXPECT_FALSE(mtl::allocation_fits_working_set(0, recommended, recommended - recommended / 20 + 1));
+
+	raw->release();
 }
 
 #endif // RSX_ENABLE_METAL4

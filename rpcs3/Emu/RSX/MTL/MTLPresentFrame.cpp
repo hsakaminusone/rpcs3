@@ -932,9 +932,15 @@ namespace mtl
 		// drops objects nothing holds but does not re-upload every section.
 		constexpr u64 memory_check_period_frames = 30;
 
-		if ((m_present_frame_count % memory_check_period_frames) == 0)
+		// A cap refusal between checks runs one forced eviction here, at the
+		// pass boundary, so the retry can reuse the freed spans.  It never runs
+		// inline at the allocation site, where an encoder may be open.
+		const bool allocation_refused = m_frame_resources->resources.take_allocation_refused() ||
+			(m_present_resources && m_present_resources->resources.take_allocation_refused());
+
+		if (allocation_refused || (m_present_frame_count % memory_check_period_frames) == 0)
 		{
-			const auto severity = m_device->memory_load_severity();
+			const auto severity = allocation_refused ? rsx::problem_severity::fatal : m_device->memory_load_severity();
 
 			if (severity > rsx::problem_severity::low)
 			{
