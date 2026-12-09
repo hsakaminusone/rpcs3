@@ -4536,10 +4536,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			emit_producer_barrier(m_encoder,
 				barrier_spec{ producers, consumer_stages, MTL4::VisibilityOptionDevice, true });
 
-			// A known render pass may be empty, so keep the set for its close.  A
-			// consumer with work, or an unknown successor (already covered by the
-			// full StageAll backstop), ends the carry.
-			m_carried_producers = (next_is_render_pass && !m_encoder_used) ? producers : 0;
+			// The next pass may be empty, and Metal drops a barrier into an empty pass,
+			// so its close must re-emit this encoder's writes.  What this encoder
+			// inherited is already ordered if this encoder did any work.
+			m_carried_producers = carried_producers_after_close(m_encoder_writes, m_carried_producers,
+				m_encoder_used != 0, next_is_render_pass);
 			m_encoder_used = 0;
 
 			if (m_debug_group_open)

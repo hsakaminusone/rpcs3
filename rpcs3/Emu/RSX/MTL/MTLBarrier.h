@@ -36,6 +36,24 @@ namespace mtl
 	// a pass split (HLD-03 §2.1 item 5; HLD-01 §4 invariant 3).
 	bool stages_legal_intra_pass(MTL::Stages producer);
 
+	// The producers to carry past an encoder close.  The next pass may be empty,
+	// and Metal drops a barrier aimed at a pass with no work for the consumer
+	// stage, so a render successor's close must re-emit the writes it follows.
+	// What the closing encoder inherited is already ordered if it did any work,
+	// so a used encoder carries only its own writes; an unused one carries the
+	// accumulated set.  A non-render successor is covered by the StageAll
+	// backstop at this close, so nothing carries.
+	inline MTL::Stages carried_producers_after_close(MTL::Stages encoder_writes, MTL::Stages carried_in,
+		bool encoder_used, bool next_is_render_pass)
+	{
+		if (!next_is_render_pass)
+		{
+			return 0;
+		}
+
+		return encoder_used ? encoder_writes : (encoder_writes | carried_in);
+	}
+
 	// The single barrier chokepoint (HLD-03 §3.4).  Every barrier in the backend is
 	// emitted here, so the hazard decisions stay recordable.  A false result is a
 	// pass-split request: the scheduler owns the producer/consumer pair that replaces

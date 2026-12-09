@@ -2077,6 +2077,38 @@ TEST(MTLSchedulerEmit, EmitProducerBarrierEmitsAfterStagesPassthrough)
 	expect_recorded_barriers({ { barrier_kind::after_stages, kAll, kAll, MTL4::VisibilityOptionResourceAlias, fake_encoder(0) } });
 }
 
+TEST(MTLSchedulerEmit, CarrySurvivesAnEmptySuccessorPass)
+{
+	// Writing pass -> empty pass -> drawing pass.  Metal drops a barrier aimed
+	// at a pass with no work for the consumer stage, so the empty pass's close
+	// must re-emit the writing pass's producer.  The carry decision depends on
+	// the *next* pass being a render pass, not on whether the closing encoder
+	// itself had work.
+	const MTL::Stages fragment = MTL::StageFragment;
+
+	// The writing pass closes into a render successor: its own writes carry.
+	const MTL::Stages after_write = mtl::carried_producers_after_close(fragment, 0, true, true);
+	EXPECT_EQ(after_write, fragment);
+
+	// The empty pass closes: it had no work, so the accumulated set carries and
+	// the barrier it emits (writes | carried) still names the fragment write.
+	const MTL::Stages empty_writes = 0;
+	const MTL::Stages at_empty_close = empty_writes | after_write;
+	EXPECT_TRUE((at_empty_close & fragment) != 0);
+
+	const MTL::Stages after_empty = mtl::carried_producers_after_close(empty_writes, after_write, false, true);
+	EXPECT_EQ(after_empty, fragment);
+
+	// A run of used passes carries only the last pass's own writes: what each
+	// pass inherited was already ordered by the barrier it received.
+	const MTL::Stages vertex = MTL::StageVertex;
+	EXPECT_EQ(mtl::carried_producers_after_close(vertex, fragment, true, true), vertex);
+
+	// A non-render successor ends the carry (the StageAll backstop covers it).
+	EXPECT_EQ(mtl::carried_producers_after_close(fragment, fragment, true, false), 0);
+	EXPECT_EQ(mtl::carried_producers_after_close(0, fragment, false, false), 0);
+}
+
 TEST(MTLSchedulerEmit, EmitBarrierCrossPassIgnoresStageLegality)
 {
 	// The queue form never refuses: cross_pass wins over the intra-pass rule.
