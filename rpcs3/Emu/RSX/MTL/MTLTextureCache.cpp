@@ -2037,7 +2037,7 @@ namespace mtl
 		// it after this resolve, and texture_bind has no room for a flag.  The
 		// caller captures its sampler from the same format afterwards.
 		if (desc->upload_context == rsx::texture_upload_context::shader_read &&
-			desc->format_ex.hw_SRGB_possible())
+			desc->format_ex.hw_SRGB_possible() && !g_cfg.video.disable_hardware_texel_remapping.get())
 		{
 			const MTL::PixelFormat srgb_format = to_srgb(image->pixel_format());
 

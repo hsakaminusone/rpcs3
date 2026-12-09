@@ -6,6 +6,7 @@
 
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/Utils/color_utils.hpp"
+#include "Emu/system_config.h"
 
 #include "util/endian.hpp"
 #include "util/logs.hpp"
@@ -249,6 +250,15 @@ namespace mtl
 
 	bool guest_format_has_srgb_host(u32 gcm_format)
 	{
+		// With hardware texel remapping disabled the guest gamma is applied
+		// in the shader instead, so no sRGB host format is ever taken.  The
+		// sampler's gamma decision reads this same answer, which keeps the
+		// two sides consistent.
+		if (g_cfg.video.disable_hardware_texel_remapping.get())
+		{
+			return false;
+		}
+
 		return to_srgb(get_texture_format(gcm_format)) != MTL::PixelFormat::PixelFormatInvalid;
 	}
 

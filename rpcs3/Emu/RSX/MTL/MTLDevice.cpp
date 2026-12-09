@@ -380,7 +380,6 @@ namespace mtl
 			// by shared RSX code (readback, strict rendering, ZCULL sync) or is now
 			// wired into the Metal path (disable_msl_fast_math), so warning about it
 			// would be false.
-			{ "disable_hardware_texel_remapping", g_cfg.video.disable_hardware_texel_remapping.get() },
 			{ "force_high_precision_z_buffer", g_cfg.video.force_high_precision_z_buffer.get() },
 			{ "disable_vertex_cache", g_cfg.video.disable_vertex_cache.get() },
 		};
