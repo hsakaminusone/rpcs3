@@ -642,14 +642,12 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 	{
 		m_ir->CreateStore(Trunc(indirect, GetType<u32>()), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
 
-		// Try to optimize
-		if (auto inst = dyn_cast_or_null<Instruction>(indirect))
-		{
-			if (auto next = inst->getNextNode())
-			{
-				m_ir->SetInsertPoint(next);
-			}
-		}
+		// The IBTC check and both exits are emitted at the current insert
+		// point, which is the end of the block.  Repositioning it to just
+		// after the value's definition (the old dependency-chain shortening)
+		// would put the conditional branch in the middle of the block with
+		// the following instructions after its terminator, which the LLVM
+		// verifier rejects.
 
 		const auto emit_call = [&](FunctionCallee target_callee, Value* target_seg0)
 		{
