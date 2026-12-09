@@ -239,4 +239,62 @@ TEST(MTLDeviceLifecycle, DeviceQueueAndEmptyCommitSmoke)
 	raw->release();
 }
 
+TEST(MTLHeapPool, CoalescesFreedSpansAndRetiresDedicatedHeaps)
+{
+	MTL::Device* raw = MTL::CreateSystemDefaultDevice();
+
+	if (!raw)
+	{
+		GTEST_SKIP() << "no Metal device on this host";
+	}
+
+	mtl::heap_pool pool;
+	pool.init(raw, MTL::StorageModeShared, 1u << 20);
+
+	u64 off_a = 0, off_b = 0, off_c = 0;
+	u32 blk_a = 0, blk_b = 0, blk_c = 0;
+
+	ASSERT_NE(pool.allocate(256u << 10, 16, off_a, blk_a), nullptr);
+	ASSERT_NE(pool.allocate(256u << 10, 16, off_b, blk_b), nullptr);
+	EXPECT_EQ(blk_b, blk_a);
+	EXPECT_EQ(off_a, 0u);
+	EXPECT_EQ(off_b, 256u << 10);
+
+	// The freed span coalesces back into the block: the next fitting
+	// allocation reuses its start instead of growing a new block.
+	pool.free(blk_a, off_a, 256u << 10);
+	ASSERT_NE(pool.allocate(128u << 10, 16, off_c, blk_c), nullptr);
+	EXPECT_EQ(blk_c, blk_a);
+	EXPECT_EQ(off_c, 0u);
+	EXPECT_GT(pool.live_span_bytes(), 0u);
+
+	pool.free(blk_b, off_b, 256u << 10);
+	pool.free(blk_c, off_c, 128u << 10);
+	EXPECT_EQ(pool.live_span_bytes(), 0u);
+
+	// Over half a block takes a dedicated heap; freeing its only span
+	// retires it at the next garbage collection instead of leaking it into
+	// the first-fit scan, even when the driver rounds the heap size.
+	u64 off_d = 0;
+	u32 blk_d = 0;
+	ASSERT_NE(pool.allocate(768u << 10, 16, off_d, blk_d), nullptr);
+	EXPECT_EQ(off_d, 0u);
+	EXPECT_NE(blk_d, blk_a);
+	EXPECT_GT(pool.live_span_bytes(), 0u);
+
+	pool.free(blk_d, off_d, 768u << 10);
+	EXPECT_EQ(pool.live_span_bytes(), 0u);
+	pool.garbage_collect();
+
+	// The cycle repeats cleanly after the retire.
+	u64 off_e = 0;
+	u32 blk_e = 0;
+	ASSERT_NE(pool.allocate(768u << 10, 16, off_e, blk_e), nullptr);
+	pool.free(blk_e, off_e, 768u << 10);
+	pool.garbage_collect();
+
+	pool.shutdown();
+	raw->release();
+}
+
 #endif // RSX_ENABLE_METAL4
