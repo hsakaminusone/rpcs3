@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 
 #include "Emu/System.h"
 #include "RSXFIFO.h"
@@ -785,7 +786,7 @@ namespace rsx
 				}
 				else
 				{
-					std::this_thread::yield();
+					switch_thread();
 				}
 
 				return;

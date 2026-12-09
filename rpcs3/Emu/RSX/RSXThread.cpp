@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "RSXThread.h"
 
 #include "Capture/rsx_capture.h"
@@ -732,7 +733,7 @@ namespace rsx
 		else
 		{
 			m_renderer->on_semaphore_acquire_wait();
-			std::this_thread::yield();
+			switch_thread();
 		}
 	}
 
@@ -1983,7 +1984,7 @@ namespace rsx
 			// TODO: Determine best value for yield delay
 			else if (remaining >= host_min_quantum / 2)
 			{
-				std::this_thread::yield();
+				switch_thread();
 			}
 			else
 			{

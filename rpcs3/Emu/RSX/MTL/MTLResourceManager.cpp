@@ -12,6 +12,7 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+#include "Utilities/Thread.h"
 
 namespace mtl
 {
@@ -1216,7 +1217,7 @@ namespace mtl
 
 			if ((spin & 0x3ffu) == 0x3ffu)
 			{
-				std::this_thread::yield();
+				switch_thread();
 			}
 		}
 	}

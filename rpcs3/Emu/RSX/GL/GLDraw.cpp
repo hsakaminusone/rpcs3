@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "GLGSRender.h"
 #include "../rsx_methods.h"
 #include "../Common/BufferUtils.h"
@@ -910,7 +911,7 @@ bool GLGSRender::end_draw()
 	if (!load_program())
 	{
 		// Program is not ready, skip drawing this
-		std::this_thread::yield();
+		switch_thread();
 		// res()->surface_cache.on_write(); - breaks games for obvious reasons
 		return false;
 	}

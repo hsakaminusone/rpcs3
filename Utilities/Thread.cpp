@@ -2142,7 +2142,7 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 			else
 			{
 				// Temporary until Emulator updates state
-				std::this_thread::yield();
+				switch_thread();
 			}
 		}
 		else
@@ -2159,15 +2159,15 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 		{
 			auto state = +cpu->state;
 
-			if (::is_paused(state) && !::is_stopped(state))
-			{
-				thread_ctrl::wait_on(cpu->state, state);
-			}
-			else
-			{
-				// Temporary until Emulator updates state
-				std::this_thread::yield();
-			}
+							if (::is_paused(state) && !::is_stopped(state))
+				{
+					thread_ctrl::wait_on(cpu->state, state);
+				}
+				else
+				{
+					// Temporary until Emulator updates state
+					switch_thread();
+				}
 		}
 		else
 		{

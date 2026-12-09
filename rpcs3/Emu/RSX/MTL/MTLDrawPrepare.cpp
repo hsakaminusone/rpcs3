@@ -92,6 +92,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include "Utilities/Thread.h"
 
 // The two media-capture triggers are owned by the Qt side and the shared report
 // path.
@@ -2040,7 +2041,7 @@ u32 diagnostic_sampled_count = 0;
 			// TODO(excise): level 2; a refusal the async link will cover.
 			MTL_PROBE_LATCH(2, "draw/skipped interpreter refusal");
 			mtl::stats::get().draws_skipped_compiling.fetch_add(1, std::memory_order_relaxed);
-			std::this_thread::yield();
+			switch_thread();
 			return false;
 		}
 
@@ -2078,7 +2079,7 @@ u32 diagnostic_sampled_count = 0;
 			// The host miss contract yields once; the link is on Metal's compiler
 			// threads.  Do not drain here: the next end()/begin() publishes.
 			mtl::stats::get().draws_skipped_compiling.fetch_add(1, std::memory_order_relaxed);
-			std::this_thread::yield();
+			switch_thread();
 			return false;
 		}
 

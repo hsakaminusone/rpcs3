@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "sys_timer.h"
 
 #include "Emu/IdManager.h"
@@ -476,7 +477,7 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 	}
 	else
 	{
-		std::this_thread::yield();
+		switch_thread();
 	}
 
 	return CELL_OK;

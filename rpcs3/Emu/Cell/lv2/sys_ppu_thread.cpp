@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "sys_ppu_thread.h"
 
 #include "Emu/System.h"
@@ -373,7 +374,7 @@ error_code sys_ppu_thread_get_priority(ppu_thread& ppu, u32 thread_id, vm::ptr<s
 	if (thread_id == ppu.id)
 	{
 		// Fast path for self
-		for (; !ppu.is_stopped(); std::this_thread::yield())
+		for (; !ppu.is_stopped(); switch_thread())
 		{
 			if (reader_lock lock(lv2_obj::g_mutex); cpu_flag::suspend - ppu.state)
 			{
@@ -390,7 +391,7 @@ error_code sys_ppu_thread_get_priority(ppu_thread& ppu, u32 thread_id, vm::ptr<s
 		return CELL_OK;
 	}
 
-	for (; !ppu.is_stopped(); std::this_thread::yield())
+	for (; !ppu.is_stopped(); switch_thread())
 	{
 		bool check_state = false;
 		const auto thread = idm::check<named_thread<ppu_thread>>(thread_id, [&](ppu_thread& thread)
@@ -617,7 +618,7 @@ error_code sys_ppu_thread_start(ppu_thread& ppu, u32 thread_id)
 		// Keep waiting when the caller is suspended: another thread leaving its hardware thread may resume it before the new thread starts
 		for (const u64 start = get_system_time(); (thread->cmd_queue.size() || is_running()) && !ppu.is_stopped() && get_system_time() - start < 5000;)
 		{
-			std::this_thread::yield();
+			switch_thread();
 		}
 	}
 	else
@@ -626,7 +627,7 @@ error_code sys_ppu_thread_start(ppu_thread& ppu, u32 thread_id)
 		// It then waits in turn for this caller to leave the syscall before running (see ppu_cmd::entry_call)
 		for (const u64 start = get_system_time(); thread->start_gate_caller && cpu_flag::suspend - thread->state && cpu_flag::suspend - ppu.state && !ppu.is_stopped() && get_system_time() - start < 5000;)
 		{
-			std::this_thread::yield();
+			switch_thread();
 		}
 	}
 

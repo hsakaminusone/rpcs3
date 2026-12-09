@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "rsx_replay.h"
 
 #include "Emu/System.h"
@@ -218,7 +219,7 @@ namespace rsx
 					if (Emu.IsPaused())
 						thread_ctrl::wait_for(10'000);
 					else
-						std::this_thread::yield();
+						switch_thread();
 				}
 
 				stopIdx++;
@@ -241,7 +242,7 @@ namespace rsx
 				if (Emu.IsPaused())
 					thread_ctrl::wait_for(10'000);
 				else
-					std::this_thread::yield();
+					switch_thread();
 			}
 
 			// Check if the captured application used syscall instead of a gcm command to flip

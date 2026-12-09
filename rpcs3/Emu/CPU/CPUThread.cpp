@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "CPUThread.h"
 #include "CPUDisAsm.h"
 
@@ -1683,7 +1684,7 @@ extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool reve
 
 		if (!savable_threads && !spu_list->empty())
 		{
-			std::this_thread::yield();
+			switch_thread();
 			continue;
 		}
 
@@ -1741,7 +1742,7 @@ extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool reve
 				}
 			}
 
-			std::this_thread::yield();
+			switch_thread();
 			continue;
 		}
 
