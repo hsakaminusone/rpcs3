@@ -994,67 +994,149 @@ namespace mtl
 		if (m_depth && depth_format_needs_decode(depth_format))
 		{
 			const u32 plane_pitch = target_w * 4;
-			const command_recorder::upload_allocation staging =
-				cmd.alloc_upload(static_cast<u64>(plane_pitch) * target_h, 4, command_recorder::upload_tag::surface);
-			if (!staging.data)
-			{
-				rsx_log.error("Metal 4: the depth background staging buffer could not be created");
-				return false;
-			}
-
 			const u64 guest_bytes = static_cast<u64>(rsx_pitch) * target_h;
-			const u8* guest = m_resources->guest_contents_for(base_addr, guest_bytes);
+			const u32 element_size = guest_endian_element_size(get_bpp());
+			const bool want_stencil = rsx::is_depth_stencil_format(depth_format);
+			const u32 stencil_pitch = target_w;
 
-			if (!guest)
+			// The GPU route, when the conversion kernel and the word exchange
+			// both exist and the guest span is element aligned: copy the
+			// packed guest rows from the window, exchange them, and decode
+			// into the planes with the kernel.  Decided before anything is
+			// encoded, so a refusal leaves the CPU decode below in charge of
+			// guest-order bytes it can still read.
+			u32 source_offset = base_addr;
+			MTL::Buffer* source = (element_size && (guest_bytes % element_size) == 0 && cmd.can_decode_depth_upload() && cmd.can_swap_bytes(element_size))
+				? m_resources->guest_buffer_for(base_addr, guest_bytes, source_offset) : nullptr;
+			const bool gpu_decode = source && (source_offset % element_size) == 0;
+
+			if (gpu_decode)
 			{
-				// A range no import and no window covers cannot be decoded.
-				return false;
-			}
+				const command_recorder::upload_allocation packed =
+					cmd.alloc_upload(guest_bytes, 4, command_recorder::upload_tag::surface);
+				const command_recorder::upload_allocation plane =
+					cmd.alloc_upload(static_cast<u64>(plane_pitch) * target_h, 4, command_recorder::upload_tag::surface);
+				const command_recorder::upload_allocation stencil_staging = want_stencil
+					? cmd.alloc_upload(static_cast<u64>(stencil_pitch) * target_h, 4, command_recorder::upload_tag::surface)
+					: command_recorder::upload_allocation{};
 
-			decode_depth_plane(staging.data, guest,
-				target_w, target_h, rsx_pitch, get_bpp(), depth_format, source_order::guest_big_endian);
-
-			encoder->copyFromBuffer(staging.buffer, staging.offset, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
-				MTL::Size::Make(target_w, target_h, 1),
-				upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
-				get_depth_plane_option(upload->value()->pixelFormat(), false));
-
-			if (rsx::is_depth_stencil_format(depth_format))
-			{
-				// The stencil plane is a separate aspect, so it is a second upload
-				// Both are blits in this encoder, and Metal 4 tracks no
-				// hazards, so the depth copy is ordered before the stencil copy.
-				const u32 stencil_pitch = target_w;
-				const command_recorder::upload_allocation stencil_staging =
-					cmd.alloc_upload(static_cast<u64>(stencil_pitch) * target_h, 4, command_recorder::upload_tag::surface);
-				if (!stencil_staging.data)
+				if (!packed.data || !plane.data || (want_stencil && !stencil_staging.data))
 				{
-					rsx_log.error("Metal 4: the stencil background staging buffer could not be created");
+					rsx_log.error("Metal 4: the depth background staging buffer could not be created");
 					return false;
 				}
 
-				const u8* guest_stencil = m_resources->guest_contents_for(base_addr, guest_bytes);
+				encoder->copyFromBuffer(source, source_offset, packed.buffer, packed.offset, guest_bytes);
 
-				if (!guest_stencil)
+				if (!cmd.swap_bytes(encoder, packed.buffer, packed.offset, guest_bytes, element_size))
 				{
-					return false;
+					// Decided above, so this is a refused edge after the fill:
+					// exchange on the CPU over the same bytes before the kernel
+					// reads them.
+					swap_guest_words(packed.data, guest_bytes, element_size);
 				}
 
-				decode_stencil_plane(stencil_staging.data, guest_stencil,
-					target_w, target_h, rsx_pitch, get_bpp(), stencil_pitch, source_order::guest_big_endian);
-
-				if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
+				if (!cmd.decode_depth_upload(encoder,
+					packed.buffer, packed.offset, rsx_pitch,
+					plane.buffer, plane.offset, plane_pitch,
+					stencil_staging.data ? stencil_staging.buffer : nullptr, stencil_staging.offset, stencil_pitch,
+					target_w, target_h, depth_format))
 				{
-					rsx_log.error("Metal 4: the stencil background barrier was refused");
-					return false;
+					// Refused before encoding: the packed span is host order,
+					// so the CPU decode reads it natively.
+					decode_depth_plane(plane.data, packed.data,
+						target_w, target_h, rsx_pitch, get_bpp(), depth_format, source_order::host_native);
+
+					if (stencil_staging.data)
+					{
+						decode_stencil_plane(stencil_staging.data, packed.data,
+							target_w, target_h, rsx_pitch, get_bpp(), stencil_pitch, source_order::host_native);
+					}
 				}
 
-				encoder->copyFromBuffer(stencil_staging.buffer, stencil_staging.offset, stencil_pitch, static_cast<u64>(stencil_pitch) * target_h,
+				encoder->copyFromBuffer(plane.buffer, plane.offset, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
 					MTL::Size::Make(target_w, target_h, 1),
 					upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
-					get_depth_plane_option(upload->value()->pixelFormat(), true));
+					get_depth_plane_option(upload->value()->pixelFormat(), false));
 
-				stencil_init_flags |= (1 << 9);
+				if (want_stencil)
+				{
+					if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
+					{
+						rsx_log.error("Metal 4: the stencil background barrier was refused");
+						return false;
+					}
+
+					encoder->copyFromBuffer(stencil_staging.buffer, stencil_staging.offset, stencil_pitch, static_cast<u64>(stencil_pitch) * target_h,
+						MTL::Size::Make(target_w, target_h, 1),
+						upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
+						get_depth_plane_option(upload->value()->pixelFormat(), true));
+
+					stencil_init_flags |= (1 << 9);
+				}
+			}
+			else
+			{
+				const command_recorder::upload_allocation staging =
+					cmd.alloc_upload(static_cast<u64>(plane_pitch) * target_h, 4, command_recorder::upload_tag::surface);
+				if (!staging.data)
+				{
+					rsx_log.error("Metal 4: the depth background staging buffer could not be created");
+					return false;
+				}
+
+				const u8* guest = m_resources->guest_contents_for(base_addr, guest_bytes);
+
+				if (!guest)
+				{
+					// A range no import and no window covers cannot be decoded.
+					return false;
+				}
+
+				decode_depth_plane(staging.data, guest,
+					target_w, target_h, rsx_pitch, get_bpp(), depth_format, source_order::guest_big_endian);
+
+				encoder->copyFromBuffer(staging.buffer, staging.offset, plane_pitch, static_cast<u64>(plane_pitch) * target_h,
+					MTL::Size::Make(target_w, target_h, 1),
+					upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
+					get_depth_plane_option(upload->value()->pixelFormat(), false));
+
+				if (want_stencil)
+				{
+					// The stencil plane is a separate aspect, so it is a second upload
+					// Both are blits in this encoder, and Metal 4 tracks no
+					// hazards, so the depth copy is ordered before the stencil copy.
+					const command_recorder::upload_allocation stencil_staging =
+						cmd.alloc_upload(static_cast<u64>(stencil_pitch) * target_h, 4, command_recorder::upload_tag::surface);
+					if (!stencil_staging.data)
+					{
+						rsx_log.error("Metal 4: the stencil background staging buffer could not be created");
+						return false;
+					}
+
+					const u8* guest_stencil = m_resources->guest_contents_for(base_addr, guest_bytes);
+
+					if (!guest_stencil)
+					{
+						return false;
+					}
+
+					decode_stencil_plane(stencil_staging.data, guest_stencil,
+						target_w, target_h, rsx_pitch, get_bpp(), stencil_pitch, source_order::guest_big_endian);
+
+					if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
+					{
+						rsx_log.error("Metal 4: the stencil background barrier was refused");
+						return false;
+					}
+
+					encoder->copyFromBuffer(stencil_staging.buffer, stencil_staging.offset, stencil_pitch, static_cast<u64>(stencil_pitch) * target_h,
+						MTL::Size::Make(target_w, target_h, 1),
+						upload->value(), 0, 0, MTL::Origin::Make(0, 0, 0),
+						get_depth_plane_option(upload->value()->pixelFormat(), true));
+
+					stencil_init_flags |= (1 << 9);
+				}
 			}
 		}
 		else if (!m_depth && packed_format_needs_convert(get_surface_color_format()))
