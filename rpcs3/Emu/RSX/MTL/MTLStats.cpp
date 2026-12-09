@@ -46,7 +46,15 @@ namespace mtl
 			return;
 		}
 
-		const u64 target = configured_capture_frame();
+		u64 target = configured_capture_frame();
+
+		// Renderdoc Compatibility arms the capture for the next presented
+		// frame: there is no Renderdoc injection on Metal, so the setting
+		// captures through the Metal capture manager instead, once.
+		if (!target && g_cfg.video.renderdoc_compatiblity.get())
+		{
+			target = frame;
+		}
 
 		if (!target || target != frame)
 		{
