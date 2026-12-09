@@ -16,6 +16,7 @@
 #include "Emu/RSX/gcm_enums.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -111,6 +112,32 @@ TEST(MTLFormatRoundTrip, Z24S8DepthFieldSurvivesTheUploadAndReadback)
 {
 	roundtrip_depth({ 0x00000000u, 0x00000100u, 0x12345600u, 0x7FFFFF00u, 0xFFFFFE00u, 0xFFFFFF00u },
 		rsx::surface_depth_format2::z24s8_uint);
+}
+
+TEST(MTLFormatRoundTrip, DepthPackRoundsToNearestAndClampsAtTheFarPlane)
+{
+	// Float space in: 1.0 packs to the full 24-bit range (the +0.5 rounding
+	// must not wrap to zero), 0.5 lands mid-range, and the pack decodes back
+	// to the same value within one step.
+	const std::array<f32, 4> values{1.0f, 0.5f, 0.0f, std::nextafter(1.0f, 0.0f)};
+	std::array<u8, 4 * 4> guest{};
+
+	mtl::encode_depth_plane(guest.data(), values.data(), 4, 1, 16, 4, rsx::surface_depth_format2::z24s8_uint);
+
+	EXPECT_EQ(get_be32(guest.data()) >> 8, 0xFFFFFFu);
+	EXPECT_EQ(get_be32(guest.data() + 4) >> 8, 0x800000u);
+	EXPECT_EQ(get_be32(guest.data() + 8) >> 8, 0u);
+	// One float step below 1.0 is one depth step below the far plane.
+	EXPECT_EQ(get_be32(guest.data() + 12) >> 8, 0xFFFFFEu);
+
+	std::array<f32, 4> plane{};
+	mtl::decode_depth_plane(plane.data(), guest.data(), 4, 1, 16, 4,
+		rsx::surface_depth_format2::z24s8_uint, mtl::source_order::guest_big_endian);
+
+	for (usz i = 0; i < values.size(); ++i)
+	{
+		EXPECT_NEAR(plane[i], values[i], 2.0f / 16777215.0f) << "texel " << i;
+	}
 }
 
 TEST(MTLFormatRoundTrip, TheStencilPlaneOfAZ24S8PackIsTheLowByte)

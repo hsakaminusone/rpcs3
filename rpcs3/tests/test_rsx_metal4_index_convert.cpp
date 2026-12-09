@@ -101,11 +101,10 @@ namespace
 	// One primitive, one element width and one destination width, compared
 	// against write_index_array_data_to_buffer.
 	void run_case(MTL::Device* device, MTL::CommandQueue* queue, MTL::ComputePipelineState* pipeline,
-		rsx::primitive_type primitive, rsx::index_array_type type, bool widen, bool restart_enabled)
+		rsx::primitive_type primitive, rsx::index_array_type type, bool widen, bool restart_enabled, u32 count = 24)
 	{
 		const u32 src_stride = ::get_index_type_size(type);
 		const u32 dst_stride = widen ? 4u : src_stride;
-		const u32 count = 24;
 
 		std::vector<u8> guest(static_cast<usz>(count) * src_stride);
 		const u32 restart_value = src_stride == 2 ? 0xFFFEu : 0xFFFFFFFEu;
@@ -254,6 +253,11 @@ TEST(MTLIndexConvert, MatchesTheCpuReferencePerPrimitiveType)
 			run_case(f.device, f.queue, f.pipeline, primitive, rsx::index_array_type::u32, false, true);
 		}
 	}
+
+	// Above the visitor's GPU routing threshold (2048): the kernel dispatch
+	// spans many threadgroups here, which the 24-element cases never reach.
+	run_case(f.device, f.queue, f.pipeline, rsx::primitive_type::triangles, rsx::index_array_type::u32, false, false, 4097);
+	run_case(f.device, f.queue, f.pipeline, rsx::primitive_type::triangles, rsx::index_array_type::u16, true, false, 4097);
 }
 
 #endif // RSX_ENABLE_METAL4

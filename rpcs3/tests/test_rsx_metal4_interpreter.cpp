@@ -437,4 +437,38 @@ TEST(MTLInterpreter, BlockKeySeparatesEveryHeaderField)
 	}
 }
 
+TEST(MTLInterpreter, GeneratorOutputHashPinsTheGeneratorVersion)
+{
+	// The pipeline archive key carries MTL_GENERATOR_VERSION.  If any
+	// generator's output changes without a bump, stale archived shaders are
+	// served silently, so the combined output of the generators is pinned
+	// here: a mismatch means the output changed and the version must move.
+	constexpr u64 kExpectedGeneratorHash = 5924646590027663351ull;
+
+	const auto fnv1a = [](u64 hash, std::string_view text)
+	{
+		for (const char c : text)
+		{
+			hash ^= static_cast<unsigned char>(c);
+			hash *= 1099511628211ull;
+		}
+
+		return hash;
+	};
+
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	u64 hash = 1469598103934665603ull;
+	hash = fnv1a(hash, mtl::interpreter_cache::build_fragment_source(key));
+	hash = fnv1a(hash, mtl::interpreter_cache::build_vertex_source(0));
+	hash = fnv1a(hash, program_common::interpreter::get_fragment_interpreter());
+	hash = fnv1a(hash, program_common::interpreter::get_vertex_interpreter());
+
+	EXPECT_EQ(hash, kExpectedGeneratorHash)
+		<< "shader output changed: bump MTL_GENERATOR_VERSION and update kExpectedGeneratorHash";
+}
+
 #endif // RSX_ENABLE_METAL4
