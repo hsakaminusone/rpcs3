@@ -68,6 +68,7 @@ git submodule -q update --init --depth=1 --jobs=8 $(awk '/path/ && !/llvm/ && !/
 
 mkdir build && cd build || exit 1
 cmake .. \
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     -DBUILD_RPCS3_TESTS="${RUN_UNIT_TESTS}" \
     -DRUN_RPCS3_TESTS="${RUN_UNIT_TESTS}" \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \

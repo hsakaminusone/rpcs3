@@ -1868,7 +1868,7 @@ def cmd_apply(root: Path, force: bool, json_out: str | None, allow_orphans: bool
     return 0
 
 
-def cmd_verify(root: Path, build_cmd: str | None) -> int:
+def cmd_verify(root: Path, build_cmd: str | None, compile_commands: str | None = None) -> int:
     files = tracked_files(root)
     deleted = {rel for rel in files if should_delete(rel)}
     problems = lint_files(root, files, {}, set())
@@ -1954,6 +1954,15 @@ def cmd_verify(root: Path, build_cmd: str | None) -> int:
         if rc:
             print(f"build failed: {rc}")
             bad = 1
+
+    # The syntax gate: every Metal unit of this tree must still compile with
+    # the diagnostic macros off, using the dev build's commands.  CI passes
+    # the dev tree's compile_commands.json here so a scrubbed tree that does
+    # not compile fails before any release cut can use it.
+    if compile_commands and compile_gate(root, compile_commands):
+        print("compile gate failed (see above)")
+        bad = 1
+
     return bad
 
 
@@ -2222,7 +2231,7 @@ def main() -> int:
         return cmd_parity(root)
     if args.command == "release":
         return cmd_release(root, args.previous, args.push, args.compile_commands)
-    return cmd_verify(root, args.build_cmd)
+    return cmd_verify(root, args.build_cmd, args.compile_commands)
 
 
 # ---------------------------------------------------------- parity (RE-4)

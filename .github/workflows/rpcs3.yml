@@ -189,9 +189,9 @@ jobs:
           key: ${{ steps.restore-build-ccache.outputs.cache-primary-key }}
 
   Mac_Build:
-    # Run every PR; on push, master of the main repo, the Metal 4 release branch, and v* landmark tags
+    # Run every PR; on push, master of the main repo, the Metal 4 branches, and v* landmark tags
     needs: Clean_Code_Caches
-    if: github.event_name != 'push' || (github.repository == 'RPCS3/rpcs3' && github.ref_name == 'master') || github.ref_name == 'release/metal4' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'push' || (github.repository == 'RPCS3/rpcs3' && github.ref_name == 'master') || github.ref_name == 'release/metal4' || github.ref_name == 'metal4-dev' || startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
@@ -262,6 +262,21 @@ jobs:
 
       - name: Build
         run: .ci/build-mac.sh
+
+      # P-1: on the development tree (the scrubber only exists there), prove
+      # the scrubbed tree compiles with the diagnostic macros off, using this
+      # build's compile_commands.json.  On release/metal4 there is no scrubber
+      # to run: this job's own full build above is the stronger proof, and it
+      # runs on every release/metal4 push, so the gate is required there too.
+      - name: Metal 4 scrub compile gate
+        if: matrix.name == 'Apple Silicon' && hashFiles('.metal4-release-scrub.py') != ''
+        run: |
+          rm -rf "${RUNNER_TEMP}/scrub"
+          cp -a . "${RUNNER_TEMP}/scrub"
+          rm -rf "${RUNNER_TEMP}/scrub/build" "${RUNNER_TEMP}/scrub/qt-downloader"
+          cd "${RUNNER_TEMP}/scrub"
+          python3 .metal4-release-scrub.py apply --force
+          python3 "${GITHUB_WORKSPACE}/.metal4-release-scrub.py" verify --root "${RUNNER_TEMP}/scrub" --compile-commands "${GITHUB_WORKSPACE}/build/compile_commands.json"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@main

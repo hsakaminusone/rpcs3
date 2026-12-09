@@ -5,6 +5,11 @@ name: Metal 4 release scrub
 # residual cannot reach a release cut unnoticed.  The `apply`/`verify` pair then
 # proves the scrubbed tree is clean, in a throwaway copy so the checkout itself
 # stays untouched.
+#
+# P-1: the compile gate (verify --compile-commands) needs the macOS build's
+# compile_commands.json, so it runs in the Mac_Build job in rpcs3.yml, which
+# runs on every metal4-dev push and every release/metal4 push (where the full
+# build of the scrubbed tree is the stronger proof).
 
 on:
   push:
