@@ -113,8 +113,13 @@ namespace mtl
 	struct shader_program
 	{
 		std::vector<u32> spv;
-		std::string msl;
-		u32 color_output_mask = 0; // bit i set when the stage writes [[color(i)]]
+		// Mutable: drop_msl_source frees the text once the library exists, and
+		// a resubmit regenerates it from spv.  Kept while diagnostics level 5
+		// (which dumps the text) is on.
+		mutable std::string msl;
+		// Mutable for the same reason: regeneration re-derives the mask.
+		mutable u32 color_output_mask = 0; // bit i set when the stage writes [[color(i)]]
+		bool is_vertex = false;
 
 		// The fragment literal relocation table, in vec4 units
 		// (FragmentProgramDecompiler.h:189).  Empty for a vertex program, and for a
@@ -157,6 +162,14 @@ namespace mtl
 		// program.  `ensure_library_sync` is the body used by build_pipeline_sync.
 		bool ensure_library(MTL4::Compiler* compiler) const;
 		bool ensure_library_sync(MTL4::Compiler* compiler) const;
+
+		// Free the generated MSL text once the library exists; spv is kept so a
+		// resubmit regenerates it.  No-op unless the slot is ready, and while
+		// diagnostics level 5 (which dumps the text) is on.
+		void drop_msl_source() const;
+
+		// Regenerate the MSL text from spv when it was dropped (or never made).
+		void regenerate_msl_source() const;
 
 	private:
 		// Mutable: build_pipeline receives the program by const reference

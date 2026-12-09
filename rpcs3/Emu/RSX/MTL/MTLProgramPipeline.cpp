@@ -507,25 +507,54 @@ namespace mtl
 		return ensure_library_sync(compiler);
 	}
 
+	void shader_program::drop_msl_source() const
+	{
+		if (m_library_slot->state() != library_state::ready)
+		{
+			return;
+		}
+
+#if MTL_DEBUG_LOGS
+		if (::mtl::probe::at_least(5)) // level 5 dumps the MSL
+		{
+			return;
+		}
+#endif
+		std::string().swap(msl);
+	}
+
+	void shader_program::regenerate_msl_source() const
+	{
+		if (!msl.empty() || spv.empty())
+		{
+			return;
+		}
+
+		spv_to_msl(spv, is_vertex, msl, &color_output_mask);
+	}
+
 	bool shader_program::ensure_library_sync(MTL4::Compiler* compiler) const
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "program/library");
 
-		if (!compiler || msl.empty())
-		{
-			return false;
-		}
-
 		// A local reference keeps the slot alive across the waits below even if a
 		// cache replacement drops the last reference to this program.
 		const std::shared_ptr<library_slot> slot = m_library_slot;
 
+		// Ready first: the MSL text may already have been dropped, and an empty
+		// text must not read as a missing library.
 		if (slot->state() == library_state::ready)
 		{
+			drop_msl_source();
 			// TODO(excise): level 2; the library cache served this program.
 			MTL_PROBE_LATCH(2, "cache/pipeline hit");
 			return true;
+		}
+
+		if (!compiler)
+		{
+			return false;
 		}
 
 		if (slot->state() == library_state::failed)
@@ -546,7 +575,19 @@ namespace mtl
 				return false;
 			}
 
+			if (settled == library_state::ready)
+			{
+				drop_msl_source();
+			}
+
 			return settled == library_state::ready;
+		}
+
+		regenerate_msl_source();
+
+		if (msl.empty())
+		{
+			return false;
 		}
 
 		const u64 generation = slot->begin(msl.size());
@@ -568,6 +609,12 @@ namespace mtl
 		NS::Error* error = nullptr;
 		MTL::Library* library = compile_msl(compiler, msl, &error);
 		slot->finish(library, error, generation);
+
+		if (library)
+		{
+			drop_msl_source();
+		}
+
 		return library != nullptr;
 	}
 
@@ -799,6 +846,9 @@ namespace mtl
 			return false;
 		}
 
+		// A resubmit after the text was dropped regenerates it from spv.
+		program.regenerate_msl_source();
+
 		const u64 generation = slot->begin(program.msl.size());
 		if (!generation)
 		{
@@ -1025,6 +1075,10 @@ namespace mtl
 						if (program->library_compilation_state() != library_state::ready)
 						{
 							ready = false;
+						}
+						else
+						{
+							program->drop_msl_source();
 						}
 					}
 
@@ -1294,6 +1348,7 @@ namespace mtl
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "program/compile vertex");
 		data.id = static_cast<u32>(id);
+		data.is_vertex = true;
 		data.spv.clear();
 		data.msl.clear();
 		data.color_output_mask = 0;
@@ -1341,6 +1396,7 @@ namespace mtl
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "program/compile fragment");
 		data.id = static_cast<u32>(id);
+		data.is_vertex = false;
 		data.spv.clear();
 		data.msl.clear();
 		data.color_output_mask = 0;
@@ -1430,7 +1486,12 @@ namespace mtl
 		// properties must be left alone.  A zero mask on a translated program is
 		// not the same thing: it is a program with no colour output, and it must
 		// clear every write mask so an unwritten attachment cannot be written.
-		if (fragment.msl.empty())
+		// A ready library whose text was dropped is translated, so the empty
+		// text alone does not mean failure.
+		const bool translated = !fragment.msl.empty() ||
+			fragment.library_compilation_state() == library_state::ready;
+
+		if (!translated)
 		{
 			return;
 		}
@@ -1445,7 +1506,7 @@ namespace mtl
 		{
 			// TODO(excise): level 3; per-event trace line.
 			MTL_NOTE(3, "Metal 4: validate fp id %u, msl %s, reflected output mask 0x%x, write mask before 0x%x 0x%x 0x%x 0x%x",
-				fragment.id, fragment.msl.empty() ? "empty" : "ok", fragment.color_output_mask,
+				fragment.id, translated ? "ok" : "empty", fragment.color_output_mask,
 				static_cast<u32>(properties.write_mask[0]), static_cast<u32>(properties.write_mask[1]),
 				static_cast<u32>(properties.write_mask[2]), static_cast<u32>(properties.write_mask[3]));
 		}
