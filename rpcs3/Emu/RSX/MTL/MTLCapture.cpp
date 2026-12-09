@@ -59,7 +59,7 @@ namespace mtl::capture
 		u64 g_gap_until = 0;
 
 		// The present-gap watchdog's thread.  The counters it reports are shared
-		// state in MTLDiagnosticState.h, stamped by the flip.
+		// state, stamped by the flip.
 		std::thread g_watchdog;
 		atomic_t<bool> g_watchdog_stop{false};
 
@@ -536,7 +536,7 @@ namespace mtl::capture
 
 		// EXCISE-BEGIN tape-detail allow-control-flow: the tape arm returns before the draw is taped
 		// TODO(excise): level 5; per-region detail energy for every taped slot, so
-		// the residual blur (H8) is attributed by comparing the world colour target
+		// the residual blur is attributed by comparing the world colour target
 		// with the present of the same frame.  Energy is the mean absolute luma
 		// gradient (horizontal plus vertical), reported for the left/right and
 		// top/bottom halves of the slot.  A sharp world target with a low-energy

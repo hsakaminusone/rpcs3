@@ -23,7 +23,7 @@ namespace mtl
 
 		u64 configured_capture_frame()
 		{
-			// N51: the environment is read once.  This used to run getenv on every
+			// The environment is read once.  This used to run getenv on every
 			// presented frame, which is a shipping hot path for a developer knob.
 			static const u64 from_env = []() -> u64
 			{

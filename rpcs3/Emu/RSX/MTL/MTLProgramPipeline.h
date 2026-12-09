@@ -25,13 +25,13 @@
 namespace mtl
 {
 	// The guest ucode -> GLSL step.  The Metal decompiler subclass lands with the
-	// shader front-end unit (mirrors VKVertexProgram; HLD-05 §2.1); the traits
+	// shader front-end unit; the traits
 	// call this seam so the SPIR-V -> MSL step, the library and the pipeline can
 	// land first.  These are the only hop not implemented by this unit.
 	//
 	// The fragment seam also returns the literal relocation table, which the draw
 	// path needs to fill the fragment constant file
-	// (ProgramStateCache.h:141; MTLFragmentProgram.h).
+	//
 	std::string decompile_vertex_program(const RSXVertexProgram& program, std::vector<u16>& constant_ids, bool& has_indexed_constants);
 	std::string decompile_fragment_program(const RSXFragmentProgram& program, std::vector<u32>& constant_offsets, u32 id = 0);
 
@@ -49,7 +49,7 @@ namespace mtl
 	// The library half of a program: the MTL::Library, the compile state machine
 	// and the mutex that guards them.  It is reference counted on its own, so an
 	// asynchronous completion handler can hold it without a pointer into a
-	// shader_program the cache may drop or replace (C28).  A handler that outlives
+	// shader_program the cache may drop or replace.  A handler that outlives
 	// its program therefore still delivers into valid memory, and the library it
 	// delivers is released by the slot's destructor.
 	class library_slot
@@ -88,7 +88,7 @@ namespace mtl
 		// Release the task of a finished compile.  Safe to call repeatedly.
 		void release_finished_task();
 
-		// Clear a latched failure so the next attempt recompiles (C27).
+		// Clear a latched failure so the next attempt recompiles.
 		void reset_latch();
 
 		// Block until the compile leaves `compiling`.  Returns the state it reached;
@@ -108,7 +108,7 @@ namespace mtl
 
 	// One compiled guest shader: the SPIR-V, the MSL and the MTL::Library that
 	// owns the entry.  The library is per program id, not per pipeline, because
-	// SPIRV-Cross is not free (HLD-05 §3.6).  The library is created lazily, when
+	// SPIRV-Cross is not free.  The library is created lazily, when
 	// the MTL4::Compiler is first available.
 	struct shader_program
 	{
@@ -122,7 +122,7 @@ namespace mtl
 		bool is_vertex = false;
 
 		// The fragment literal relocation table, in vec4 units
-		// (FragmentProgramDecompiler.h:189).  Empty for a vertex program, and for a
+		// Empty for a vertex program, and for a
 		// fragment program with no literals.
 		std::vector<u32> constant_offsets;
 
@@ -139,7 +139,7 @@ namespace mtl
 
 		// The async library state machine.  begin is called under the registry
 		// mutex; finish is called by the Metal completion handler.  Each forwards
-		// to the slot, which the handler holds for its own lifetime (C28).
+		// to the slot, which the handler holds for its own lifetime.
 		const std::shared_ptr<library_slot>& library_control() const noexcept { return m_library_slot; }
 
 		u64 begin_library_compile() const;
@@ -147,17 +147,17 @@ namespace mtl
 		void attach_library_task(MTL4::CompilerTask* task) const;
 		void release_finished_library_task() const;
 
-		// Clear a latched library failure so a soft retry recompiles it (C27).
+		// Clear a latched library failure so a soft retry recompiles it.
 		void reset_library_latch() const;
 
-		// M-19: a job holds its programs without owning them, because the program
+		// A job holds its programs without owning them, because the program
 		// cache stores them by value.  The count turns a future eviction into a
 		// loud assertion instead of a use-after-free in a completion handler.
 		void add_job_ref() const { m_job_refs.fetch_add(1, std::memory_order_acq_rel); }
 		void release_job_ref() const { m_job_refs.fetch_sub(1, std::memory_order_acq_rel); }
 
-		// Create the library once.  One MTL4::Compiler per device (workaround
-		// W11).  `ensure_library` waits for an in-flight async compile, so the
+		// Create the library once.  One MTL4::Compiler per device (concurrent
+		// compilers corrupt the heap on older macOS).  `ensure_library` waits for an in-flight async compile, so the
 		// synchronous preload path remains correct after a draw submitted the same
 		// program.  `ensure_library_sync` is the body used by build_pipeline_sync.
 		bool ensure_library(MTL4::Compiler* compiler) const;
@@ -173,16 +173,16 @@ namespace mtl
 
 	private:
 		// Mutable: build_pipeline receives the program by const reference
-		// (ProgramStateCache.h:438-444) and the library is created there.  Several
+		// and the library is created there.  Several
 		// preload workers reach one program through different pipelines, so the
-		// creation must happen once (HLD-07 §4.3); the slot's own mutex serializes
+		// creation must happen once; the slot's own mutex serializes
 		// it and is not held across the compiler call.
 		mutable std::shared_ptr<library_slot> m_library_slot = std::make_shared<library_slot>();
 		mutable std::atomic<u32> m_job_refs{0};
 	};
 
 	// The vertex program also carries the constant relocation table that the
-	// shared constant upload consumes (program_util.h:59-66; VKVertexProgram.h:56).
+	// shared constant upload consumes.
 	struct vertex_program : shader_program, rsx::VertexProgramBase
 	{
 	};
@@ -207,7 +207,7 @@ namespace mtl
 	};
 
 	// The linked object: one MTL::RenderPipelineState.  The two shader_program
-	// objects own their libraries, so the pipeline does not (HLD-05 §3.4).
+	// objects own their libraries, so the pipeline does not.
 	struct pipeline
 	{
 		MTL::RenderPipelineState* state = nullptr;
@@ -221,15 +221,15 @@ namespace mtl
 	class pipeline_jobs;
 
 	// The extra argument the shared cache forwards to build_pipeline.  The header
-	// comment names it ExtraData (ProgramStateCache.h:153,157); the tree passes it
-	// as the trailing Args... of get_graphics_pipeline (ProgramStateCache.h:438-444).
+	// comment names it ExtraData; the tree passes it
+	// as the trailing Args... of get_graphics_pipeline.
 	struct shader_context
 	{
 		MTL4::Compiler* compiler = nullptr;
 
 		// The MTL4 driver pipeline cache lookup, null on a cold start.  The
 		// serializer records every pipeline the compiler builds, so the object is
-		// absent when the archive is absent (HLD-07 §4.2).
+		// absent when the archive is absent.
 		MTL4::CompilerTaskOptions* options = nullptr;
 
 		pipeline_jobs* jobs = nullptr;
@@ -255,7 +255,7 @@ namespace mtl
 		pipeline_jobs();
 		~pipeline_jobs();
 
-		// Grow the compile pool to the device's concurrency (C30).  Called once
+		// Grow the compile pool to the device's concurrency.  Called once
 		// from on_init, after the device exists; the pool never shrinks.
 		void set_worker_count(u32 count);
 
@@ -273,7 +273,7 @@ namespace mtl
 
 		// True when no job is queued or in flight.  A rotation may retire a
 		// compiler only then, because a job holds the compiler it was submitted
-		// to (C29).
+		// to.
 		bool idle() const;
 
 		// Pipelines published so far.  The rotation threshold counts them, so a
@@ -282,9 +282,9 @@ namespace mtl
 
 		// Queue one compiler call on the link pool and return immediately.  The
 		// interpreter uses this so a first-use miss never blocks the RSX thread
-		// (C17).  The queue is the only ordering between interpreter links and
+		// The queue is the only ordering between interpreter links and
 		// real-pipeline links; the pool's workers call the compiler directly, which
-		// relies on the device's concurrent-compilation support (C26/C30).
+		// relies on the device's concurrent-compilation support.
 		bool enqueue_compile(std::function<void()>&& compile);
 		bool permanently_failed(u32 vertex_id, u32 fragment_id,
 			const pipeline_properties& properties) const;
@@ -310,7 +310,7 @@ namespace mtl
 
 		struct key_hash
 		{
-			// The field-wise mix VKProgramPipeline.h uses (not fnv over the struct
+			// The field-wise mix the Vulkan backend uses (not fnv over the struct
 			// bytes): a whole-struct hash smears the enum padding and the bool holes
 			// into the key, so two otherwise-identical pipelines compiled from
 			// different stack garbage occupy one slot twice.  Every field the
@@ -334,7 +334,7 @@ namespace mtl
 				mix(props.alpha_to_coverage ? 1ull : 0ull);
 				mix(props.alpha_to_one ? 1ull : 0ull);
 				mix(props.raster_enabled ? 1ull : 0ull);
-				// PF-13: the same canonical blend key the PSO equality uses, so a
+				// The same canonical blend key the PSO equality uses, so a
 				// dead factor cannot produce a second identical pipeline.
 				const blend_key blend = make_blend_key(props.blend);
 				mix(static_cast<seed_t>(blend.enable_mask));
@@ -410,13 +410,13 @@ namespace mtl
 		mutable std::mutex m_mutex;
 		std::condition_variable m_condition;
 		std::unordered_map<key, std::shared_ptr<job>, key_hash, key_equal> m_jobs;
-		// P-10: link workers publish completed jobs here, so advance() drains the
+		// Link workers publish completed jobs here, so advance() drains the
 		// completed set instead of walking every in-flight job.  Guarded by
 		// m_mutex; the RSX thread swaps it at the top of advance().
 		std::vector<std::shared_ptr<job>> m_ready;
 		std::unordered_map<key, u8, key_hash, key_equal> m_failures;
 
-		// P-6: the number of jobs in m_jobs, mirrored outside the lock.  advance()
+		// The number of jobs in m_jobs, mirrored outside the lock.  advance()
 		// runs once per clause and is almost always empty, so it reads this before
 		// taking the mutex and walking the registry.  Only the RSX thread adds or
 		// removes jobs, so the value is exact; a stale non-zero reading costs one
@@ -434,20 +434,20 @@ namespace mtl
 		// pipeline data set serializer is attached: even one task crashes the
 		// driver in MTLHashKey.  The synchronous call is safe, so links run on a
 		// worker pool.  The RSX thread never waits for a compile, and the queue
-		// serializes distribution without a second mutex (C17/C26).  The pool is
-		// sized by the device's concurrent-compilation limit (C30).
+		// serializes distribution without a second mutex.  The pool is
+		// sized by the device's concurrent-compilation limit.
 		std::mutex m_link_mutex;
 		std::condition_variable m_link_condition;
 		std::deque<std::function<void()>> m_link_queue;
 		bool m_link_stop = false;
-		// PF-9: a draw waiting on a link raises the workers to user-initiated for
+		// A draw waiting on a link raises the workers to user-initiated for
 		// the duration of the wait; an idle pool stays at utility.
 		std::atomic<bool> m_link_priority{false};
 		std::vector<std::thread> m_link_workers;
 	};
 
-	// The program_state_cache backend traits for Metal (HLD-01 §3.3; mirrors the
-	// role of VKProgramBuffer.h:9, not its structure).
+	// The program_state_cache backend traits for Metal.  It mirrors the other
+	// backends' traits in role, not in structure.
 	struct MTLTraits
 	{
 		using vertex_program_type = vertex_program;
@@ -467,7 +467,7 @@ namespace mtl
 
 		// Assemble the MTL4::RenderPipelineDescriptor and link it.  The
 		// `compile_async` flag and the callback match the shared cache contract
-		// (ProgramStateCache.h:401-446).
+		//
 		static pipeline_type* build_pipeline(
 			const vertex_program_type& vertex,
 			const fragment_program_type& fragment,
@@ -495,7 +495,7 @@ namespace mtl
 		}
 
 		// The disk payload contract, the vk::program_cache surface
-		// (VKProgramBuffer.h:79-109).  The shared set calls these.
+		// The shared set calls these.
 		u64 get_hash(const mtl::pipeline_properties& props)
 		{
 			return rpcs3::hash_struct<mtl::pipeline_properties>(props);
@@ -517,7 +517,7 @@ namespace mtl
 		}
 
 		// The loader calls this after every cache entry has been submitted.  It is
-		// the only drain owner during preload, so the L2 set stays single-writer.
+		// the only drain owner during preload, so cache writes stay single-writer.
 		void preload_wait(rsx::shader_loading_dialog_native* dlg);
 
 		template <typename... Args>
@@ -531,7 +531,7 @@ namespace mtl
 		// Whether the last lookup found no usable pipeline, which is the compile the
 		// user is about to wait on.  The shared set owns the flag and the Metal draw
 		// path reads it here, as the Vulkan cache does
-		// (ProgramStateCache.h:227, VKProgramBuffer.h:106-109).
+		//
 		bool check_cache_missed() const
 		{
 			return m_cache_miss_flag;
@@ -544,10 +544,10 @@ namespace mtl
 		}
 	};
 
-	// The shared on-disk pipeline set (HLD-07 §4.1).  The payload is the pipeline
+	// The shared on-disk pipeline set.  The payload is the pipeline
 	// key itself: the MSL, the library and the state object are rebuilt from it,
 	// so the set survives a Metal toolchain change.  The class string keeps the
-	// Metal entries out of the Vulkan and OpenGL directories (rsx_cache.h:233-240).
+	// Metal entries out of the Vulkan and OpenGL directories.
 	using shader_cache = rsx::shaders_cache<mtl::pipeline_properties, program_cache>;
 }
 

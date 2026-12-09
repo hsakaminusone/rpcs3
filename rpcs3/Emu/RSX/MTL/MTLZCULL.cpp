@@ -42,7 +42,7 @@ namespace mtl
 			resources.make_persistent(m_visibility);
 		}
 
-		// P-2: one all-ones word, so a shader that always declares the predicate
+		// One all-ones word, so a shader that always declares the predicate
 		// slot has a valid binding outside a conditional region.
 		m_predicate_default = resources.new_buffer(sizeof(u32), MTL::StorageModeShared);
 		if (m_predicate_default)
@@ -108,7 +108,7 @@ namespace mtl
 			return 0;
 		}
 
-		// C-4: the draw that binds this counter can still be in the open commit,
+		// The draw that binds this counter can still be in the open commit,
 		// so the index may not be reused until that commit has also completed.
 		if (m_recorder)
 		{
@@ -173,7 +173,7 @@ namespace mtl
 
 		// One monotone timeline orders every commit, so a counter whose value it
 		// has reached can no longer be written.  A commit that never signalled
-		// keeps its gate closed, which is the safe outcome (A-3).
+		// keeps its gate closed, which is the safe outcome.
 		const u64 signaled = m_recorder->signaled_value();
 
 		for (u32 index = 0; index < m_deferred_count;)
@@ -218,13 +218,13 @@ namespace mtl
 		// The mode is encoder state and does not cross encoders.  Every pass opens a
 		// new render encoder, and Metal can give that encoder the address of one
 		// that ended, so a cache keyed on the pointer is unsound: it can suppress
-		// the mode for a whole pass whose draws then count nothing (Q2).  The
+		// the mode for a whole pass whose draws then count nothing.  The
 		// recorder's encoder generation changes on every open and close, so a cache
 		// keyed on it can skip the per-draw re-emit without that risk.
 		//
 		// Boolean mode stops counting at the first passing fragment, which is all
 		// the guest needs when precise_zpass_count is off; the shared write path
-		// collapses any non-zero count to 0xFFFF in that case (Q5, K1).
+		// collapses any non-zero count to 0xFFFF in that case.
 		MTL::VisibilityResultMode mode = MTL::VisibilityResultModeDisabled;
 		if (counting)
 		{
@@ -280,7 +280,7 @@ namespace mtl
 		{
 			// Every counter is live.  The query gets none, apply emits Disabled, and
 			// get_result reports zero, which is the VK and GL answer for a query with
-			// no counter (Q6).  Log once, because the pool is sized for every live
+			// no counter.  Log once, because the pool is sized for every live
 			// query and exhaustion means the deferred window is leaking.
 			MTL_PROBE_LATCH(2, "zcull/counters exhausted");
 
@@ -321,7 +321,7 @@ namespace mtl
 		}
 
 		// The query stops counting in the current frame, so the open commit is the
-		// last that can hold a write for it.  Its value is the gate (A-3).
+		// last that can hold a write for it.  Its value is the gate.
 		entry->end_value = m_recorder ? m_recorder->open_commit_value() : 0;
 		entry->gated = true;
 	}
@@ -333,7 +333,7 @@ namespace mtl
 			return false;
 		}
 
-		// N25: the completion event is the timeline.  The counters were encoded
+		// The completion event is the timeline.  The counters were encoded
 		// before the open commit, so that commit's value covers them, and the event
 		// proves it without waiting for a feedback delivery.
 		return entry.end_value && m_recorder && m_recorder->signaled_value() >= entry.end_value;
@@ -365,22 +365,22 @@ namespace mtl
 		if (!entry->owned)
 		{
 			// The query had draws but the pool gave it no counter.  Report zero, as
-			// VK and GL do; -1 would run a block the guest expects to skip (Q6).
+			// VK and GL do; -1 would run a block the guest expects to skip.
 			query->result = 0;
 			return;
 		}
 
-		// A forced read bypasses check_occlusion_query_status (RSXZCULL.cpp:616-620),
+		// A forced read bypasses check_occlusion_query_status,
 		// so the read itself must make the value final.  The flush commits the open
 		// command buffer and waits for its feedback with a bound; it is the same
-		// primitive the texture readback uses (Q1).
+		// primitive the texture readback uses.
 		if (entry->counted && !query_ready(*entry) && m_recorder)
 		{
 			m_recorder->flush_for_readback();
 
 			if (!query_ready(*entry))
 			{
-				// C-19: a partial count is worse than a wait.  The guest consumes the
+				// A partial count is worse than a wait.  The guest consumes the
 				// value to decide whether to run a whole block, so an unfinished
 				// counter can drop visible work.  Wait for the timeline the counter is
 				// gated on, exactly as a texture read-back does; the wait is bounded
@@ -453,7 +453,7 @@ namespace mtl
 
 		// The gate has not passed.  Defer the free until the timeline reaches the
 		// commit that can still write or read the counter, so a reuse cannot
-		// corrupt either use (A-3, C-4).
+		// corrupt either use.
 		deferred_release pending;
 		pending.index = entry.index;
 		pending.value = gate;
@@ -467,7 +467,7 @@ namespace mtl
 
 		entry.last_predicate_value = 0;
 
-		// G-20: the deferred list is sized for every counter, and a release only
+		// The deferred list is sized for every counter, and a release only
 		// queues a counter that is not already deferred, so the push must fit.
 		ensure(m_deferred_count < counter_capacity);
 		m_deferred[m_deferred_count++] = pending;

@@ -54,7 +54,7 @@ namespace mtl
 			// TODO(excise): level 2; an unsupported surface format reached the lookup.
 			MTL_PROBE_LATCH(2, "surface/unknown format");
 
-			// G-22: the bounded log cannot say how often a release run substitutes
+			// The bounded log cannot say how often a release run substitutes
 			// BGRA8, so every miss is counted.
 			stats::get().unknown_surface_formats.fetch_add(1, std::memory_order_relaxed);
 
@@ -126,8 +126,8 @@ namespace mtl
 
 	// The surface analogue of get_texture_component_layout.  The two agree wherever
 	// the same guest format uses the same host format, because the host format
-	// already carries the guest channels in the guest bit order (GLTexture.cpp
-	// get_swizzle_remap).  Only the single-channel, two-channel and float-replicating
+	// already carries the guest channels in the guest bit order.  Only the
+	// single-channel, two-channel and float-replicating
 	// formats need a map, and the X-byte variants state their alpha.
 	std::array<MTL::TextureSwizzle, 4> get_surface_component_layout(rsx::surface_color_format format)
 	{
@@ -203,7 +203,7 @@ namespace mtl
 			return MTL::PixelFormat::PixelFormatDepth16Unorm;
 		case rsx::surface_depth_format2::z16_float:
 			// A unorm target cannot hold the float range, so the float variant uses
-			// a float target (VKFormats.cpp:15-16; GLRenderTargets.cpp:78-79).
+			// a float target.
 			return MTL::PixelFormat::PixelFormatDepth32Float;
 		case rsx::surface_depth_format2::z24s8_uint:
 		case rsx::surface_depth_format2::z24s8_float:
@@ -270,7 +270,7 @@ namespace mtl
 		case MTL::PixelFormat::PixelFormatRG8Snorm:
 		case MTL::PixelFormat::PixelFormatDepth32Float:
 			// The backend uses Depth32Float only for the guest z16_float pack, whose
-			// guest texel is two bytes (N9).
+			// guest texel is two bytes.
 			return 2;
 		case MTL::PixelFormat::PixelFormatRGBA8Unorm:
 		case MTL::PixelFormat::PixelFormatBGRA8Unorm:
@@ -283,7 +283,7 @@ namespace mtl
 		case MTL::PixelFormat::PixelFormatRGBA16Float:
 			return 8;
 		case MTL::PixelFormat::PixelFormatDepth32Float_Stencil8:
-			// A guest z24s8 is four bytes; the stencil is a separate plane (T6).
+			// A guest z24s8 is four bytes; the stencil is a separate plane.
 			return 4;
 		case MTL::PixelFormat::PixelFormatRGBA32Float:
 			return 16;
@@ -301,8 +301,8 @@ namespace mtl
 
 		// `get_texel_size` reports the guest texel for Depth32Float, which is two
 		// bytes because the backend only uses the format for the z16_float pack
-		// (N9).  This helper is about real host bytes, so the depth image is four
-		// (R3-23).
+		// This helper is about real host bytes, so the depth image is four
+		// 
 		if (format == MTL::PixelFormat::PixelFormatDepth32Float)
 		{
 			return 4;
@@ -330,7 +330,7 @@ namespace mtl
 		// The guest is big-endian.  A 2-byte surface is one 16-bit word, an
 		// 8-byte surface is four 16-bit channels and a 16-byte surface is four
 		// 32-bit channels, so the word that must be exchanged follows the
-		// channel width rather than the texel width (T2).
+		// channel width rather than the texel width.
 		switch (bpp)
 		{
 		case 1:
@@ -401,7 +401,7 @@ namespace mtl
 			{
 				// The word is read in the order the caller's source holds it: the
 				// guest window is big-endian, an uploader staging buffer is native
-				// (N1).
+				// 
 				const u32 word = src_bpp == 4
 					? (order == source_order::guest_big_endian
 						? static_cast<u32>(read_from_ptr_unsafe<be_t<u32>>(src_row, x * 4))
@@ -430,7 +430,7 @@ namespace mtl
 				// Only the z24s8 packs carry a stencil byte, and both store it in the
 				// low byte of the 32-bit word (the float form keeps it in the low
 				// mantissa bits, which is the same byte).  The word order follows the
-				// caller's source (N1).
+				// caller's source.
 				const u32 word = src_bpp != 4 ? 0u
 					: (order == source_order::guest_big_endian
 						? static_cast<u32>(read_from_ptr_unsafe<be_t<u32>>(src_row, x * 4))
@@ -563,7 +563,7 @@ namespace mtl
 			// Every packed host layout carries the guest word unchanged.  Metal
 			// names the fields from the least significant one, so the bits are the
 			// guest bits; only the channel naming differs, and the sampler swizzle
-			// applies that (F-3).
+			// applies that.
 			return value;
 		case packed_word_layout::none:
 		default:
@@ -657,7 +657,7 @@ namespace mtl
 
 		typeless_shuffle inverse_packed_shuffle(packed_word_layout layout)
 		{
-			// Every packed host layout carries the guest word unchanged (F-3).
+			// Every packed host layout carries the guest word unchanged.
 			(void)layout;
 			return typeless_shuffle::none;
 		}
@@ -796,7 +796,7 @@ namespace mtl
 		// Modes 0 and 1 pack the 24-bit depth and 8-bit stencil into one 32-bit
 		// guest word, so a plain group-4 colour side (BGRA8, RGBA8, R32F) already
 		// holds exactly the words the kernel writes: nothing to shuffle.  Refusing
-		// it broke the classic depth-as-ARGB8 alias (R3-6).  Modes 2 and 3 pack a
+		// it broke the classic depth-as-ARGB8 alias.  Modes 2 and 3 pack a
 		// 16-bit word, which only a plain two-byte format carries unchanged.
 		op = typeless_shuffle::none;
 		return layout.group == (mode <= 1 ? 4u : 2u);
@@ -819,7 +819,7 @@ namespace mtl
 
 			// A four-byte colour texel holds the kernel's 32-bit guest word
 			// unchanged.  BGRA8, RGBA8 and R32F are byte-identical, and RG16Unorm
-			// names its low 16-bit half first exactly as the guest does (M-5).
+			// names its low 16-bit half first exactly as the guest does.
 			if (texel == 4 && (layout.group == 4 || layout.group == 2))
 			{
 				return true;
@@ -903,8 +903,7 @@ namespace mtl
 	void encode_r6g5b5_plane(void* dst, const void* src, u32 width, u32 height, u32 dst_pitch)
 	{
 		// TODO(excise): level 2; a host BGRA8 texture plane encoded back into the guest
-		// r6g5b5 pack.  This is the R6G5B5 texture read-back path (TX20; the packed16
-		// counterpart is encode_packed16_plane above).
+		// r6g5b5 pack.  This is the R6G5B5 texture read-back path.
 		MTL_PROBE_LATCH(2, "texture/r6g5b5 plane encode");
 
 		const u8* src_row = static_cast<const u8*>(src);
@@ -919,9 +918,9 @@ namespace mtl
 				const u32 g8 = (texel >> 8) & 0xff;
 				const u32 r8 = (texel >> 16) & 0xff;
 
-				// The inverse of the upload expand (TextureUtils.cpp convert_rgb655_to_bgra8,
-				// which computes r8 as ((r6 * 259) + 33) >> 6 and g8/b8 as ((v * 527) + 23) >> 6):
-				// the multiplies have no exact inverse, so each channel keeps only its high
+				// The inverse of the upload expand, which computes r8 as
+				// ((r6 * 259) + 33) >> 6 and g8/b8 as ((v * 527) + 23) >> 6: the
+				// multiplies have no exact inverse, so each channel keeps only its high
 				// bits, the VK-accepted lossy round trip, the same trade the raw pack hosts
 				// take on the upload leg.  a8 is ignored; guest r6g5b5 carries no alpha.
 				const u16 guest = static_cast<u16>((((r8 & 0xfc) >> 2) << 10) |
@@ -951,7 +950,7 @@ namespace mtl
 			// TODO(excise): level 2; an unsupported texture format reached the lookup.
 			MTL_PROBE_LATCH(2, "texture/unknown format");
 
-			// G-22: see report_unknown_surface_format.
+			// See report_unknown_surface_format.
 			stats::get().unknown_texture_formats.fetch_add(1, std::memory_order_relaxed);
 
 			static std::mutex guard;
@@ -995,11 +994,11 @@ namespace mtl
 		case CELL_GCM_TEXTURE_D8R8G8B8:
 			return MTL::PixelFormat::PixelFormatBGRA8Unorm;
 #if !defined(__APPLE__) || !defined(ARCH_X64)
-		// The uploader keeps a packed format packed (TextureUtils.cpp), so the
+		// The uploader keeps a packed format packed, so the
 		// host texture holds the guest bits unchanged.  Vulkan shows the guest bit
 		// order directly: it uses R5G6B5, R5G5B5A1, A1R5G5B5 and R4G4B4A4 on this
-		// target (VKFormats.cpp:200-205).  Metal names a packed format from the
-		// least significant field (F-3), so B5G6R5, BGR5A1 and A1BGR5 carry the
+		// target.  Metal names a packed format from the
+		// least significant field, so B5G6R5, BGR5A1 and A1BGR5 carry the
 		// guest bits unchanged and the component layout is the identity; ABGR4 is
 		// the one host format whose fields sit one place off, and
 		// get_texture_component_layout rotates the read back to the guest channels.
@@ -1021,11 +1020,11 @@ namespace mtl
 		case CELL_GCM_TEXTURE_R5G5B5A1:
 		case CELL_GCM_TEXTURE_D1R5G5B5:
 			// The Intel uploader expands every packed colour format to BGRA8
-			// (TextureUtils.cpp).
+			//.
 			return MTL::PixelFormat::PixelFormatBGRA8Unorm;
 #endif
 		// Six bits of red have no packed Metal host, so every Apple target expands
-		// the upload to BGRA8 (TextureUtils.cpp); other targets keep the raw packed path.
+		// the upload to BGRA8; other targets keep the raw packed path.
 		case CELL_GCM_TEXTURE_R6G5B5:
 #if defined(__APPLE__)
 			return MTL::PixelFormat::PixelFormatBGRA8Unorm;
@@ -1089,7 +1088,7 @@ namespace mtl
 #if !defined(__APPLE__) || !defined(ARCH_X64)
 		// The precision-5 formats.  Metal names a packed format from the least
 		// significant field, so B5G6R5Unorm, BGR5A1Unorm and A1BGR5Unorm hold the
-		// guest word in the guest channel order: the read is the identity (F-3).
+		// guest word in the guest channel order: the read is the identity.
 		// R5G6B5 and D1R5G5B5 have no alpha field the guest reads, so alpha is
 		// forced opaque.
 		case CELL_GCM_TEXTURE_R5G6B5:

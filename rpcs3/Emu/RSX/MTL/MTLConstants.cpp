@@ -19,7 +19,7 @@ namespace mtl
 	{
 		// A texture-buffer view over a whole ring, so a draw's data is a starting
 		// offset in attrib_data rather than a new view.  R8Uint makes one texel one
-		// byte, which is what the shared GLSL's byte addressing needs (HLD-05 §3.5).
+		// byte, which is what the shared GLSL's byte addressing needs.
 		MTL::Texture* make_stream_view(MTL::Buffer* buffer, u64 length)
 		{
 			MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::textureBufferDescriptor(
@@ -123,7 +123,7 @@ namespace mtl
 		{
 			// A new buffer needs a new view.  The retired pair is still referenced
 			// by the draws already encoded this frame, so both releases are
-			// deferred (HLD-02 I7).  A single allocation can exceed the working-set
+			// deferred.  A single allocation can exceed the working-set
 			// capacity; the replacement must hold it, or the copy runs past the
 			// buffer end.
 			MTL::Buffer* next = m_resources->new_buffer(reservation.capacity, MTL::StorageModeShared);
@@ -145,7 +145,7 @@ namespace mtl
 			m_view = next_view;
 			m_capacity = reservation.capacity;
 
-			// C-3: the vertex cache stores ring offsets, and every offset into the
+			// The vertex cache stores ring offsets, and every offset into the
 			// replaced buffer is meaningless in the new one.  The generation is what
 			// purges it; without this bump a grow mid-frame handed the draw stale
 			// offsets into the reallocated ring.
@@ -218,7 +218,7 @@ namespace mtl
 			m_retired.push_back(m_buffer);
 			m_buffer = next;
 			m_capacity = reservation.capacity;
-			// A-7: a cached offset names the buffer it was staged into.  The
+			// A cached offset names the buffer it was staged into.  The
 			// generation lets the draw path discard a cache the growth split.
 			++m_generation;
 		}
@@ -231,7 +231,7 @@ namespace mtl
 	void constants_heap::init(resource_manager& resources, u32 frame_count)
 	{
 		// The heap sizes to the recorder's ring, because a slot's blocks are reused
-		// only after that slot's frame has completed (HLD-04 §3.2).
+		// only after that slot's frame has completed.
 		ensure(frame_count == frame_slot_count);
 
 		for (ring_set& set : m_sets)
@@ -247,7 +247,7 @@ namespace mtl
 			set.vertex_draw_params.init(resources, draw_capacity);
 			set.fragment_constants.init(resources, constant_capacity);
 			// One change is one 468-vec4 file, so the ring holds the changes, not
-			// the vec4 (MTLConstants.h:256).
+			// the vec4.
 			set.transform_constants.init(resources, transform_capacity * vertex_constant_count);
 			set.instancing_constants.init(resources, constant_capacity);
 			set.instancing_lookup.init(resources, constant_capacity);
@@ -500,7 +500,7 @@ namespace mtl
 					p.fs_stipple_pattern_offset);
 
 				// Bit 30 of the descriptor is the volatile flag, so the pair names
-				// the stream and the offset inside it (RSXDrawCommands.cpp:352-360).
+				// the stream and the offset inside it.
 				for (u32 unit = 0; unit < 16; ++unit)
 				{
 					if (p.attrib_data[unit][0] || p.attrib_data[unit][1])

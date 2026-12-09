@@ -1,5 +1,5 @@
-// R8: the diagnostics counters shared by the draw path (MTLGSRender.cpp) and
-// the present path (MTLPresentFrame.cpp).  They are inline variables, so both
+// The diagnostics counters shared by the draw path and
+// the present path.  They are inline variables, so both
 // units see one definition and a capture window started in one is named the
 // same in the other.  They are diagnostics only: a build without them compiles
 // the use sites out, and the draw path never branches on them.
@@ -30,8 +30,8 @@ namespace mtl
 	inline std::atomic<u32> diagnostic_watchdog_slot{0};
 	inline std::atomic<u32> diagnostic_watchdog_draw{0};
 
-	// The dump helper moved to MTLFrameCapture.h with the rest of the capture
-	// readback, so this header carries state only.
+	// The dump helper lives with the capture readback, so this header carries
+	// state only.
 }
 
 #endif // RSX_ENABLE_METAL4

@@ -6,7 +6,7 @@
 
 /**
 * This class is used to translate RSX Vertex program to GLSL/HLSL code
-* Backend with text based shader can subclass this class and implement :
+* Backend with text based shader can subclass this class and implement:
 * - virtual std::string getFloatTypeName(usz elementCount) = 0;
 * - virtual std::string getFunction(enum class FUNCTION) = 0;
 * - virtual std::string compareFunction(enum class COMPARE, const std::string &, const std::string &) = 0;
@@ -133,7 +133,7 @@ public:
 	struct
 	{
 		// Configuration properties (in)
-		// ST-7: bound the generated branch loop so garbage ucode or a guest branch
+		// Bound the generated branch loop so garbage ucode or a guest branch
 		// cycle cannot hang the GPU.  Off for the backends that keep upstream's
 		// unbounded form.
 		bool bounded_branch_loop = false;

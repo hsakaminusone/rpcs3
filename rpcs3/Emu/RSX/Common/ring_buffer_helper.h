@@ -6,11 +6,11 @@
 namespace rsx
 {
 	/**
-	 * Ring buffer memory helper :
+	 * Ring buffer memory helper:
 	 * There are 2 "pointers" (offset inside a memory buffer to be provided by class derivative)
 	 * PUT pointer "points" to the start of allocatable space.
 	 * GET pointer "points" to the start of memory in use by the GPU.
-	 * Space between GET and PUT is used by the GPU ; this structure check that this memory is not overwritten.
+	 * Space between GET and PUT is used by the GPU; this structure check that this memory is not overwritten.
 	 * User has to update the GET pointer when synchronisation happens.
 	 */
 	class data_heap
@@ -36,11 +36,11 @@ namespace rsx
 				return false;
 			}
 
-			// ..]....[..get..
+			//..]....[..get..
 			if (aligned_put_pos < m_get_pos)
 				return false;
 
-			// ..get..]...[...
+			//..get..]...[...
 			// Actually all resources extending beyond heap space starts at 0
 			if (aligned_alloc_size > m_get_pos)
 				return false;
@@ -170,7 +170,7 @@ namespace rsx
 		}
 
 		// Bulk static allocator. Allows to allocate one large block and subdivide
-		// [ 0, 1, 2, 3 ] <pad> [ 4, 5, 6, 7 ] ...
+		// [ 0, 1, 2, 3 ] <pad> [ 4, 5, 6, 7 ]...
 		template <usz Alignment, usz ElementSize = Alignment>
 		struct bulk_allocator
 		{

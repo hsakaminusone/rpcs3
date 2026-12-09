@@ -52,7 +52,7 @@ namespace mtl
 		depth_stencil_state state;
 
 		// SET_DEPTH_TEST_ENABLE has no Metal counterpart: a disabled test becomes
-		// compare Always and stops the depth write (CONFLICTS.md C2).  The decoded
+		// compare Always and stops the depth write.  The decoded
 		// function is only valid while the test is enabled.
 		if (decoded.depth_test_enabled)
 		{
@@ -71,7 +71,7 @@ namespace mtl
 			front.write_mask = decoded.front.write_mask;
 
 			// Metal always carries both faces; a disabled two-sided test mirrors the
-			// front (LLD-depth-rop §2.3).  The decoded back face is only valid for a
+			// front.  The decoded back face is only valid for a
 			// two-sided test.
 			if (decoded.two_sided_stencil_test_enabled)
 			{
@@ -95,7 +95,7 @@ namespace mtl
 	stencil_references capture_stencil_references(const rsx::depth_stencil_state& decoded)
 	{
 		// A single-sided RSX draw applies the front reference to both faces
-		// (GLDraw.cpp:148-156; VKGSRender.cpp:351-355).
+		//
 		const u8 front = decoded.front.func_ref;
 		const u8 back = decoded.two_sided_stencil_test_enabled
 			? decoded.back.func_ref
@@ -109,7 +109,7 @@ namespace mtl
 		if (!decoded.depth_bounds_test_enabled)
 		{
 			// The disabled bounds are an open range, which on Metal is [0,1]: the VK
-			// form (`VKDraw.cpp:251-256`) collapses into the clamp below.  The decoded
+			// form collapses into the clamp below.  The decoded
 			// min/max are stale in this case and must not be read.
 			return {};
 		}
@@ -152,10 +152,10 @@ namespace mtl
 
 	MTL::DepthClipMode capture_depth_clip_mode(const rsx::depth_stencil_state& decoded)
 	{
-		// SET_ZMIN_MAX_CONTROL carries clip (b0) and clamp (b4) independently
-		// (rsx_decode.h:634-647); Metal carries one bit.  Clip only when the RSX
+		// SET_ZMIN_MAX_CONTROL carries clip and clamp independently
+		// Metal carries one bit.  Clip only when the RSX
 		// clips and does not clamp, so the "both" and "neither" cases draw instead
-		// of discarding (LLD-depth-rop §3.3 leaves those two cases open).
+		// of discarding.
 		const bool clip = decoded.depth_clip_enabled && !decoded.depth_clamp_enabled;
 		return clip ? MTL::DepthClipModeClip : MTL::DepthClipModeClamp;
 	}

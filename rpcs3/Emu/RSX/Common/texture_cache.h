@@ -1131,7 +1131,7 @@ namespace rsx
 
 		//Invalidate range base implementation
 		template <typename ...Args>
-		// ST-4: the command buffer is a pointer because the deferred causes do not
+		// The command buffer is a pointer because the deferred causes do not
 		// encode at all.  A guest thread's fault must never reach an encoder, and a
 		// nullable parameter makes that a property of the code rather than of the
 		// caller's discipline.  The type is spelled out rather than named through
@@ -1660,7 +1660,7 @@ namespace rsx
 
 					if (!cached_src)
 					{
-						// G-2: the upload could not allocate; the caller reports the
+						// The upload could not allocate; the caller reports the
 						// failed transfer instead of dereferencing a nil section.
 						vram_texture = nullptr;
 						return;
@@ -1871,7 +1871,7 @@ namespace rsx
 			m_predictor.clear();
 		}
 
-		// PF-8: return whether anything was destroyed, so the caller invalidates the
+		// Return whether anything was destroyed, so the caller invalidates the
 		// sampler registers only when a bound image may have gone away.
 		virtual bool on_frame_end()
 		{
@@ -2168,7 +2168,7 @@ namespace rsx
 			return invalidate_range_impl_base(&cmd, range, cause, on_data_transfer_completed, std::forward<Args>(extras)...);
 		}
 
-		// ST-4: the guest-thread fault path.  A fault raised by a guest thread cannot
+		// The guest-thread fault path.  A fault raised by a guest thread cannot
 		// encode: the encoders belong to the RSX thread, and the flush is deferred to
 		// the request queue that thread drains.  This overload therefore takes no
 		// command buffer, so a guest fault can never open or split a pass.
@@ -3377,7 +3377,7 @@ namespace rsx
 
 			if (!uploaded)
 			{
-				// G-2: the backend could not allocate the image.  The shared cache
+				// The backend could not allocate the image.  The shared cache
 				// reports no view for this read instead of dereferencing a nil
 				// section.
 				return {};

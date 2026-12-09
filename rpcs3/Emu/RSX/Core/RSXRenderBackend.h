@@ -31,7 +31,7 @@ namespace rsx
 	// the commands the host dispatched. Both exist for one diagnostic: the
 	// desync capture shows a data word where a command header belongs, and the
 	// question is which command's argument block was mis-counted
-	// (RR7-FREEZE-FORENSICS.md §8.1, L52). The shared code gathers the data and
+	// The shared code gathers the data and
 	// hands it to the backend through on_fifo_desync, so the printing and the
 	// cost of the history belong to the backend, not to the FIFO path. Removing
 	// the diagnostic removes the struct, the history, the hook and every call
@@ -50,7 +50,7 @@ namespace rsx
 	// EXCISE-BEGIN dispatch-history-size
 	// The ring is 256 entries so that a capture can reach from the error back to
 	// the jump target: the error is a fixed distance after the target in three of
-	// the four captures (0x39c bytes, L58), and the commands in between are what
+	// the four captures, and the commands in between are what
 	// the host has to show.
 	static constexpr u32 dispatch_history_size = 256;
 	// EXCISE-END dispatch-history-size
@@ -113,7 +113,7 @@ namespace rsx
 		bool supports_framebufferless_rendering; // Can rasterize without any attachments bound (e.g for occlusion queries)
 		// The default member initializer is the default for a backend that does not
 		// know the flag: Vulkan and OpenGL have a native logic op, so only a backend
-		// without one sets it false (REVIEW-FINDINGS.md C1).
+		// without one sets it false.
 		bool supports_native_logic_op = true;    // Host has a logic-op state. Emulated in the ROP otherwise.
 	};
 

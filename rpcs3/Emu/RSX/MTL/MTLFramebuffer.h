@@ -11,15 +11,15 @@
 
 namespace mtl
 {
-	// The attachment set of the current RSX framebuffer (C1).  The store owns the
+	// The attachment set of the current RSX framebuffer.  The store owns the
 	// surfaces; this unit owns the pass that draws into them.  Metal has no
 	// framebuffer object, so the set *is* the pass descriptor, rebuilt for each pass
-	// (HLD-01 C3).
+	//
 	class framebuffer
 	{
 	public:
 		// Bind the surfaces the layout names and make them ready for drawing.  The
-		// store decides reuse, aliasing and allocation (HLD-02 §2.5).  An unchanged
+		// store decides reuse, aliasing and allocation.  An unchanged
 		// layout keeps the current set, so the walk runs once per framebuffer change
 		// and not once per draw.
 		void bind(command_recorder& cmd, surface_cache& cache, const rsx::framebuffer_layout& layout, const rsx::surface_scaling_config_t& scaling);
@@ -28,14 +28,14 @@ namespace mtl
 		// mask, or 0 for a load-only pass.  A set bit becomes a clear load action,
 		// which clears the whole attachment, so the caller asks
 		// surface_state::clear_covers_attachment() first and uses fill_pass when it
-		// does not (LLD-surface invariant 4).
+		// does not.
 		MTL4::RenderCommandEncoder* open_pass(command_recorder& cmd, u32 clear_mask, const surface_state& state);
 
 		// True when the bound set is byte-for-byte the one the open pass was built
 		// from, so the next draw can be encoded into the same pass.  The pass key is
 		// the descriptor's inputs, not the framebuffer layout alone: a surface swap,
 		// a resolve-target change, a sample-count change or a zcull buffer change
-		// all require a new descriptor (C1).
+		// all require a new descriptor.
 		bool can_absorb() const;
 
 		// Forget the open pass.  Called whenever the bound set is rebuilt.
@@ -45,7 +45,7 @@ namespace mtl
 
 		// The occlusion-query counter buffer.  Every pass carries it, because a
 		// counter must keep its value across the passes of one query
-		// (MTLZCULL.h).  The zcull backend owns the buffer and sets it once.
+		//.  The zcull backend owns the buffer and sets it once.
 		void set_visibility_buffer(MTL::Buffer* buffer) { m_visibility = buffer; }
 
 		// A guest framebuffer with no attachments still rasterises, so it needs a
@@ -53,7 +53,7 @@ namespace mtl
 		// it, while a depth-only pass builds and counts normally (probe cases A and
 		// C).  The scratch image below is that attachment; it holds no guest data.
 		// The scratch depth image is only an attachment when the bound set really
-		// has no guest attachment (R3-11).  The image outlives a reset so it can be
+		// has no guest attachment.  The image outlives a reset so it can be
 		// reused, but the flag is what says the current set asked for it.
 		bool valid() const { return m_color_count != 0 || m_depth != nullptr || (m_use_scratch && m_scratch_depth != nullptr); }
 		bool empty_pass() const { return m_color_count == 0 && m_depth == nullptr && m_use_scratch && m_scratch_depth != nullptr; }
@@ -76,7 +76,7 @@ namespace mtl
 			// The no-attachment pass has no surface depth image, so its pass identity
 			// carries the scratch one instead.
 			MTL::Texture* scratch_depth = nullptr;
-			// C-31: a depth/stencil-only pass carries a DontCare dummy colour
+			// A depth/stencil-only pass carries a DontCare dummy colour
 			// target, which is what makes Metal apply the shader's sample mask.
 			MTL::Texture* dummy_color = nullptr;
 			MTL::Buffer* visibility = nullptr;
@@ -95,7 +95,7 @@ namespace mtl
 		// its extent and sample count matter.
 		void ensure_scratch_depth(command_recorder& cmd, u8 samples);
 
-		// C-31 (KosmicKrisp WA7): Metal drops a fragment shader's [[sample_mask]]
+		// Metal drops a fragment shader's [[sample_mask]]
 		// write when the pass has no colour attachment, so a depth/stencil-only
 		// pass that relies on the guest sample mask silently loses its coverage.
 		// A memoryless colour target with DontCare load and store costs no memory

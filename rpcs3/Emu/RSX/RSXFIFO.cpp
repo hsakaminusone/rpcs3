@@ -148,7 +148,7 @@ namespace rsx
 					 }
 				}
 
-				// C-35: `put` can sit behind the cache base after the ring wraps.
+				// `put` can sit behind the cache base after the ring wraps.
 				// The guest publishes the jump that closes the previous lap at
 				// `put`, so the bytes between the base and that jump are still
 				// valid even though the live PUT has moved to the next lap: the

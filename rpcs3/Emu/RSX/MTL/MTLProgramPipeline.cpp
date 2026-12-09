@@ -100,7 +100,7 @@ namespace mtl
 		MTL_NOTE(5, "%s", list);
 
 		// TODO(excise): level 5; the argument-table index each MSL buffer is
-		// declared at.  The backend binds `fc` at slot 2 (MTLArgumentBinds.h); a
+		// declared at.  The backend binds `fc` at slot 2; a
 		// compiled shader that declares the constant file somewhere else would
 		// read a different buffer, which is exactly the Metal-only fault this run
 		// has to be able to see.
@@ -180,7 +180,7 @@ namespace mtl
 
 	// The user-facing "Log shader programs" setting.  Vulkan and OpenGL write the
 	// generated source beside the cache, and the two shader stages share the naming
-	// there (VKVertexProgram.cpp:532, VKFragmentProgram.cpp:647).  Metal has one
+	// there.  Metal has one
 	// extra hop, so the GLSL the decompiler produced and the MSL it became are both
 	// written; the pair is what makes a translation defect reproducible.
 	void write_program_log(const char* stage, u32 id, const std::string& glsl, const std::string& msl)
@@ -196,7 +196,7 @@ namespace mtl
 	}
 
 	// The RSX ucode -> GLSL hop.  The decompiler subclasses hold the GLSL dialect;
-	// the SPIR-V, MSL and library hops stay in this unit (HLD-05 §2.1).
+	// the SPIR-V, MSL and library hops stay in this unit.
 	std::string decompile_vertex_program(const RSXVertexProgram& program, std::vector<u16>& constant_ids, bool& has_indexed_constants)
 	{
 		return decompile_vertex_glsl(program, &constant_ids, &has_indexed_constants);
@@ -224,7 +224,7 @@ namespace mtl
 
 		// A soft failure is one a retry can clear: a driver hiccup, a transient
 		// archive miss or a resource limit.  A deterministic MSL syntax or
-		// validation error cannot, so it latches at once (C27).
+		// validation error cannot, so it latches at once.
 		//
 		// The old test treated any "error: " fragment as hard, but every real
 		// compiler diagnostic carries that prefix, so genuine transient failures
@@ -297,7 +297,7 @@ namespace mtl
 		// A live compile owns the library and the task.  The idle path must have
 		// drained it; on the timeout path the cache is deliberately leaked.  A
 		// handler that outlived its program reaches this with the state settled,
-		// which is why the slot, not the program, holds the objects (C28).
+		// which is why the slot, not the program, holds the objects.
 		if (m_library_state.load(std::memory_order_acquire) != library_state::compiling)
 		{
 			if (m_library)
@@ -370,7 +370,7 @@ namespace mtl
 	{
 		// A soft link failure must not latch the library forever: the next attempt
 		// has to resubmit the compile instead of reading `failed` and returning
-		// immediately (C27).  A library that is ready or in flight is untouched.
+		// immediately.  A library that is ready or in flight is untouched.
 		std::lock_guard lock(m_mutex);
 		if (m_library_state.load(std::memory_order_acquire) != library_state::failed)
 		{
@@ -432,7 +432,7 @@ namespace mtl
 
 	shader_program::~shader_program()
 	{
-		// M-19: the cache owns programs by value, so a job cannot keep one alive.
+		// The cache owns programs by value, so a job cannot keep one alive.
 		// This assertion is the contract: no eviction or cache teardown may run
 		// while a compile job still names the program.
 		ensure(m_job_refs.load(std::memory_order_acquire) == 0);
@@ -452,7 +452,7 @@ namespace mtl
 
 		// The slot is replaced rather than mutated.  A handler still in flight
 		// holds the old slot through its own shared_ptr, so its delivery lands in
-		// memory that outlives this assignment (C28), and the old slot releases
+		// memory that outlives this assignment, and the old slot releases
 		// the library it receives.
 		spv = std::move(other.spv);
 		msl = std::move(other.msl);
@@ -631,14 +631,14 @@ namespace mtl
 
 	pipeline_jobs::pipeline_jobs()
 	{
-		// One worker until the device reports its concurrency (C30).  The on_init
+		// One worker until the device reports its concurrency.  The on_init
 		// path calls set_worker_count() with the device's recommendation.
 		m_link_workers.emplace_back([this] { link_worker_main(); });
 	}
 
 	void pipeline_jobs::set_worker_count(u32 count)
 	{
-		// The compiler is concurrency-safe on macOS 27 (C26/C30).  The pool is
+		// The compiler is concurrency-safe on macOS 27.  The pool is
 		// sized by the device's maximumConcurrentCompilationTaskCount(), or by the
 		// user's Shader Compiler Threads setting when it is non-zero.  Shrinking is
 		// not implemented: the pool is started once per session and its threads
@@ -658,7 +658,7 @@ namespace mtl
 			m_link_workers.emplace_back([this] { link_worker_main(); });
 		}
 
-		// R4: the concurrency assumption is worth one line per session.  A device
+		// The concurrency assumption is worth one line per session.  A device
 		// that recommends fewer tasks than the pool has threads means the pool is
 		// not the limiter; a pool that never grew past one says the device
 		// recommendation was missing.
@@ -704,7 +704,7 @@ namespace mtl
 			}
 
 #ifdef __APPLE__
-			// PF-9: a draw is waiting for this link, so run it at user-initiated
+			// A draw is waiting for this link, so run it at user-initiated
 			// while work is outstanding; the idle pool returns to utility.
 			pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
@@ -736,7 +736,7 @@ namespace mtl
 			std::lock_guard lock(m_link_mutex);
 			if (m_link_workers.empty())
 			{
-				// N52: no worker is left, so a previous timing-out shutdown no
+				// No worker is left, so a previous timing-out shutdown no
 				// longer blocks a later renderer start.
 				g_abandoned_worker.store(false, std::memory_order_release);
 				return;
@@ -758,7 +758,7 @@ namespace mtl
 
 		m_link_workers.clear();
 
-		// N52: the worker has exited, so it no longer holds the compiler that
+		// The worker has exited, so it no longer holds the compiler that
 		// made the abandoned flag necessary.  Without this the flag outlived the
 		// condition it described and every later renderer restart died.
 		g_abandoned_worker.store(false, std::memory_order_release);
@@ -838,7 +838,7 @@ namespace mtl
 	{
 		// The completion handler holds the slot, not the program, so a program the
 		// cache drops while the compile runs cannot leave the handler with a
-		// dangling pointer (C28).
+		// dangling pointer.
 		const std::shared_ptr<library_slot> slot = program.library_control();
 
 		if (!slot || slot->state() != library_state::absent)
@@ -973,7 +973,7 @@ namespace mtl
 			{
 				state->release();
 
-				// P-10: publish the completed link through the ready queue.  advance()
+				// Publish the completed link through the ready queue.  advance()
 				// does not have to walk the in-flight set to discover it.
 				std::lock_guard lock(m_mutex);
 				if (!m_shutting_down && !m_abandoned)
@@ -1009,7 +1009,7 @@ namespace mtl
 
 	void pipeline_jobs::advance()
 	{
-		// P-6: the registry is empty on almost every clause, so do not take the
+		// The registry is empty on almost every clause, so do not take the
 		// mutex just to discover that.  The counter is only a hint; the locked
 		// empty check below is still the authority.
 		if (m_attention.load(std::memory_order_acquire) == 0)
@@ -1021,7 +1021,7 @@ namespace mtl
 		{
 			std::lock_guard lock(m_mutex);
 
-			// P-10: completed jobs first.  They are still in m_jobs for ownership,
+			// Completed jobs first.  They are still in m_jobs for ownership,
 			// but the walk below skips their phase; the erase after publication
 			// removes them.
 			if (!m_ready.empty())
@@ -1093,11 +1093,11 @@ namespace mtl
 						work->vertex->library_compilation_state() != library_state::compiling &&
 						work->fragment->library_compilation_state() != library_state::compiling;
 
-					// M-6: the link stage cannot reliably tell a transient driver
+					// The link stage cannot reliably tell a transient driver
 					// failure from a deterministic descriptor error, because both
 					// arrive as a non-empty diagnostic and a real compiler message
 					// carries no transient marker.  Classifying on the text therefore
-					// latched soft failures on the first pass (C27).  The bounded
+					// latched soft failures on the first pass.  The bounded
 					// retry is the classifier: every link failure is retried until
 					// the budget is spent, so a soft failure recovers and a genuinely
 					// deterministic error costs three bounded attempts instead of a
@@ -1119,10 +1119,10 @@ namespace mtl
 					}
 					else if (work->attempts >= 3 && libraries_done)
 					{
-						// M-6: only an exhausted retry budget is a publishable
+						// Only an exhausted retry budget is a publishable
 						// failure.  A failure before its backoff has elapsed stays in
 						// link_failed and is retried when retry_at arrives; publishing
-						// it here is what latched C27 forever.
+						// it here is what latched the failure forever.
 						// Keep the job in the registry so teardown cannot destroy the
 						// program under a live completion handler.
 						publish.push_back(work);
@@ -1163,7 +1163,7 @@ namespace mtl
 					m_failures[work->id] = 1;
 				}
 
-				// R7: a latched pipeline is geometry that never appears; the overlay
+				// A latched pipeline is geometry that never appears; the overlay
 				// prints this count next to the interpreter refusals.
 				stats::get().latched_failures.fetch_add(1, std::memory_order_relaxed);
 
@@ -1298,7 +1298,7 @@ namespace mtl
 		}
 		// The link worker was not stopped, so it still holds this device's compiler
 		// and program addresses.  A later init must not create a second compiler
-		// beside it (L6).
+		// beside it.
 		g_abandoned_worker.store(true, std::memory_order_release);
 		rsx_log.error("Metal: %u shader jobs did not finish before teardown; the device is left alive", remaining);
 		return false;
@@ -1355,7 +1355,7 @@ namespace mtl
 		data.constant_ids.clear();
 		data.has_indexed_constants = false;
 
-		// Vulkan-rule GLSL: glslang needs it to reach SPIR-V (HLD-05 §2.3).
+		// Vulkan-rule GLSL: glslang needs it to reach SPIR-V.
 		std::string glsl = decompile_vertex_program(program, data.constant_ids, data.has_indexed_constants);
 		if (glsl.empty())
 		{
@@ -1497,7 +1497,7 @@ namespace mtl
 		}
 
 		// Mask each write mask by the fragment program's live colour outputs (the
-		// VKTraits intent, VKProgramBuffer.h:34-41).
+		// VKTraits intent, -41).
 		const u32 attachment_count = static_cast<u32>(properties.write_mask.size());
 
 		// EXCISE-BEGIN pipeline-validate-trace
@@ -1546,7 +1546,7 @@ namespace mtl
 		if (!compile_async || !extra.jobs)
 		{
 			// The device maximizes concurrent compilation, so a synchronous build
-			// may run beside the link worker's compiler call (C26/C30).  The link
+			// may run beside the link worker's compiler call.  The link
 			// worker's queue serializes only its own calls; the interpreter's
 			// links go through that queue as well.
 			return build_pipeline_sync(vertex, fragment, properties, std::move(callback), extra);
@@ -1590,7 +1590,7 @@ namespace mtl
 		// no autorelease pool.
 		NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
 
-		// The library is per program id and is created once (HLD-05 §3.6).
+		// The library is per program id and is created once.
 		if (!vertex.ensure_library(extra.compiler) || !fragment.ensure_library(extra.compiler))
 		{
 			rsx_log.error("Metal: shader library creation failed");
@@ -1610,7 +1610,7 @@ namespace mtl
 		descriptor->setVertexFunctionDescriptor(vertex_function);
 		descriptor->setFragmentFunctionDescriptor(fragment_function);
 
-		// The landed state applier fills the PSO-relevant subset (MTLPipeline.h).
+		// The landed state applier fills the PSO-relevant subset.
 		apply_pipeline_properties(descriptor, properties);
 
 		NS::Error* error = nullptr;

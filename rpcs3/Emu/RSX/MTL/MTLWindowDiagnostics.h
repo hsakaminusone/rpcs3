@@ -1,5 +1,5 @@
 // The diagnostic state a capture window shares between the draw path and the
-// frame lifecycle.  The draw path (MTLDraw.cpp) fills these counters and
+// frame lifecycle.  The draw path fills these counters and
 // budgets; the flip, the capture arming and the frame open/close read or reset
 // them.  The two halves are separate translation units, and neither owns the
 // other, so the state has one inline definition here instead of a copy in each.
@@ -20,7 +20,7 @@
 namespace mtl
 {
 
-	// The capture window the draw path measures into lives in MTLCapture.cpp;
+	// The capture window the draw path measures into lives in the capture unit;
 	// this is its accessor, not a copy, so the draw path and the flip agree on
 	// whether a window is open.
 	inline bool diagnostic_capture_active()
@@ -30,7 +30,7 @@ namespace mtl
 
 	// TODO(excise): level 5; the sampled host images of one capture frame are
 	// dumped once each.  The key is the host image itself, not the guest
-	// address: one guest address names several host images at once (L172), and
+	// address: one guest address names several host images at once, and
 	// an address-only dedupe kept the first of them and silently dropped the
 	// rest, which is why the present-chain input image of 0x50110000 1280x720
 	// was never dumped.  The budget is per window and per frame, like the
@@ -111,14 +111,14 @@ namespace mtl
 	// and world-draw counts per target.  A world that keys to a different target
 	// or format than the lit geometry is a per-target defect, and this tally is
 	// the frame-level form of the per-draw `world draw` line.  The table lives in
-	// MTLCapture.cpp: the flip resets it, the prepare half counts draws in it and
+	// capture unit: the flip resets it, the prepare half counts draws in it and
 	// the emit half adds the world draws, so it is shared state, not a copy.
 	using diagnostic_target_tally = mtl::capture::target_tally;
 	inline mtl::capture::frame_target_table& diagnostic_frame_targets = mtl::capture::frame_targets();
 	inline u32& diagnostic_frame_target_count = mtl::capture::frame_target_count();
 
 	// TODO(excise): level 5; the feedback witness.  The tally and the binding
-	// table live in MTLCapture.cpp, because the flip resets them and the draw
+	// table live in the capture unit, because the flip resets them and the draw
 	// path fills them.  These are its accessors, not copies: every use site
 	// keeps its name and writes the one table.
 	inline mtl::capture::feedback_binding_table& diagnostic_feedback_bindings = mtl::capture::feedback_bindings();
@@ -126,8 +126,8 @@ namespace mtl
 
 	// The frame lifecycle calls into the draw unit, which owns the window
 	// budgets and the census they feed.  `mtl::capture::reset_window_budgets`
-	// is declared in MTLCapture.h and defined in MTLDraw.cpp, next to the
-	// budgets it clears: the window is armed in the flip, so the arming reaches
+	// is defined next to the budgets it clears in the draw unit: the window is
+	// armed in the flip, so the arming reaches
 	// them through that one entry rather than a second copy of a counter.
 	void diagnostic_frame_opened();
 	void diagnostic_reset_frame_state();

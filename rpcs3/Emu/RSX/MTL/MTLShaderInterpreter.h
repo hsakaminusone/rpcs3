@@ -30,7 +30,7 @@ namespace mtl
 	class pipeline_jobs;
 
 	// The compact sampler layout of one interpreter fragment shader
-	// (LLD-shader-interpreter.md §6).  MSL caps a stage at 16 sampler indices,
+	// MSL caps a stage at 16 sampler indices,
 	// while the RSX names units by index 0..15 and mixes dimensions freely.  The
 	// layout keeps the four dimension arrays only when they are referenced and
 	// packs them into one contiguous 0..15 sampler range: the array of type t
@@ -40,7 +40,7 @@ namespace mtl
 	// A program that references exactly one dimension takes the fast path: its
 	// shader declares one 16-element array and indexes it by the RSX unit
 	// directly, so the key does not depend on the referenced mask or the
-	// dimensions and the four prebuilt variants are reused (R19).
+	// dimensions and the four prebuilt variants are reused.
 	struct interpreter_texture_mapping
 	{
 		static constexpr u8 no_single_type = 0xff;
@@ -75,12 +75,13 @@ namespace mtl
 
 	// What the shader source is keyed by.  The options are the shared
 	// program_common::interpreter::compiler_option bits; output_count trims the
-	// ocol declarations (R7).
+	// ocol declarations.
 	// Metal-only fragment controls the shared body performs itself because the
-	// pipeline has no field for them (MTLFragmentProgram.cpp has the compiled
-	// path's copy of the same work).  They are not part of the shared compiler
-	// options because every option bit there is enumerated into variants by
-	// ShaderInterpreter.cpp; these are per-draw controls keyed beside the options.
+	// pipeline has no field for them (the compiled path carries a copy of the
+	// same work).  They are not part of the shared compiler options because
+	// every option bit there is enumerated into variants by the shared
+	// interpreter's variant builder; these are per-draw controls keyed beside
+	// the options.
 	enum interpreter_fragment_control : u32
 	{
 		interpreter_depth_bounds = (1u << 0),
@@ -127,9 +128,9 @@ namespace mtl
 
 	// The library state of one interpreter shader.  The prebuild submits the
 	// library on the asynchronous compiler at init, so an entry can be in flight
-	// before its first draw and that draw waits for it (LLD §9.3-§9.4).  The
+	// before its first draw and that draw waits for it.  The
 	// state machine mirrors a guest `shader_program`
-	// (MTLProgramPipeline.h:41-104).
+	//
 	enum class interpreter_library_state : u8
 	{
 		compiling,
@@ -153,7 +154,7 @@ namespace mtl
 		bool wait(std::chrono::milliseconds timeout);
 
 		// The current state, read without blocking.  `try_get` uses it to decide
-		// whether a variant is ready, still compiling, or failed (C17).
+		// whether a variant is ready, still compiling, or failed.
 		interpreter_library_state state() const
 		{
 			return m_state.load(std::memory_order_acquire);
@@ -172,7 +173,7 @@ namespace mtl
 		std::atomic<MTL4::CompilerTask*> m_task{nullptr};
 	};
 
-	// N20: what a cache probe found.  The draw path needs to tell "still
+	// What a cache probe found.  The draw path needs to tell "still
 	// compiling" from "will never compile": only the latter may synchronously
 	// build the real pipeline in interpreter-only mode.
 	enum class interpreter_status : u8
@@ -193,7 +194,7 @@ namespace mtl
 
 		// The link the worker is running.  The state pointer above is written
 		// before the release store, and the draw path reads it only after an
-		// acquire load that sees `ready` (C17).
+		// acquire load that sees `ready`.
 		enum link_state : u8
 		{
 			compiling,
@@ -203,7 +204,7 @@ namespace mtl
 		std::atomic<u8> link{compiling};
 
 		// The worker publishes the link state under this lock and notifies, so a
-		// bounded wait parks instead of spinning the RSX thread (R3-22).
+		// bounded wait parks instead of spinning the RSX thread.
 		void publish_link(u8 value)
 		{
 			{
@@ -235,7 +236,7 @@ namespace mtl
 		std::condition_variable m_link_cv;
 	};
 
-	// Why the interpreter stood aside for a draw (C18).  The counters are kept
+	// Why the interpreter stood aside for a draw.  The counters are kept
 	// unconditionally, so a later overlay can show the reasons that matter
 	// without a probe level; the draw path never branches on them.
 	enum class interpreter_refusal : u8
@@ -248,7 +249,7 @@ namespace mtl
 		count
 	};
 
-	// The Metal 4 shader interpreter (LLD-shader-interpreter.md).  It reuses the
+	// The Metal 4 shader interpreter.  It reuses the
 	// shared GLSL body, translates it through the same SPIR-V -> MSL route as a
 	// real program, and links a real pipeline synchronously.  It never skips a
 	// draw: an unsupported program is reported as such and the caller falls back
@@ -263,7 +264,7 @@ namespace mtl
 
 		// True when the program can be rendered by the shared body.  It rejects
 		// only features whose RSX behaviour the body does not reproduce; the
-		// attribute-interpolation control bit is not one of them (R20).
+		// attribute-interpolation control bit is not one of them.
 		bool build_request(const rsx::context& ctx,
 			const RSXVertexProgram& vertex,
 			const RSXFragmentProgram& fragment,
@@ -271,24 +272,24 @@ namespace mtl
 			const program_hash_util::fragment_program_utils::fragment_program_metadata& fragment_metadata,
 			interpreter_request& request);
 
-		// The per-reason refusal counts (C18).  A later overlay reads them; the
+		// The per-reason refusal counts.  A later overlay reads them; the
 		// shutdown logs the nonzero ones once.
 		static constexpr usz refusal_count = static_cast<usz>(interpreter_refusal::count);
 		std::array<u64, refusal_count> refusal_counts() const;
 
-		// The non-blocking form the draw path uses (C17).  A ready pipeline is
+		// The non-blocking form the draw path uses.  A ready pipeline is
 		// returned; a miss queues the library and link work on the asynchronous
 		// compiler and returns `pending` without waiting.  The next draw that
 		// reaches the same request finds it ready.  `refused` means the shared
 		// body cannot render the program and `failed` means a link failed; both
-		// are permanent for this request (N20).
+		// are permanent for this request.
 		interpreter_status try_get(const interpreter_request& request,
 			const pipeline_properties& properties,
 			std::shared_ptr<const interpreter_pipeline>& out);
 
 		// The bounded form interpreter-only mode uses: wait for the queued link
 		// rather than compiling the real shader on the RSX thread.  A timeout is
-		// reported as `failed`, so the caller falls back exactly once (N20).
+		// reported as `failed`, so the caller falls back exactly once.
 		interpreter_status wait(const interpreter_request& request,
 			const pipeline_properties& properties,
 			std::shared_ptr<const interpreter_pipeline>& out,
@@ -303,11 +304,11 @@ namespace mtl
 		void note_refusal(interpreter_refusal reason)
 		{
 			m_refusals[static_cast<usz>(reason)].fetch_add(1, std::memory_order_relaxed);
-			// R7: the aggregate the diagnostics overlay prints.
+			// The aggregate the diagnostics overlay prints.
 			stats::get().interpreter_refusals.fetch_add(1, std::memory_order_relaxed);
 		}
 
-		// The non-blocking cache probes (C17).  A variant that is absent is
+		// The non-blocking cache probes.  A variant that is absent is
 		// submitted and null is returned; a variant that is compiling or failed
 		// also returns null.
 		std::shared_ptr<interpreter_shader> try_vertex_shader(u64 options);
@@ -318,7 +319,7 @@ namespace mtl
 		void link_pipeline(const std::shared_ptr<interpreter_pipeline>& pipeline,
 			const pipeline_properties& properties);
 
-		// The prebuild (LLD §9.3).  Called from `init`; it submits the base
+		// The prebuild.  Called from `init`; it submits the base
 		// variant libraries on the asynchronous compiler.  There is no progress
 		// dialog and no guest shader is compiled.
 		void prebuild();

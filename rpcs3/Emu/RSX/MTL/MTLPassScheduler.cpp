@@ -31,7 +31,7 @@ namespace mtl
 		}
 
 		// gpu_reference only marks that the GPU refers to the object; it orders
-		// nothing, so it maps to an empty stage mask (HLD-03 §2.4).
+		// nothing, so it maps to an empty stage mask.
 		return static_cast<MTL::Stages>(0);
 	}
 
@@ -116,7 +116,7 @@ namespace mtl
 		// RAW: a completed write must reach this read.  A writer in an earlier encoder
 		// takes the queue form.  A writer in the open pass is the TBDR feedback case,
 		// which one encoder cannot order, so the edge carries to the encoder that
-		// follows this one (HLD-03 §2.4, §2.1 item 5).
+		// follows this one.
 		record& entry = *fetch(resource._impl);
 
 		if (range.valid())

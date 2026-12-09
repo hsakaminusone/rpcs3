@@ -790,7 +790,7 @@ namespace rsx::producer_ledger
 		}
 	}
 
-	// F12.  Dumps the pre-press ring (the frame that produced the defect is in
+	// Dumps the pre-press ring (the frame that produced the defect is in
 	// it), then keeps draining for `diagnostic_ms` so the next few frames are
 	// covered too.  The parameter carries the diagnostic prefix so the release
 	// scrubber recognises the range as diagnostic state.

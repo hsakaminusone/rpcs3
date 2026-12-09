@@ -59,7 +59,7 @@ namespace mtl
 	static_assert(sizeof(fragment_context) == 32);
 
 	// The same layout as rsx::fragment_program_texture_config::TIU_slot, which the
-	// shared framework fills (program_util.h:15).  One slot is one texture unit.
+	// shared framework fills.  One slot is one texture unit.
 	struct sampler_info
 	{
 		f32 scale[3];
@@ -71,12 +71,12 @@ namespace mtl
 	};
 	static_assert(sizeof(sampler_info) == 48);
 
-	// The programmable-blend push constant (MTLFragmentProgram.cpp:183).  Bytes
+	// The programmable-blend push constant.  Bytes
 	// 0..3 are the block's reserved word, so blend_eqn is at offset 4.  logic_op
 	// carries the guest logic op for the emulation and is unused when the program
-	// does not emulate it (REVIEW-FINDINGS.md C1).  The MSL block ends in a vec4,
+	// does not emulate it.  The MSL block ends in a vec4,
 	// so its size is 48 bytes; the trailing words keep the stride equal to that,
-	// or every block after the first lands at the wrong offset (D1).
+	// or every block after the first lands at the wrong offset.
 	struct alignas(16) blend_values
 	{
 		u32 reserved;
@@ -89,10 +89,10 @@ namespace mtl
 	};
 	static_assert(sizeof(blend_values) == 48);
 	// The MSL struct puts its vec4 at byte 16; the C++ block must agree or every
-	// block after the first is misaligned (D1).
+	// block after the first is misaligned.
 	static_assert(offsetof(blend_values, blend_constants) == 16);
 
-	// The built-in fill's values (MTLFill.h).  Bytes 0..15 are the colour and byte
+	// The built-in fill's values.  Bytes 0..15 are the colour and byte
 	// 16 is the depth, which is the MSL struct the fill library declares.  A fill
 	// reads one block, and a Metal 4 command buffer does not snapshot buffer
 	// contents, so every fill takes its own block.
@@ -104,7 +104,7 @@ namespace mtl
 	};
 	static_assert(sizeof(fill_values) == 32);
 
-	// The built-in blit's values (MTLBlit.h).  xy is the normalised origin of the
+	// The built-in blit's values.  xy is the normalised origin of the
 	// source rectangle and zw its normalised extent.  The extent is signed: the
 	// shared code folds a flip into the source rectangle, so a reverse copy is a
 	// negative extent and needs no branch in the shader.  The struct is float4-sized
@@ -134,27 +134,27 @@ namespace mtl
 	// range and the guest sample mask have no MTL::RenderPipelineDescriptor
 	// field), so the draw appends one block beside the pattern and the fragment
 	// stage performs both tests itself.  The block holds the bounds and the mask
-	// (MTLFragmentProgram.cpp reads it at fs_stipple_pattern_offset + this).
+	//.
 	constexpr u32 stipple_block_count = stipple_pattern_block_count + 1;
 
 	// One texture-unit slot per RSX unit; the shader indexes the block by unit
-	// (MTLFragmentProgram.cpp:171, fs_texture_base_index).
+	//
 	constexpr u32 sampler_info_count = 16;
 
-	// One typed ring of per-draw blocks (HLD-04 §3.3).  A shader indexes a block by
+	// One typed ring of per-draw blocks.  A shader indexes a block by
 	// its position in an unsized array, so the ring is bound once and only the index
 	// travels per draw.  A block type the shader cannot offset (the instancing
 	// tables) is bound by address instead, and its caller uses address().
 	//
 	// Metal 4 command buffers hold no strong reference, and the GPU reads a buffer
 	// at execution time, not at encode time.  A ring is therefore per frame slot and
-	// is reused only after that slot's frame has completed (HLD-02 I7).
+	// is reused only after that slot's frame has completed.
 	template <typename T, usz ShaderStride = sizeof(T)>
 	class block_ring
 	{
 		// The shader-side stride is the C++ stride here; a block whose MSL struct
 		// is larger (the padded vec4 tail of blend_values) names it explicitly so a
-		// future field cannot silently change the stride (D1).
+		// future field cannot silently change the stride.
 		static_assert(sizeof(T) == ShaderStride, "C++ block and MSL block strides differ");
 	public:
 		void init(resource_manager& resources, u64 capacity)
@@ -239,7 +239,7 @@ namespace mtl
 		MTL::GPUAddress address() const { return m_buffer ? m_buffer->gpuAddress() : 0; }
 
 		// The block a previously returned index names, for a caller that latched
-		// the index instead of the pointer (QW2/P-1).
+		// the index instead of the pointer.
 		T* at(u32 index) { return m_buffer ? static_cast<T*>(m_buffer->contents()) + index : nullptr; }
 
 		// TODO(excise): whole-unit; level 5; the raw ring, so a screenshot can record the exact
@@ -295,9 +295,9 @@ namespace mtl
 
 	// One vertex stream.  The shader byte-addresses the stream, so it is bound as an
 	// R8Uint texture buffer and read with `texture_buffer<uint>`: one texel is one
-	// byte, and the shared GLSL needs no change (HLD-05 §3.5).  One view spans the
+	// byte, and the shared GLSL needs no change.  One view spans the
 	// whole ring, so a draw's data is a starting offset in `attrib_data`, not a new
-	// view (RSXDrawCommands.cpp:338, :496).  The view is therefore rebuilt only when
+	// view.  The view is therefore rebuilt only when
 	// the ring grows.
 	class stream_ring
 	{
@@ -333,7 +333,7 @@ namespace mtl
 
 	// A per-frame ring of raw bytes, for the index buffer.  The index buffer is a
 	// GPU address argument, not an argument-table entry, so it needs no view
-	// (HLD-05 §3.5).
+	//
 	class byte_ring
 	{
 	public:
@@ -349,7 +349,7 @@ namespace mtl
 		bool valid() const { return m_buffer != nullptr; }
 		MTL::GPUAddress address() const { return m_buffer ? m_buffer->gpuAddress() : 0; }
 		MTL::GPUAddress address_of(u32 offset) const { return address() + offset; }
-		// PF-14: the buffer a reservation names, so a GPU fill can bind it.
+		// The buffer a reservation names, so a GPU fill can bind it.
 		MTL::Buffer* buffer() const { return m_buffer; }
 
 		// TODO(excise): whole-unit; level 5; see block_ring::data.
@@ -510,7 +510,7 @@ namespace mtl
 	};
 	// EXCISE-END constants-frame-snapshot
 
-	// Every per-draw ABI buffer, one set per frame slot (HLD-04 §3.3).  The draw
+	// Every per-draw ABI buffer, one set per frame slot.  The draw
 	// path allocates a block, writes it, and passes the index to the shader through
 	// the draw-parameters block.  The capacities are the number of draws (or, for
 	// the transform constants, the number of changes) one frame can hold.
@@ -525,7 +525,7 @@ namespace mtl
 
 		// The vertex streams hold one frame's uploaded attribute data.  The
 		// capacities are the usual working set; a ring that overflows chains to a
-		// new buffer instead of failing (HLD-04 §3.3).
+		// new buffer instead of failing.
 		static constexpr u64 stream_capacity = 8u * 1024u * 1024u;
 		static constexpr u64 volatile_capacity = 2u * 1024u * 1024u;
 		static constexpr u64 index_capacity = 2u * 1024u * 1024u;
@@ -533,7 +533,7 @@ namespace mtl
 
 		// The overlay passes are not RSX draws: their vertices and their uniform
 		// block are per-frame CPU data with no RSX slot, so they take their own
-		// rings (HLD-06 §2.6).
+		// rings.
 		static constexpr u64 overlay_vertex_capacity = 4u * 1024u * 1024u;
 		static constexpr u64 overlay_uniform_capacity = 128u * 1024u;
 
@@ -566,7 +566,7 @@ namespace mtl
 		u32 sampler_info_index() const { return m_sets[m_slot].sampler_info.index(); }
 		u32 stipple_index() const { return m_sets[m_slot].stipple.index(); }
 
-		// The latched blocks of a draw whose state group did not change (QW2/P-1).
+		// The latched blocks of a draw whose state group did not change.
 		vertex_context* vertex_context_block(u32 index) { return m_sets[m_slot].vertex_context.at(index); }
 		fragment_context* fragment_context_block(u32 index) { return m_sets[m_slot].fragment_context.at(index); }
 		sampler_info* sampler_info_block(u32 index) { return m_sets[m_slot].sampler_info.at(index); }
@@ -589,7 +589,7 @@ namespace mtl
 		MTL::GPUAddress blend_values_address() const { return m_sets[m_slot].blend_values.address(); }
 
 		// Pack one fill's values and return the address of its block, because the
-		// fill shader reads the block at offset zero (MTLFill.cpp).
+		// fill shader reads the block at offset zero.
 		MTL::GPUAddress alloc_fill_values(const std::array<f32, 4>& color, f32 depth)
 		{
 			fill_values* values = m_sets[m_slot].fill_values.alloc();
@@ -604,7 +604,7 @@ namespace mtl
 		}
 
 		// Pack one blit's values and return the address of its block.  The blit
-		// shader reads the block at offset zero (MTLBlit.cpp).
+		// shader reads the block at offset zero.
 		MTL::GPUAddress alloc_blit_values(f32 origin_u, f32 origin_v, f32 extent_u, f32 extent_v)
 		{
 			blit_values* values = m_sets[m_slot].blit_values.alloc();

@@ -22,7 +22,7 @@
 
 // The present source and the CPU-upload scratch images are the only metal-cpp
 // types this header names, and it must not reach metal-cpp itself: the UI
-// includes it before any metal-cpp include, and gcm_enums.h:1183's
+// includes it before any metal-cpp include, and 's
 // `using namespace gcm` would then make Objective-C's `Method` ambiguous.
 namespace MTL
 {
@@ -44,12 +44,12 @@ namespace mtl
 	struct present_request;
 	struct present_source;
 
-	// The Metal 4 render backend (docs/research/metal4/08 §2.1; 10 §4.7).  The
+	// The Metal 4 render backend.  The
 	// core owns the frame and draw lifecycle and hands this backend decoded state;
 	// the per-cluster work lands in the MTL modules.
 	//
 	// This header stays free of metal-cpp so the UI can name the renderer:
-	// gcm_enums.h:1183 has `using namespace gcm`, which makes Objective-C's
+	//  has `using namespace gcm`, which makes Objective-C's
 	// `Method` ambiguous in a TU that reaches metal-cpp afterwards.  The backend
 	// objects sit behind one opaque type for the same reason.
 	class MTLGSRender final : public rsx::render_backend
@@ -64,13 +64,13 @@ namespace mtl
 		std::string logical_id() const override;
 		std::string configured_logical_id() const override;
 
-		// The sync hooks (HLD-04 §4).  A release this backend still has in flight
+		// The sync hooks.  A release this backend still has in flight
 		// must complete before a semaphore acquire reads the guest word.
 		void write_barrier(u32 memory_address, u32 memory_range) override;
 		bool release_GCM_label(u32 type, u32 address, u32 data) override;
 		bool sync_label(u32 address) override;
 
-		// The FIFO desync capture (RR7-FREEZE-FORENSICS.md §8.1).  The shared
+		// The FIFO desync capture.  The shared
 		// FIFO gathers the data and calls this; the backend prints it.
 		// TODO(excise): level 2; the hook and the print go with the probe work.
 		void on_fifo_desync(const rsx::fifo_desync_info& info) override;
@@ -91,28 +91,28 @@ namespace mtl
 		void begin_draw() override;
 		bool end_draw() override;
 
-		// P-2: the vertex-stage predicate address of the active conditional region,
+		// The vertex-stage predicate address of the active conditional region,
 		// or zero outside one.  The draw binds either it or zcull's all-ones word.
 		void on_begin_conditional_rendering(const std::vector<rsx::reports::occlusion_query_info*>& sources) override;
 		void on_end_conditional_rendering() override;
 		void clear() override;
 		void emit_geometry(u32 sub_index) override;
 
-		// A-2: resolve every guest range the clause's encode will read, before the
+		// Resolve every guest range the clause's encode will read, before the
 		// first encoder opens.  The pre-pass walks the clause's pipeline
 		// dependencies with no copies, so the reads that happen inside the open
 		// pass cannot fault.  A hardware-instanced draw encodes only its first
-		// subdraw, so it resolves only that one (R3-14).
+		// subdraw, so it resolves only that one.
 		void prepare_draw_phase(bool first_subdraw_only = false);
 
-		// A-2/A-7: run the index/vertex visitor over the current draw command
+		// Run the index/vertex visitor over the current draw command
 		// and stage the index array into the ring.  The pre-pass is the normal
 		// caller and caches the result for the encode; the encode calls it only
 		// when the cache was discarded by an index-ring growth.  Both callers
 		// must see the same layout and the same flat-shading predicate.
 		vertex_input_state build_draw_command(bool& ring_dropped, std::vector<index_conversion>* conversions = nullptr);
 
-		// PF-14: encode the pre-pass that fills the index ring from the guest
+		// Encode the pre-pass that fills the index ring from the guest
 		// window.  False when nothing could be encoded, so the caller discards the
 		// cached staging and converts on the CPU in the encode.
 		bool encode_index_conversions(const std::vector<index_conversion>& conversions);
@@ -137,17 +137,16 @@ namespace mtl
 	private:
 		// The resource layer, the command recorder, the surface store, the pass the
 		// attachments belong to, the built-in fill, the presenter and the draw path.
-		// Defined in MTLFrameResources.h.
 		struct frame_resources;
 		struct present_resources;
 
 		// The deferred flush queue.  It is not part of the frame resources, because
 		// a request outlives the frame that is open when it arrives, and it is
 		// touched by the draw path (posts) and the sync path (drains), so its
-		// definition lives in MTLFlushQueue.h.
+		// definition is kept apart from the frame resources.
 		struct flush_queue;
 
-		// §7.1 stage: the vertex upload.  It turns the subdraw's guest window into
+		// Stage: the vertex upload.  It turns the subdraw's guest window into
 		// the persistent/volatile ring reservations and the interleaved layout the
 		// bind consumes.  The output is a plain struct so the encode can keep its
 		// own local names and the stage can be tested or replaced on its own.
@@ -176,13 +175,13 @@ namespace mtl
 		// block is re-uploaded.
 		vertex_upload stage_vertex_upload(const vertex_input_state& input, rsx::flags32_t dependencies);
 
-		// §7.1 stage: the fragment literal block.  Fills the program's constant
+		// Stage: the fragment literal block.  Fills the program's constant
 		// offsets into the frame ring once per change and points the draw at the
 		// block.  Reports the count the draw's own traces read back, and returns
 		// false when the ring cannot hold the block so the subdraw is dropped.
 		bool stage_fragment_constants(draw_parameters* params, [[maybe_unused]] bool trace, usz& fragment_constant_count);
 
-		// §7.1 stage: the encode.  Everything the draw needs is already in the
+		// Stage: the encode.  Everything the draw needs is already in the
 		// encoder and the argument tables, so this stage only resolves the host
 		// topology and emits the draw(s).  It is the tail of the old
 		// emit_geometry, with its inputs named instead of captured.
@@ -203,10 +202,10 @@ namespace mtl
 
 		// Open the frame's command buffer on the next ring slot.  Called once per
 		// frame, before the first pass, because the ring's slot is only reusable
-		// after its previous frame has completed (HLD-04 §3.2).
+		// after its previous frame has completed.
 		void open_frame();
 
-		// ST-3: rebuild the queue a GPU fault made unusable, without touching the
+		// Rebuild the queue a GPU fault made unusable, without touching the
 		// device, and drop the frame's recorded work with the queue that held it.
 		// Only the device's own loss signals end the renderer.
 		void recover_gpu_queue();
@@ -220,30 +219,30 @@ namespace mtl
 
 		// Resolve the image that carries the frame's RSX output.  The surface store
 		// answers first, then the texture cache, then a CPU upload
-		// (GLPresent.cpp:57-139).  `width`/`height` come back as the image's extent.
+		// `width`/`height` come back as the image's extent.
 		void get_present_source(u32 address, u32& width, u32& height, u32 pitch, u32 format, u8 eye,
 			MTL::Texture*& image);
 
-		// A-9 step 4: copy the resolved source into textures that belong to the
+		// Copy the resolved source into textures that belong to the
 		// request.  The composition then reads pixels no later frame can rewrite,
 		// so the flip never waits for it.
 		present_source snapshot_present_source(resource_manager& resources, command_recorder& recorder,
 			const present_source& source);
 
-		// The presentation half of a flip (R6).  `present_compose` acquires the
+		// The presentation half of a flip.  `present_compose` acquires the
 		// drawable, runs the upscale and the compose into it, and submits; it always
 		// encodes on the present recorder, so it always runs on the present queue
-		// (M-10).  `submit_present_request` queues the request for the present
+		// `submit_present_request` queues the request for the present
 		// thread; the RSX thread never encodes a drawable.
 		bool present_compose(const present_request& request);
 		bool submit_present_request(present_request&& request);
 
-		// A-9: the composition always runs on the present thread, on the present
+		// The composition always runs on the present thread, on the present
 		// queue.  The queue holds two requests, one composing and one waiting; a
 		// full queue is the back pressure, so the RSX thread never waits on the
 		// display.  The request carries a source snapshot and the AV state the
 		// compose reads, so the RSX thread owns nothing the present side touches.
-		// The present half itself is defined in MTLPresentFrame.cpp.
+		// The present half itself is defined with the flip.
 		void present_worker();
 		void present_drain();
 
@@ -254,7 +253,7 @@ namespace mtl
 		void present_submit(command_recorder& recorder);
 		std::mutex m_presenter_mutex;
 
-		// N45: the worker is a named thread so its CPU time and state show up in
+		// The worker is a named thread so its CPU time and state show up in
 		// the debugger and the thread manager, like the other backends' workers.
 		struct present_thread_context
 		{
@@ -275,19 +274,19 @@ namespace mtl
 		bool m_present_quit = false;
 		std::deque<std::unique_ptr<present_request>> m_present_queue;
 
-		// The N4 emulation bits of the last draw's fragment key.  A draw-state
+		// The emulation bits of the last draw's fragment key.  A draw-state
 		// group change does not touch the program cache hint, so a change of these
-		// bits has to invalidate the hinted fragment program explicitly (R3-8).
+		// bits has to invalidate the hinted fragment program explicitly.
 		u32 m_last_emulation_bits = 0;
 
-		// F-6: the present queue's last committed timeline value.  The RSX queue
+		// The present queue's last committed timeline value.  The RSX queue
 		// waits on it before a frame reuses present-read resources.
 		std::atomic<u64> m_present_gpu_value{0};
-		// F4: flips dropped because the present side was behind past the bound.
+		// Flips dropped because the present side was behind past the bound.
 		// A flip that never blocks the RSX thread is worth a stale display frame.
 		std::atomic<u64> m_present_dropped{0};
 
-		// C-22: the overlay uids the present worker retired for its own output
+		// The overlay uids the present worker retired for its own output
 		// tier.  The overlay manager is RSX core state, so its dispose runs on the
 		// RSX thread; the worker hands the uids back here and the next flip drains
 		// them.
@@ -302,37 +301,37 @@ namespace mtl
 		void invalidate_samplers();
 
 		// Dirty only the units whose resolved view was retired since the last
-		// draw (F-2).  The ids are stable and never reused, so a unit whose view
+		// draw.  The ids are stable and never reused, so a unit whose view
 		// is gone is never confused with a new view at the same address.
 		void apply_retired_texture_views();
 		std::array<u64, rsx::limits::fragment_textures_count> m_fs_sampler_view_ids{};
 		std::array<u64, rsx::limits::vertex_textures_count> m_vs_sampler_view_ids{};
 
-		// L-28: a guest-thread fault sets this immediately, and the next begin_draw
+		// A guest-thread fault sets this immediately, and the next begin_draw
 		// applies it, so a resolved sampler never outlives its section while the
 		// flush queue is still pending.
 		std::atomic<bool> m_samplers_dirty{false};
 
 		// Record the open pass's hazard set and emit the barriers it needs.  The
 		// attachment set is the pass's write and the resolved units its read, so a
-		// resource the frame already touched becomes a queue barrier (HLD-03 §2.4).
+		// resource the frame already touched becomes a queue barrier.
 		// `sample_textures` is false for a pass that samples nothing, such as a clear.
 		void record_pass_hazards(bool sample_textures);
 
 		std::unique_ptr<device> m_device;
 		std::unique_ptr<frame_resources> m_frame_resources;
-		// ST-4: a guest thread faults on the RSX thread's pages and needs the
+		// A guest thread faults on the RSX thread's pages and needs the
 		// texture cache, but it must never read the unique_ptr while the RSX thread
 		// tears it down.  The published pointer is the guest side's only handle.
 		std::atomic<frame_resources*> m_frame_published{nullptr};
 
-		// PF-17: the per-subdraw staging the pre-pass performed before this draw
+		// The per-subdraw staging the pre-pass performed before this draw
 		// opened its pass.  Indexed exactly like `prepared_inputs` and valid under
 		// the same generation, so the encode replays the ring offsets instead of
 		// filling them with the render encoder open.
 		std::vector<vertex_upload> m_prepared_staging;
 
-		// PF-17: the fragment literal block of the clause, staged in the pre-pass.
+		// The fragment literal block of the clause, staged in the pre-pass.
 		// It is one block for every subdraw, so it is staged once.
 		struct prepared_fragment_constants
 		{
@@ -342,17 +341,17 @@ namespace mtl
 		};
 		prepared_fragment_constants m_prepared_fragment;
 
-		// P-2: the counter the vertex stage reads while a conditional region is
+		// The counter the vertex stage reads while a conditional region is
 		// active.  Zero selects zcull's all-ones word.
 		u64 m_conditional_render_predicate = 0;
 
-		// R6: the present side's own ring.  Its recorder, heap and output tier are
+		// The present side's own ring.  Its recorder, heap and output tier are
 		// separate from the draw path's, so the composition of a drawable never
 		// shares an open ring slot with the RSX thread.
 		std::unique_ptr<present_resources> m_present_resources;
 		std::unique_ptr<flush_queue> m_flush_queue;
 
-		// ST-4: the DMA offloader can fault on a page it is about to write.  It
+		// The DMA offloader can fault on a page it is about to write.  It
 		// cannot encode a flush itself and the RSX thread may be waiting on it, so
 		// the fault is stored here and the RSX thread services it at the next local
 		// task.  `m_offloader_deadlock` is the handshake: set by the offloader, the
@@ -368,16 +367,16 @@ namespace mtl
 		// The display-format correction target, one per stereo eye.  A title can
 		// render the display buffer in a format other than the AV-configured one,
 		// and the correction reinterprets the same bytes under the declared pixel
-		// format (MTLGSRender.cpp, get_present_source).
+		// format.
 		std::array<MTL::Texture*, 2> m_flip_convert{};
 
-		// PF-15: the display-format conversion's staging buffer, one per stereo
+		// The display-format conversion's staging buffer, one per stereo
 		// eye.  It is allocated once and only grows; the flip used to allocate and
 		// release a fresh shared buffer every frame.
 		std::array<MTL::Buffer*, 2> m_flip_staging{};
 		std::array<u64, 2> m_flip_staging_capacity{};
 
-		// PF-15: a bitcast of the same bytes under the display's pixel format is a
+		// A bitcast of the same bytes under the display's pixel format is a
 		// texture view, not a buffer round trip.  The cache is keyed by the source
 		// image and format and validated through the view's parent, so a reused
 		// address cannot alias a stale view.  Small and per-eye, because a title
@@ -393,7 +392,7 @@ namespace mtl
 		// The presentation average of a multisampled surface, one per stereo eye.
 		// The surface's resolve image is the guest sample mosaic; the display shows
 		// the hardware-average look, so the present folds the mosaic into this
-		// pixel-sized image (T3).
+		// pixel-sized image.
 		std::array<MTL::Texture*, 2> m_present_resolve{};
 
 		// The frame's command buffer is open.  A frame opens lazily on its first
@@ -402,22 +401,22 @@ namespace mtl
 
 		// A ring allocation that fails drops the draw.  The count is cumulative and
 		// the log is once per frame, because a full ring drops every draw that
-		// follows it (C9).
+		// follows it.
 		u64 m_draws_skipped = 0;
 		u64 m_ring_drops = 0;
 		bool m_ring_drop_reported = false;
 
-		// R7: the presented-frame serial the GPU capture compares against, and the
+		// The presented-frame serial the GPU capture compares against, and the
 		// once-per-second diagnostics clock.
 		u64 m_present_frame_count = 0;
 
-		// L-13: the number of consecutive memory-pressure readings at the device's
+		// The number of consecutive memory-pressure readings at the device's
 		// over-allocation level.  The section sweep runs on the second one, so a
 		// scene that sits just above the budget does not re-upload everything every
 		// check, and any reading below it resets the count.
 		u32 m_fatal_memory_readings = 0;
 		std::chrono::steady_clock::time_point m_stats_log_deadline{};
-		// R3-26: the interpreter's refusal breakdown has its own once-per-second
+		// The interpreter's refusal breakdown has its own once-per-second
 		// clock, so a continuing refusal does not print every frame.
 		std::chrono::steady_clock::time_point m_refusal_log_deadline{};
 		void note_draw_dropped(const char* ring);

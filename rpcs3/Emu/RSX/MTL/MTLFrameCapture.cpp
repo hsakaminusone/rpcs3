@@ -1,4 +1,4 @@
-// R8: the capture readback helpers, split out of MTLGSRender.cpp.  A dump copies
+// The capture readback helpers.  A dump copies
 // one host image into a shared buffer, hashes the bytes and writes them to the
 // dump directory, so it needs the recorder, the resource manager and the probe
 // state and nothing that belongs to the renderer.

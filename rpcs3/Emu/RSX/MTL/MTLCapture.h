@@ -1,8 +1,8 @@
-// R8: the capture window, shared by the draw path (MTLGSRender.cpp) and the
-// present path (MTLPresentFrame.cpp).  A window is armed from the draw path (a
+// The capture window, shared by the draw path and the
+// present path.  A window is armed from the draw path (a
 // content, cubemap or video bind) or from the capture key, and it is read in the
 // flip, so neither the flag nor the frame it covers can live in one unit alone.
-// The state stays private to MTLFrameCapture.cpp; the accessors are the only way
+// The state stays private to the capture unit; the accessors are the only way
 // in, so the tape and the window cannot diverge.
 #pragma once
 
@@ -81,9 +81,8 @@ namespace mtl::capture
 	bool& dump_pending();
 
 	// The per-window probe and dump budgets belong to the draw path (every site
-	// that reads them is in MTLGSRender.cpp), but a window can be armed from the
-	// flip, so arming has to clear them from here.  MTLGSRender.cpp defines this;
-	// there is one copy of the counters.
+	// that reads them is there), but a window can be armed from the flip, so
+	// arming has to clear them from here.  There is one copy of the counters.
 	void reset_window_budgets();
 
 	// The present-gap watchdog.  A frame that never presents is the one failure

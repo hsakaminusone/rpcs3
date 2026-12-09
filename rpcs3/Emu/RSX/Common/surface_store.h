@@ -1351,7 +1351,7 @@ namespace rsx
 
 					// Delay this as much as possible to avoid side-effects of spamming barrier.
 					// A diagnostics-only caller passes synchronise = false: the scan must
-					// not flush or invalidate a surface (M-17).
+					// not flush or invalidate a surface.
 					if (synchronise)
 					{
 						if (surface->memory_barrier(cmd, access); !surface->test())

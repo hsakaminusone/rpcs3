@@ -569,7 +569,7 @@ namespace rsx
 
 		// Lines per writer emitted regardless of address or value.  This is the
 		// positive control: without it a silent layer and a layer whose hook was
-		// never compiled into the running code are indistinguishable (F43).
+		// never compiled into the running code are indistinguishable.
 		static u32 probe_limit()
 		{
 			static const u32 value = [] {
@@ -841,7 +841,7 @@ namespace rsx
 			// T-decode falls outside the authored band while its byte reversal
 			// falls inside it.  The weaker plausible/reversed shape fires on ~13%
 			// of random words and produced false positives at data addresses
-			// (F44), so it is not a first-sight signal; note_mem reports it
+			// so it is not a first-sight signal; note_mem reports it
 			// per store as `suspect=1` for the steering experiment only.
 			return word == needle_word() || std::byteswap(word) == needle_word()
 				|| (!authored_word(slot) && authored_word(alt));
@@ -899,7 +899,7 @@ namespace rsx
 			// Positive control: the first few stores of every writer are logged
 			// even when the address, the value and the shape all miss.  Without
 			// it a silent layer and a layer whose hook was never compiled into
-			// the running code are indistinguishable (F43).  Called once per
+			// the running code are indistinguishable.  Called once per
 			// store so a wide store cannot spend the whole allowance on itself.
 			const bool probe = probe_allow(writer);
 
@@ -958,7 +958,7 @@ namespace rsx
 				// ledger seeds it and the origin report scans for it.  Only an
 				// exact needle hit qualifies: the shape/band predicates fire on
 				// ordinary guest pointers and would spend the defect budget on
-				// noise (F56).
+				// noise.
 				if (needle)
 				{
 					producer_ledger::note_defect(addr + off, word, writer);

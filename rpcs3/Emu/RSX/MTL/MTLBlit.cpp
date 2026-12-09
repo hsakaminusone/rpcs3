@@ -21,9 +21,8 @@ namespace mtl
 	{
 		// The blit's own argument slots.  It owns an argument table of its own
 		// (frame_slot::blit_table), so the numbers only have to agree with the
-		// library below and stay inside the table's declared counts
-		// (MTLArgumentBinds.h, argument_buffer_count / argument_texture_count /
-		// argument_sampler_count).  BLIT_VALUES_SLOT is replaced with the constant so
+		// library below and stay inside the table's declared counts.
+		// BLIT_VALUES_SLOT is replaced with the constant so
 		// the shader and this file cannot drift apart.
 		constexpr u32 blit_values_slot = 0;
 		constexpr u32 blit_source_slot = 0;
@@ -166,7 +165,7 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		// is set anyway so nothing it inherits can reject a fragment.
 		m_depth_off = create_depth_stencil_state(m_device, depth_stencil_state{});
 
-		// N12: the scaled depth copy writes the depth attachment, so its state has
+		// The scaled depth copy writes the depth attachment, so its state has
 		// the compare always and the write on.
 		depth_stencil_state depth_write;
 		depth_write.depth_compare = rsx::comparison_function::always;
@@ -192,7 +191,7 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 			descriptor->setTAddressMode(MTL::SamplerAddressModeClampToEdge);
 			descriptor->setRAddressMode(MTL::SamplerAddressModeClampToEdge);
 
-			// C11: the sampler is bound through an argument table by resource id,
+			// The sampler is bound through an argument table by resource id,
 			// which is only legal when the descriptor declares argument-buffer
 			// support.  The draw path sets it; the blit path used the raw id without it.
 			descriptor->setSupportArgumentBuffers(true);
@@ -213,14 +212,14 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		// The first copy of a frame must not compile its pipeline on the draw
 		// path.  The common display formats are built here, with the device's
 		// archive lookup, so a warm archive serves them and a cold one pays the
-		// cost before the first frame (O1).
+		// cost before the first frame.
 		pipeline(MTL::PixelFormatBGRA8Unorm);
 		pipeline(MTL::PixelFormatRGBA8Unorm);
 		pipeline(MTL::PixelFormatBGRA8Unorm_sRGB);
 		pipeline(MTL::PixelFormatRGBA8Unorm_sRGB);
 		pipeline(MTL::PixelFormatRGBA16Float);
 
-		// L-4: the scaled depth copy is the one that was still built lazily.  A
+		// The scaled depth copy is the one that was still built lazily.  A
 		// depth read-back or a depth typeless copy at a scale other than 100% is
 		// the common case for the three depth formats below, so they are linked
 		// here rather than on the draw that first needs one.
@@ -424,7 +423,7 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
 		depth->setTexture(dst);
 		depth->setLoadAction(MTL::LoadActionDontCare);
-		// B-4: the recorder chooses the action at the pass close.
+		// The recorder chooses the action at the pass close.
 		depth->setStoreAction(MTL::StoreActionUnknown);
 
 		if (combined)
@@ -514,8 +513,8 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 
 		// The render target is anchored at the attachment's top-left corner, and
 		// renderTargetWidth/Height only "constrain the render target to" a size
-		// (MTLRenderPass.h): they do not move its origin.  The viewport and scissor
-		// below stay at (x0, y0), so the constrained area has to span the far corner
+		//: they do not move its origin.  The viewport and scissor
+		// below stay at, so the constrained area has to span the far corner
 		// of the written rectangle; a w x h area would place that rectangle outside
 		// the render target whenever the destination offset is non-zero.
 		const u32 width = static_cast<u32>(dst_x1);
@@ -547,7 +546,7 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		attachment->setSlice(slice);
 		attachment->setDepthPlane(depth_plane);
 		attachment->setLoadAction(MTL::LoadActionLoad);
-		// B-4: the recorder chooses the action at the pass close.
+		// The recorder chooses the action at the pass close.
 		attachment->setStoreAction(MTL::StoreActionUnknown);
 
 		MTL4::RenderCommandEncoder* encoder = cmd.open_pass(descriptor);
@@ -867,11 +866,11 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 
 		// The copy moves guest channels.  A source texture stores the guest bits
 		// unchanged behind a Metal format whose field order differs for the packed
-		// formats (MTLFormats.cpp, get_texture_component_layout), so only the
+		// formats, so only the
 		// guest-channel view holds the channels the copy moves: the probe reads
 		// guest red 0x001f as blue from the raw image and as red through the view
-		// (EXPERIMENT-blit-channel-order.mm B/C).  The destination stays raw
-		// because Metal applies a swizzle on reads only (MTLTexture.h:250), and a
+		//.  The destination stays raw
+		// because Metal applies a swizzle on reads only, and a
 		// surface's raw fields already hold the guest channels.
 		texture* source = src->get_view(rsx::default_remap_vector);
 
@@ -884,7 +883,7 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 		// A pass cannot sample the image it renders into: Metal treats the texture
 		// as one resource, so a view of it is not a separate attachment.  In-place
 		// scaling and blur blits are common, so stage the source region in a
-		// private copy and sample that instead (T5; VKTexture.cpp:631).  The copy
+		// private copy and sample that instead.  The copy
 		// keeps the raw guest bits, and the view above the copy applies the same
 		// channel map as the original source.
 		if (src->image() == dst->image())
@@ -932,9 +931,9 @@ fragment blit_depth_stencil_output blit_depth_stencil_fragment(
 				return;
 			}
 
-			// G-15: the staging image is reused by format and extent, so an in-place
+			// The staging image is reused by format and extent, so an in-place
 			// blit does not add and remove a texture from the residency set on every
-			// draw.  N3: the view carries the source's channel map, so the staged
+			// draw. The view carries the source's channel map, so the staged
 			// copy samples the guest channels the unit asked for.
 			texture* staging_image = acquire_scratch(copy_width, copy_height,
 				source->pixel_format(), src->get_native_component_layout());

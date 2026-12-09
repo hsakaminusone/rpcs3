@@ -8,7 +8,7 @@
 
 /**
  * This class is used to translate RSX Fragment program to GLSL/HLSL code
- * Backend with text based shader can subclass this class and implement :
+ * Backend with text based shader can subclass this class and implement:
  * - virtual std::string getFloatTypeName(usz elementCount) = 0;
  * - virtual std::string getHalfTypeName(usz elementCount) = 0;
  * - virtual std::string getFunction(enum class FUNCTION) = 0;

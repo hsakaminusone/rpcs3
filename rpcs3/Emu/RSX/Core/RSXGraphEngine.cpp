@@ -442,7 +442,7 @@ namespace rsx
 					layout.color_pitch[0], layout.color_pitch[1], layout.color_pitch[2], layout.color_pitch[3],
 					layout.zeta_pitch, static_cast<u32>(layout.target), static_cast<u32>(context));
 
-				// Some games (COD4) are buggy and set incorrect width + AA + pitch combo. Force fit in such scenarios.
+				// Some games are buggy and set incorrect width + AA + pitch combo. Force fit in such scenarios.
 				if (layout.color_pitch[index] > 64)
 				{
 					layout.width = layout.color_pitch[index] / color_texel_size;
@@ -1278,7 +1278,7 @@ namespace rsx
 		if (REGS(m_ctx)->logic_op_enabled() && !RSX(m_ctx)->get_backend_config().supports_native_logic_op)
 		{
 			// The host has no logic-op state, so the ROP reads the destination colour
-			// and applies the op in the shader (REVIEW-FINDINGS.md C1).  The op
+			// and applies the op in the shader.  The op
 			// replaces blending, which the blend state disables when it is enabled.
 			m_ctx->program.fragment_program.ctrl |= RSX_SHADER_CONTROL_LOGIC_OP;
 		}

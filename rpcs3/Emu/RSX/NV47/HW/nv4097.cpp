@@ -306,7 +306,7 @@ namespace rsx
 			// field outside the four GCM patterns is not a value the RSX register
 			// can be read back through: surface_antialias() dereferences the same
 			// expected, so the first later reader aborts the RSX thread
-			// (expected.hpp:93; DS 2026-11-14, emu 0:00:35.46, the logos).  Report
+			// Report
 			// the FIFO words that carried it, keep the other format fields, and
 			// rewrite the AA field to 1x so the run continues.
 			if (!current.antialias() || !previous.antialias())

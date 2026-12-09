@@ -627,7 +627,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		case VK_TIMEOUT:
 		case VK_NOT_READY:
 		{
-			// In some cases, after a fullscreen switch, the driver only allows N-1 images to be acquirable, where N = number of available swap images.
+			// In some cases, after a fullscreen switch, the driver only allows all but one of the available swap images to be acquirable.
 			// This means that any acquired images have to be released
 			// before acquireNextImage can return successfully. This is despite the driver reporting 2 swap chain images available
 			// This makes fullscreen performance slower than windowed performance as throughput is lowered due to losing one presentable image

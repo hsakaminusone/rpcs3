@@ -82,7 +82,7 @@ namespace mtl
 		: VertexProgramDecompiler(prog)
 		, m_shader(shader)
 	{
-		// ST-7: bound the generated branch loop for every Metal program.  The
+		// Bound the generated branch loop for every Metal program.  The
 		// shared decompiler keeps upstream's unbounded `while (true)` unless a
 		// backend asks for the bound.
 		properties.bounded_branch_loop = true;
@@ -119,7 +119,7 @@ namespace mtl
 		glsl::insert_subheader_block(OS);
 
 		// The draw-parameters heap and the vertex context are indexed through the
-		// substituted draw-parameters push constant (HLD-05 §3.3).
+		// substituted draw-parameters push constant.
 		OS <<
 			"#define get_draw_params() draw_parameters[draw_parameters_offset]\n"
 			"#define vs_context_offset get_draw_params().vs_context_offset\n"
@@ -138,19 +138,19 @@ namespace mtl
 			"	draw_parameters_t draw_parameters[];\n"
 			"};\n\n";
 
-		// P-2: hardware conditional render.  The argument table binds this slot to
+		// Hardware conditional render.  The argument table binds this slot to
 		// the query's visibility counter while a conditional region is active and
 		// to a word of all ones otherwise, so the branch below is a single load in
 		// the common case.  This is the same emulation VK uses when it has no
-		// native conditional rendering (VKVertexProgram.cpp:118-135, :450-458).
+		// native conditional rendering.
 		OS <<
 			"layout(std430, set=0, binding=" << conditional_render_predicate_slot << ") readonly restrict buffer ConditionalRenderBuffer\n"
 			"{\n"
 			"\tuint cr_predicate_value;\n"
 			"};\n\n";
 
-		// MSL has no push constants; MTLShader.cpp maps this block onto the
-		// substituted slot vertex_draw_params_slot (HLD-05 §3.3, §3.2 †).
+		// MSL has no push constants; the translation stage maps this block onto
+		// the substituted slot vertex_draw_params_slot.
 		OS <<
 			"layout(push_constant) uniform push_constants_block\n"
 			"{\n"
@@ -161,7 +161,7 @@ namespace mtl
 	void MTLVertexDecompilerThread::insertInputs(std::stringstream& OS, const std::vector<ParamType>&)
 	{
 		// Software vertex pulling: the attributes arrive from the texture_buffer
-		// streams by gl_VertexIndex, never from a vertex descriptor (HLD-05 §3.5).
+		// streams by gl_VertexIndex, never from a vertex descriptor.
 		OS << "layout(set=0, binding=" << vertex_buffers_slot << ") uniform usamplerBuffer persistent_input_stream;\n";
 		OS << "layout(set=0, binding=" << vertex_volatile_slot << ") uniform usamplerBuffer volatile_input_stream;\n";
 	}
@@ -300,7 +300,7 @@ namespace mtl
 		properties2.emulate_depth_range = !!(m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
 		// The RSX expects one vertex position from a shared edge regardless of which
 		// triangle computes it.  Apple's compiler may otherwise fuse the transform
-		// differently per draw or per pipeline (upstream #19815; C5).
+		// differently per draw or per pipeline.
 		properties2.require_explicit_invariance = g_cfg.video.metal_invariance.get();
 
 		glsl::insert_glsl_legacy_function(OS, properties2);
@@ -392,7 +392,7 @@ namespace mtl
 		OS << "void main ()\n";
 		OS << "{\n\n";
 
-		// P-2: a zero count means the conditional region is skipped.  A clip-space
+		// A zero count means the conditional region is skipped.  A clip-space
 		// position at w = -1 is outside the frustum, and returning before vs_main
 		// leaves every varying undefined, which is legal for a primitive the
 		// clipper discards.
@@ -462,7 +462,7 @@ namespace mtl
 	{
 		insertHeader(OS);
 
-		// The interpreter reads the whole guest constant file (VKShaderInterpreter.cpp).
+		// The interpreter reads the whole guest constant file.
 		ParamType uniforms = { PF_PARAM_UNIFORM, "vec4" };
 		uniforms.items.emplace_back("vc[468]", -1);
 		insertConstants(OS, { uniforms });
@@ -498,8 +498,8 @@ namespace mtl
 		decompiler.Task();
 
 		// The decompiler rewrites every constant read to a compact index, so the
-		// upload must supply the relocated file (GLVertexProgram.cpp:344-345,
-		// GLGSRender.cpp:1159-1171).
+		// upload must supply the relocated file (-345,
+		// -1171).
 		if (constant_ids)
 		{
 			*constant_ids = std::vector<u16>(decompiler.m_constant_ids.begin(), decompiler.m_constant_ids.end());

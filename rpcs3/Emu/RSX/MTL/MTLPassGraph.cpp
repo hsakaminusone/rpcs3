@@ -101,7 +101,7 @@ namespace mtl
 		{
 			const attachment_use& use = m_open.color[index];
 
-			// REVIEW VI §7.5: a transient attachment has nothing to store.  The
+			// A transient attachment has nothing to store.  The
 			// compiled action is DontCare whether the descriptor said Unknown or
 			// DontCare, and there is no traffic to count.
 			if (use.transient)

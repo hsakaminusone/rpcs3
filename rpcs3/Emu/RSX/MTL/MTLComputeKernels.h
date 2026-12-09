@@ -9,11 +9,11 @@ namespace mtl
 {
 	// One invocation per element, so `dispatchThreads` supplies the exact count
 	// and the kernel needs no bound.  Every kernel reads and writes the buffer in
-	// place; the element width is chosen by the pipeline that is bound (T2).  A
+	// place; the element width is chosen by the pipeline that is bound.  A
 	// packed host layout keeps the guest word, so these byte and word swaps are
 	// the whole typeless-copy permutation.
 	//
-	// rsx_index_convert (PF-14) is the guest index exchange into the index ring:
+	// rsx_index_convert is the guest index exchange into the index ring:
 	// big-endian to host order, with the u16 -> u32 widening and the restart
 	// mapping that upload_untouched() performs on the CPU.  The compaction a
 	// disjointed list performs stays on the CPU, so this kernel is a per-element

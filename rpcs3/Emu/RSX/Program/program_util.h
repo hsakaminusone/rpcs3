@@ -11,7 +11,7 @@ namespace rsx
 	};
 
 #pragma pack(push, 1)
-	// NOTE: This structure must be packed to match GPU layout (std140).
+	// NOTE: This structure must be packed to match GPU layout.
 	struct fragment_program_texture_config
 	{
 		struct TIU_slot

@@ -8,11 +8,11 @@ namespace mtl
 {
 	class constants_heap;
 
-	// The FSR 1 upscale of the presented image (VK/upscalers/fsr1/fsr_pass.cpp,
-	// GL/GLPresent.cpp:428).  It is the Metal form of `output_scaling = fsr` and of
+	// The FSR 1 upscale of the presented image, as the Vulkan and OpenGL
+	// backends perform it.  It is the Metal form of `output_scaling = fsr` and of
 	// the "RCAS sharpening" slider, both of which had no reader on this backend.
 	//
-	// The reference implementation is AMD's ffx_fsr1.h, and the Vulkan and OpenGL
+	// The reference implementation is AMD's FSR 1 header, and the Vulkan and OpenGL
 	// passes compile it from the shared GLSL ubershader.  This backend does not: it
 	// carries the float path of the same two filters as MSL compute kernels, so the
 	// pass needs no GLSL compiler, no SPIR-V, and no sampled-image write descriptor.
@@ -63,8 +63,8 @@ namespace mtl
 
 		// One table per stage, per frame slot: Metal 4 reads an argument table when
 		// the command executes, so the two dispatches cannot share one that is
-		// rewritten between them (MTL4ArgumentTable.h), and a table rewritten by the
-		// next frame would change what an in-flight commit reads (R2).
+		// rewritten between them, and a table rewritten by the
+		// next frame would change what an in-flight commit reads.
 		std::array<MTL4::ArgumentTable*, frame_slot_count> m_easu_tables{};
 		std::array<MTL4::ArgumentTable*, frame_slot_count> m_rcas_tables{};
 

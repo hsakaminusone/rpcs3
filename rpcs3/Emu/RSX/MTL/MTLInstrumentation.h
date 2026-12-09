@@ -2,11 +2,7 @@
 
 // TODO(excise): this file is temporary.  Removing the diagnostics means deleting
 // it and every call site that names MTL_NOTE, MTL_WARN, MTL_ERROR, MTL_NOTE_DUMP,
-// MTL_PERF_* or MTL_PROBE_*.  The units that carry call sites are:
-// MTLCommandRecorder.cpp, MTLDevice.cpp, MTLFill.cpp, MTLFramebuffer.cpp,
-// MTLGSRender.cpp, MTLMetalLayer.mm, MTLOverlays.cpp, MTLPassScheduler.cpp,
-// MTLPresent.cpp, MTLPresenter.cpp, MTLProgramPipeline.cpp, MTLResourceManager.cpp,
-// MTLSurface.cpp and MTLTextureCache.cpp.
+// MTL_PERF_* or MTL_PROBE_*, in whichever units carry them.
 
 /*
  * The graded diagnostic facility of the Metal 4 backend.  One runtime switch,
@@ -93,7 +89,7 @@
  * string and no cost.
  *
  * The macros.  The level is the first token and it is a literal.
- *   Text:     MTL_NOTE(level, ...), MTL_WARN(level, ...), MTL_ERROR(level, ...),
+ *   Text:     MTL_NOTE(level,...), MTL_WARN(level,...), MTL_ERROR(level,...),
  *             MTL_NOTE_DUMP(level, expr).
  *   Numbers:  MTL_PERF_SCOPE(level, name), MTL_PERF_COUNT(level, name, value),
  *             MTL_PERF_GAUGE(level, name, value), MTL_PERF_FRAME(level),
@@ -103,12 +99,12 @@
  *             MTL_PROBE_HISTOGRAM(level, family, key, key_name),
  *             MTL_PROBE_DUMP(level).
  *
- * A block that does more than log is gated with ::mtl::probe::at_least(level).  The
+ * A block that does more than log is gated with::mtl::probe::at_least(level).  The
  * coarse numbers RPCS3's own overlay shows come from m_frame_stats and stay outside
  * this facility.
  *
  * Where the text goes.  The bulk text (the perf report, the coverage table and the
- * verbose trace family) goes to the probe's own file, ::mtl::probe::sink(), so a
+ * verbose trace family) goes to the probe's own file,::mtl::probe::sink(), so a
  * deep run can be read without the emulator's HLE channels on top; the banner names
  * the path.  A warning and an error stay in the shared MTL log, because each
  * carries a decision.
@@ -143,7 +139,7 @@
 
 // The umbrella.  A pull-request build sets MTL_DIAGNOSTICS=0, which forces both
 // halves off in one place.  The CMake option RPCS3_METAL_DIAGNOSTICS is the
-// one-switch form of the same thing (M-17).
+// one-switch form of the same thing.
 #ifndef MTL_DIAGNOSTICS
 #ifdef RPCS3_METAL_DIAGNOSTICS
 #define MTL_DIAGNOSTICS RPCS3_METAL_DIAGNOSTICS
@@ -152,7 +148,7 @@
 #endif
 #endif
 
-// N51: the umbrella really is one switch.  Before this, MTL_DIAGNOSTICS=0 left
+// The umbrella really is one switch.  Before this, MTL_DIAGNOSTICS=0 left
 // MTL_DEBUG_LOGS at its default of 1, so the text family and its hot-path
 // checks compiled into the "off" build.
 #if !MTL_DIAGNOSTICS
@@ -228,7 +224,7 @@ namespace mtl::probe
 	// build into their own archive suffix.  The arms, semicolon or comma
 	// separated (see the file header):
 	//   replace-textures=red|uv|checker   replace every fragment unit's image
-	//   replace-units=0,2,5               ...narrowed to the listed units
+	//   replace-units=0,2,5...narrowed to the listed units
 	//   no-alpha-test no-depth no-cull sentinel poison heaps serialise lod0
 	//   dump-tex=<hex> dump-draw=<n> force-fp=<ids> force-fp-tex=<count>
 	//   literal-provenance freeze-fc freeze-fs-offset[=<n>] freeze-present[=<frames>]
@@ -686,7 +682,7 @@ namespace mtl::probe
 		++entry.samples;
 	}
 
-	// ST-8: a guest fault the deferred path had to queue for the RSX thread
+	// A guest fault the deferred path had to queue for the RSX thread
 	// because the faulting thread could not flush.  The address map says whether
 	// the read-backs are spread over many aliases or concentrated on one target.
 	inline void census_note_fault(u32 address)
@@ -1083,7 +1079,7 @@ namespace mtl::probe
 	}
 
 	// Prints the boot banner for every level.  The bulk text needs no channel,
-	// because it goes to ::mtl::probe::sink(); this reports the level and the path.
+	// because it goes to::mtl::probe::sink(); this reports the level and the path.
 	// Called once, from the device the probes measure.
 	inline void apply_log_level()
 	{

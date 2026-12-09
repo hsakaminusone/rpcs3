@@ -83,13 +83,13 @@ namespace mtl
 			MTLVertexDecompilerThread decompiler(vertex, shader);
 			decompiler.properties.has_indexed_constants = true;
 			// The body emulates the LIT opcode, so the prologue must provide
-			// _builtin_lit (VKShaderInterpreter.cpp:180).
+			// _builtin_lit.
 			decompiler.properties.has_lit_op = true;
 
 			std::stringstream out;
 			decompiler.emitInterpreterPrelude(out);
 
-			// C-4: the shared vertex body is also VK/GL source, so the Metal-only
+			// The shared vertex body is also VK/GL source, so the Metal-only
 			// predicate is tested behind the backend define.  The prologue above
 			// already declares `cr_predicate_value`; without it an interpreted
 			// draw ignored conditional render while the core had already
@@ -98,7 +98,7 @@ namespace mtl
 
 			// The interpreter body writes this payload, and the fragment interpreter
 			// reads it.  The RSX unit array occupies locations 0..15, so the payload
-			// is location 16 (VKShaderInterpreter.cpp:196).
+			// is location 16.
 			out << "layout(location=16) out flat uvec4 draw_params_payload;\n\n";
 
 			out <<
@@ -167,16 +167,16 @@ namespace mtl
 			// coordinate straight from the fragment context, so the prologue only
 			// has to provide the LIT helper and the context accessors.  The guest's
 			// inputs arrive as the in_regs[] array, not as named varyings, so the
-			// in_register_mask stays clear (VKShaderInterpreter.cpp:286).
+			// in_register_mask stays clear.
 			decompiler.properties.has_lit_op = true;
 
 			std::stringstream out;
 			decompiler.emitInterpreterPrelude(out);
 
 			// Metal has no sampler border preset, so the shared fragment body's
-			// border emulation (N19) is compiled only for this backend.  VK and GL
+			// border emulation is compiled only for this backend.  VK and GL
 			// keep their own sampler behaviour unless upstream adopts the same code.
-			// The define is fragment-only: the vertex body never reads it (R3-5).
+			// The define is fragment-only: the vertex body never reads it.
 			out << "#define _METAL_INTERPRETER 1\n\n";
 
 			out << "layout(location=16) in flat uvec4 draw_params_payload;\n\n";
@@ -222,7 +222,7 @@ namespace mtl
 
 			// The instruction block lives in the buffer space at 12.  Its descriptor
 			// set is 0 so it cannot collide with the set=1 sampler arrays in the
-			// GLSL/SPIR-V descriptor space; MSL uses the binding alone (R8).
+			// GLSL/SPIR-V descriptor space; MSL uses the binding alone.
 			out <<
 				"layout(std430, set=0, binding=12) readonly restrict buffer FragmentInstructionBlock\n"
 				"{\n"
@@ -302,7 +302,7 @@ namespace mtl
 				out << "#define WITH_FLOW_CTRL\n";
 			}
 
-			// ST-2: the interpreter loop budget.  The shared body defaults to
+			// The interpreter loop budget.  The shared body defaults to
 			// 4096; the fragment stage names it here so the budget the shader uses
 			// is visible next to the other per-program switches.
 			out << "#define MTL_INTERPRETER_MAX_STEPS 4096u\n";
@@ -649,13 +649,13 @@ namespace mtl
 		m_device_lost = device_lost;
 
 		// The variants are submitted here, off the draw path and without a
-		// progress dialog (LLD-shader-interpreter.md §9.3).
+		// progress dialog.
 		prebuild();
 	}
 
 	void interpreter_cache::shutdown()
 	{
-		// C18: the reasons the interpreter stood aside, once per run.  The
+		// The reasons the interpreter stood aside, once per run.  The
 		// counters are always kept, so this line exists without a probe level.
 		{
 			static constexpr const char* names[refusal_count] =
@@ -750,7 +750,7 @@ namespace mtl
 	{
 		request = {};
 
-		// The shared body cannot fetch vertex textures at all (R21).
+		// The shared body cannot fetch vertex textures at all.
 		if (vertex_metadata.referenced_textures_mask)
 		{
 			note_refusal(interpreter_refusal::vertex_textures);
@@ -762,9 +762,9 @@ namespace mtl
 
 		// Features whose RSX behaviour is more than the shared body reproduces.
 		// Attribute interpolation is intentionally absent: it is normal triangle
-		// state, not an interpreter limitation (R20).  Alpha kill is implemented
-		// by the shared body (C18), so it is no longer a refusal.
-		// P-4: renormalization is the one format conversion the body can do in
+		// state, not an interpreter limitation.  Alpha kill is implemented
+		// by the shared body, so it is no longer a refusal.
+		// Renormalization is the one format conversion the body can do in
 		// shader ALU, and it now does it (FragmentInterpreter.glsl).  The other
 		// conversion bits (sign-extension, BX2 expand, gamma, per-format feature
 		// flags) still need the compiled texture path.
@@ -900,9 +900,9 @@ namespace mtl
 		if (fragment_metadata.has_branch_instructions) options |= COMPILER_OPT_ENABLE_FLOW_CTRL;
 		if (fragment_metadata.has_pack_instructions) options |= COMPILER_OPT_ENABLE_PACKING;
 		// The stipple gate is the shared program control bit, which the RSX engine
-		// sets only for a polygon-class draw (RSXGraphEngine.cpp:1245-1252).  The
+		// sets only for a polygon-class draw.  The
 		// live register bit is also set for point and line draws, which must not
-		// be stippled (VKShaderInterpreter.cpp:590).
+		// be stippled.
 		if (fragment.ctrl & RSX_SHADER_CONTROL_POLYGON_STIPPLE) options |= COMPILER_OPT_ENABLE_STIPPLING;
 		if (vertex.ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS) options |= COMPILER_OPT_ENABLE_INSTANCING;
 
@@ -931,7 +931,7 @@ namespace mtl
 		}
 
 		// The variant is new.  Submit it now so a later draw finds it; this draw
-		// yields to the real pipeline (C17).
+		// yields to the real pipeline.
 		submit_vertex_shader(options);
 		return nullptr;
 	}
@@ -946,7 +946,7 @@ namespace mtl
 		auto shader = std::make_shared<interpreter_shader>();
 		m_vertex_shaders[options] = shader;
 
-		// PF-3: GLSL -> SPIR-V -> MSL is the part that used to run on the RSX
+		// GLSL -> SPIR-V -> MSL is the part that used to run on the RSX
 		// thread.  It moves to the link worker, which only needs the immutable
 		// options value; the draw sees the placeholder and yields until the library
 		// is ready.
@@ -1106,7 +1106,7 @@ namespace mtl
 			return;
 		}
 
-		// The base variants (LLD-shader-interpreter.md §9.3): both vertex control
+		// The base variants: both vertex control
 		// shapes, the textureless fragment and the four single-type identity
 		// mappings, at the one-output key.  A draw whose variant is not covered
 		// compiles it on first use.  The compiles are asynchronous, so the init
@@ -1128,7 +1128,7 @@ namespace mtl
 			submit_fragment_shader(fragment_key);
 		}
 
-		// PF-3: the eight control combinations (depth compare, depth bounds,
+		// The eight control combinations (depth compare, depth bounds,
 		// sample mask) are the remaining shape a first draw used to compile.  Link
 		// them all at init on the asynchronous compiler so a draw's first use only
 		// waits for the library it already has in flight.
@@ -1237,7 +1237,7 @@ namespace mtl
 		fragment_key.controls = request.controls;
 		fragment_key.mapping = request.mapping;
 
-		// N20: classify the two library variants.  A null entry means the source
+		// Classify the two library variants.  A null entry means the source
 		// could not be built at all (refused); a compiling entry is pending and a
 		// failed one is permanent.
 		const auto vertex_shader = try_vertex_shader(request.vertex_options);
@@ -1310,7 +1310,7 @@ namespace mtl
 		link_pipeline(pipeline, properties);
 
 		// A link that ran on this thread is ready now; one queued on the worker
-		// is not (C17).
+		// is not.
 		const u8 state = pipeline->link.load(std::memory_order_acquire);
 
 		if (state == interpreter_pipeline::failed)
@@ -1347,7 +1347,7 @@ namespace mtl
 
 		while (status == interpreter_status::pending && clock::now() < deadline)
 		{
-			// N20/R3-22: park on the stage that is still running.  The library
+			// Park on the stage that is still running.  The library
 			// and the link each signal their own condition variable, and the wait
 			// is bounded by this call's deadline.  The old yield loop spun the RSX
 			// thread for up to two seconds.

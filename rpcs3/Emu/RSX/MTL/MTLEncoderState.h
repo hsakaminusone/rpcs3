@@ -11,12 +11,12 @@
 
 namespace mtl
 {
-	// The per-draw encoder state (HLD-05 §3.5, corrected for the Metal 4 object
-	// model).  Metal 4 keeps every field here on MTL4::RenderCommandEncoder, so none
-	// of it enters a cached object (CONFLICTS.md C7).
+	// The per-draw encoder state, corrected for the Metal 4 object model.
+	// Metal 4 keeps every field here on MTL4::RenderCommandEncoder, so none of
+	// it enters a cached object.
 	//
-	// HLD-05 §3.5 lists cull mode and front face as pipeline fields.  That is wrong
-	// for Metal 4: MTL4::RenderPipelineDescriptor has no setCullMode, no
+	// Cull mode and front face are pipeline fields in the older Metal model.
+	// That is wrong for Metal 4: MTL4::RenderPipelineDescriptor has no setCullMode, no
 	// setFrontFacingWinding, no setTriangleFillMode and no depth/stencil attachment
 	// format setters (unlike the older MTL::RenderPipelineDescriptor).  All of those
 	// are encoder state in Metal 4, and this unit owns exactly that dynamic set:
@@ -33,7 +33,7 @@ namespace mtl
 		f32 depth_bias = 0.0f;
 		f32 depth_slope_scale = 0.0f;
 
-		// NV4097_SET_DEPTH_BOUNDS (MTLDepthStencil.h).  Dynamic encoder state, like
+		// NV4097_SET_DEPTH_BOUNDS.  Dynamic encoder state, like
 		// the clip mode.
 		f32 depth_bounds_min = 0.0f;
 		f32 depth_bounds_max = 1.0f;
@@ -43,7 +43,7 @@ namespace mtl
 
 		// The viewport depth range.  False when the range leaves [0,1]: the viewport
 		// depth range is clamped, so the vertex shader owns those values
-		// (LLD-raster invariant 4).
+		//
 		bool has_clip_range = false;
 		f64 znear = 0.0;
 		f64 zfar = 1.0;
@@ -51,10 +51,10 @@ namespace mtl
 		std::array<f32, 4> blend_color{};
 
 		// The attachment extent, which sets the viewport rectangle
-		// (LLD-raster §3.1, invariant 1).  clip_width/height are guest pixels;
+		// clip_width/height are guest pixels;
 		// raster_width/height are the same extent after resolution scaling, which
 		// is what the attachments and therefore the viewport actually are
-		// (VKGSRender.cpp:1312-1326).
+		//
 		u16 clip_width = 0;
 		u16 clip_height = 0;
 		u16 raster_width = 0;
@@ -63,13 +63,13 @@ namespace mtl
 		// The depth-stencil latch.  Metal 4 reaches depth state only through
 		// setDepthStencilState, so the latch is the key of a cached object and the
 		// cache, not the encoder, owns the compare function and the write flag
-		// (CONFLICTS.md C7).
+		//
 		depth_stencil_state depth_stencil{};
 	};
 
 	// The per-draw encoder state.  Two captures are equal when every field the
 	// encoder setters consume is equal, so the draw path can skip the setters the
-	// previous draw already applied to the same encoder (QW4/P-3).
+	// previous draw already applied to the same encoder.
 	bool operator==(const encoder_state& a, const encoder_state& b);
 
 	// Capture the per-draw encoder state from the core-decoded draw state.  It
@@ -81,9 +81,9 @@ namespace mtl
 
 	// Apply the state to the open encoder.  The scissor is the caller's: it comes
 	// from graph_engine::resolve_scissor, which owns the viewport-rect intersection,
-	// the window clamp and the invalid case (MTLRasterState.h).  `previous` is the
+	// the window clamp and the invalid case.  `previous` is the
 	// state the same encoder already carries; when it is non-null only the changed
-	// fields are re-applied (QW4/P-3).
+	// fields are re-applied.
 	void apply_encoder_state(MTL4::RenderCommandEncoder* encoder, const encoder_state& state, const MTL::ScissorRect& scissor, depth_stencil_cache& depth_cache,
 		bool native_depth_bounds, const encoder_state* previous = nullptr, const MTL::ScissorRect* previous_scissor = nullptr);
 }

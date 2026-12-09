@@ -17,7 +17,7 @@ namespace rsx
 
 	namespace
 	{
-		// F6: whether a guest range covers whole host pages.  Locking a section
+		// Whether a guest range covers whole host pages.  Locking a section
 		// that does not takes the neighbouring guest data in the same host page
 		// with it, which on Apple's 16 KB pages is the common case for a 4 KB
 		// guest texture unit: the neighbour's access faults on a page the section
@@ -65,7 +65,7 @@ namespace rsx
 		// typical 4 KB guest unit share its host page with a neighbour.  On a 4 KB
 		// host page most read-only sections would otherwise move to hash
 		// protection, which is a full-range hash per lookup on every backend
-		// (R3-7).  M-16: the Metal texture-cache traits own the condition, so a
+		// The Metal texture-cache traits own the condition, so a
 		// Vulkan or GL backend on the same host keeps the upstream strategy.
 		if (memory_range.length() < min_lockable_data_size ||
 			(requires_page_aligned_protection && !covers_host_pages(memory_range)))
@@ -203,7 +203,7 @@ namespace rsx
 		auto src = get_ptr<const char>(hash_range.start);
 		auto data64 = reinterpret_cast<const u64*>(src);
 
-		// PF-10: this runs for a section that cannot own its host pages, which on
+		// This runs for a section that cannot own its host pages, which on
 		// Apple silicon is most textures (16 KB host page over 4 KB guest units).
 		// The hash still covers every byte, but four independent FNV lanes break
 		// the serial multiply chain so the loop is limited by the load, not by the

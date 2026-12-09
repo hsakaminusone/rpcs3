@@ -11,8 +11,8 @@ namespace mtl
 {
 	namespace
 	{
-		// PF-13: `blend_state` has no operator==, so compare it field by field; a
-		// memcmp would read padding (MTLBlendState.h:15-40).  The comparison is on
+		// `blend_state` has no operator==, so compare it field by field; a
+		// memcmp would read padding.  The comparison is on
 		// the canonical key, so state that does not reach the descriptor cannot
 		// build a second pipeline.
 		bool same_blend_state(const blend_state& a, const blend_state& b)
@@ -75,7 +75,7 @@ namespace mtl
 		descriptor->setRasterSampleCount(properties.sample_count);
 
 		// Alpha-to-coverage and alpha-to-one are descriptor state in Metal 4, not
-		// encoder state (CONFLICTS.md C7).
+		// encoder state.
 		descriptor->setAlphaToCoverageState(properties.alpha_to_coverage ? MTL4::AlphaToCoverageStateEnabled : MTL4::AlphaToCoverageStateDisabled);
 		descriptor->setAlphaToOneState(properties.alpha_to_one ? MTL4::AlphaToOneStateEnabled : MTL4::AlphaToOneStateDisabled);
 
@@ -83,7 +83,7 @@ namespace mtl
 		descriptor->setInputPrimitiveTopology(properties.input_primitive_topology);
 
 		// The count is caller-supplied and color_target_mask is an unclamped popcount
-		// (MTLSurfaceState.cpp), so bound the walk by the write-mask array.  The blend
+		//, so bound the walk by the write-mask array.  The blend
 		// applier takes the same count, or the two would disagree.
 		const u32 attachment_count = std::min<u32>(properties.attachment_count, static_cast<u32>(properties.write_mask.size()));
 		const MTL::PixelFormat color_format = get_surface_color_format(properties.color_format);

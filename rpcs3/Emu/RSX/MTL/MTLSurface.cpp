@@ -21,10 +21,10 @@ namespace mtl
 {
 	// A content transfer fills a surface in its own encoder.  The heaps are untracked
 	// and Metal 4 encoders may overlap, so the transfer must complete before the
-	// encoder that next samples or loads the surface (HLD-03 §3.2).  The producer
+	// encoder that next samples or loads the surface.  The producer
 	// form is the one a render pass can encode: its own tile store follows the
 	// barrier, so the consumer form would leave the window the resolve path already
-	// closes this way (REVIEW-FINDINGS.md, B6).
+	// closes this way.
 	static void emit_content_barrier(MTL4::CommandEncoder* encoder, [[maybe_unused]] const surface& target, [[maybe_unused]] const char* reason)
 	{
 		// TODO(excise): level 2; a surface content transfer crossed a queue edge.
@@ -45,7 +45,7 @@ namespace mtl
 		}
 
 		// A transfer access reads the resolved data, because the multisample image is
-		// not a transfer source (texture_cache_helpers.h:752-761).
+		// not a transfer source.
 		return resolve_surface.get();
 	}
 
@@ -60,7 +60,7 @@ namespace mtl
 
 		// The cached views belong to the previous image.  A reused surface object
 		// can be re-created at a new extent, and a view of the old image would keep
-		// serving the old layout (T3).
+		// serving the old layout.
 		m_depth_mirror.reset();
 		m_stencil_view.reset();
 		m_resolve_stencil_view.reset();
@@ -73,7 +73,7 @@ namespace mtl
 		m_depth_mirror_pass = ~0u;
 
 		// The guest AA mode is always reported, so get_spp() stays the guest sample
-		// count (surface_store.h:646).  The host sample count follows the video
+		// count.  The host sample count follows the video
 		// configuration.
 		set_aa_mode(antialias);
 
@@ -83,7 +83,7 @@ namespace mtl
 
 		if (host_samples != requested_samples)
 		{
-			// C-13: the device rejected the guest sample count, so the surface is
+			// The device rejected the guest sample count, so the surface is
 			// single-sample.  Once per count, so a title that creates thousands of
 			// 2x surfaces still leaves one line that names the lost mode.
 			static std::atomic<u32> reported{0};
@@ -95,9 +95,9 @@ namespace mtl
 			}
 		}
 
-		// The guest row and the Metal row are two different numbers (HLD-02 §2.3).
+		// The guest row and the Metal row are two different numbers.
 		// native_pitch is the exploded row, because get_bpp() divides it by the
-		// sampled width (surface_utils.h:256).
+		// sampled width.
 		rsx_pitch = pitch;
 		native_pitch = static_cast<u32>(width) * bpp * samples_x;
 		queue_tag(address);
@@ -110,12 +110,11 @@ namespace mtl
 		descriptor->setWidth(scaled_w);
 		descriptor->setHeight(scaled_h);
 		descriptor->setSampleCount(host_samples);
-		// Apple disables lossless compression when PixelFormatView is set (C20), so
+		// Apple disables lossless compression when PixelFormatView is set, so
 		// the bit is granted only to the images that actually change their component
-		// layout: the stencil half of a combined depth-stencil surface
-		// (MTLSurface.cpp, stencil_view).  The channel-swizzle view (MTLHandles.cpp,
-		// get_view) keeps the pixel format, and an sRGB view is not a layout change
-		// in Apple's classification, so neither needs it (R3-39).
+		// layout: the stencil half of a combined depth-stencil surface.  The
+		// channel-swizzle view keeps the pixel format, and an sRGB view is not a
+		// layout change in Apple's classification, so neither needs it.
 		MTL::TextureUsage usage = MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead;
 
 		if (m_depth && rsx::is_depth_stencil_format(get_surface_depth_format()))
@@ -126,9 +125,9 @@ namespace mtl
 		descriptor->setUsage(usage);
 		assign(m_resources->new_texture(descriptor, MTL::StorageModePrivate));
 
-		// The resolved image persists and stays samplable (HLD-02 §2.2).  It is the
+		// The resolved image persists and stays samplable.  It is the
 		// guest sample mosaic, not an average: width*samples_x by height*samples_y,
-		// single-sample (T3).
+		// single-sample.
 		if (host_samples > 1)
 		{
 			descriptor->setTextureType(MTL::TextureType2D);
@@ -139,12 +138,12 @@ namespace mtl
 			// A colour mosaic is written by a compute kernel, a depth mosaic by a
 			// render pass; both are read back by shader code.  Only the stencil half
 			// of a combined depth mosaic needs a view that changes the component
-			// layout; a colour mosaic's sRGB view does not (R3-39).
+			// layout; a colour mosaic's sRGB view does not.
 			MTL::TextureUsage resolve_usage = MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead;
 
 			if (!depth && get_packed_word_layout(descriptor->pixelFormat()) == packed_word_layout::none)
 			{
-				// M-8: a packed mosaic is written by the colour render pass, so it
+				// A packed mosaic is written by the colour render pass, so it
 				// needs no ShaderWrite.  Granting it disabled lossless compression
 				// for no benefit.
 				resolve_usage |= MTL::TextureUsageShaderWrite;
@@ -161,7 +160,7 @@ namespace mtl
 
 		descriptor->release();
 
-		// Guest memory holds the contents until a draw writes the surface (HLD-02 §2.1).
+		// Guest memory holds the contents until a draw writes the surface.
 		memory_usage_flags = rsx::surface_usage_flags::attachment;
 		state_flags = rsx::surface_state_flags::erase_bkgnd;
 	}
@@ -172,7 +171,7 @@ namespace mtl
 		create(address, width, height, pitch, antialias, scaling, mtl::get_surface_color_format(format), rsx::get_format_block_size_in_bytes(format), false);
 
 		// The guest channel meaning of the format, so a sampled surface returns the
-		// channels the guest wrote (DEVIATIONS-SURFACE.md, S7).  The resolve image
+		// channels the guest wrote.  The resolve image
 		// carries the same format and therefore the same map.
 		const std::array<MTL::TextureSwizzle, 4> layout = mtl::get_surface_component_layout(format);
 		set_native_component_layout(layout);
@@ -268,7 +267,7 @@ namespace mtl
 		}
 
 		// The mirror is only stale when something wrote the depth surface since
-		// the copy (C-2).  It still belongs to the pass being prepared: recording
+		// the copy.  It still belongs to the pass being prepared: recording
 		// that lets a depth write inside the pass skip a second copy.
 		if (depth_mirror_is_current())
 		{
@@ -276,7 +275,7 @@ namespace mtl
 			return m_depth_mirror_id;
 		}
 
-		// PF-5: once the pass has its mirror, a depth write inside the pass must
+		// Once the pass has its mirror, a depth write inside the pass must
 		// not copy it again.  The pass cannot sample its own depth attachment, so
 		// a fresh copy would only split the pass and read the tile it is about to
 		// overwrite.
@@ -311,9 +310,9 @@ namespace mtl
 		// access that needs it: the draw's write barrier, the clear's barrier for
 		// an attachment the clear does not define, and the transfer/read barrier
 		// for a sample or a copy.  This is the same position GL and Vulkan take
-		// (GLRenderTargets.cpp:487-493, VKRenderTargets.cpp:948-958); doing the
+		// doing the
 		// load or clear here initialised every attachment at bind, including the
-		// ones a full clear was about to overwrite (P-15).
+		// ones a full clear was about to overwrite.
 		if (access_type == rsx::surface_access::gpu_reference)
 		{
 			return;
@@ -324,7 +323,7 @@ namespace mtl
 		// surface aliasing the range).  The shared store can only tell us that
 		// through force_data_load; the read-buffers configuration asks for the
 		// same test for every attachment.  VK/GL fold both into this check
-		// (VKRenderTargets.cpp:960-974, GLRenderTargets.cpp:498-507); without it
+		// without it
 		// the host image keeps serving contents the guest no longer holds.
 		const bool read_buffers_config = is_depth_surface()
 			? !!g_cfg.video.read_depth_buffer
@@ -388,13 +387,13 @@ namespace mtl
 
 		// The destination mosaic may be missing the writes of earlier passes.  A
 		// partial copy leaves the rest of it in place, so it must be brought
-		// forward first (VKRenderTargets.cpp:1099-1104).
+		// forward first.
 		if (msaa_flags & rsx::surface_state_flags::require_resolve)
 		{
 			resolve(cmd);
 		}
 
-		// The sample rects are the guest layout the copies operate on (T3).
+		// The sample rects are the guest layout the copies operate on.
 		const auto to_samples = [](surface* object, areai& rect)
 		{
 			if (object->sample_count() > 1)
@@ -405,18 +404,18 @@ namespace mtl
 
 		// An intact destination accepts every incoming source; otherwise a source
 		// that no longer holds its own data must not be blended in
-		// (VKRenderTargets.cpp:1049-1054).
+		//
 		const bool accept_all = last_use_tag && test();
 
 		// The background is installed at most once, whether the predicate pass
-		// asks for it or a covering copy is refused at encode time (R3-18).
+		// asks for it or a covering copy is refused at encode time.
 		bool initialised = false;
 
 		// The transfers land on top of the background, so it is initialised first,
-		// unless one of them supplies every texel (VKRenderTargets.cpp:1073-1087).
+		// unless one of them supplies every texel.
 		// Only a source the recorder can actually copy may suppress the background:
 		// a refused copy leaves heap garbage, which is the blocks-and-rectangles
-		// regression (N5).
+		// regression.
 		if (state_flags & rsx::surface_state_flags::erase_bkgnd)
 		{
 			bool covered = false;
@@ -465,7 +464,7 @@ namespace mtl
 			}
 			else
 			{
-				// L-22: the initialisation follows the access that asked for the
+				// The initialisation follows the access that asked for the
 				// barrier.  Forcing memory_write skipped the resolve image for a
 				// predicate-pass read, which left stale samples in it.
 				initialize_memory(cmd, access);
@@ -475,7 +474,7 @@ namespace mtl
 
 		// The sources must be resolved before the copy encoder opens: a depth
 		// resolve is its own render pass and would close the encoder the copies
-		// share (T3).
+		// share.
 		for (u32 index = first; index < old_contents.size(); ++index)
 		{
 			surface* source = static_cast<surface*>(old_contents[index].source);
@@ -501,7 +500,7 @@ namespace mtl
 		bool optimize_copy = true;
 		bool copied = false;
 		bool refused_cover = false;
-		// L-12: a refused covering copy leaves the destination undefined even when
+		// A refused covering copy leaves the destination undefined even when
 		// some other copy succeeded, so the cover's own outcome is tracked.
 		bool covered = false;
 
@@ -516,7 +515,7 @@ namespace mtl
 			}
 
 			// The source mosaic has to hold the data before it is read; it was
-			// resolved above, before the copy encoder opened (T3).
+			// resolved above, before the copy encoder opened.
 			region.init_transfer(this);
 			areai src = region.src_rect();
 			areai dst = region.dst_rect();
@@ -530,7 +529,7 @@ namespace mtl
 			// The two surfaces can hold the same guest bytes under different host
 			// formats: a depth target later read as colour, or a colour target
 			// aliasing a depth surface.  One typeless route covers every case
-			// (T6).
+			// 
 			command_recorder::typeless_region src_region{};
 			src_region.image = source->get_surface(rsx::surface_access::transfer_read)->value();
 			src_region.rect = src;
@@ -545,7 +544,7 @@ namespace mtl
 
 			// Only a copy that ran counts.  A refusal leaves the destination
 			// uninitialised, so it must not inherit the tag or the stencil flags,
-			// and the background has to cover it (N5).
+			// and the background has to cover it.
 			const bool ok = cmd.copy_typeless(cmd, src_region, dst_region) ||
 				scaled_typeless_copy(cmd, source, src_region, dst_region);
 
@@ -558,7 +557,7 @@ namespace mtl
 			if (covers)
 			{
 				// A covering copy defines the whole image, stencil included
-				// (VKRenderTargets.cpp:1078-1080).
+				//
 				covered = true;
 				stencil_init_flags = source->stencil_init_flags;
 			}
@@ -570,13 +569,13 @@ namespace mtl
 
 		// The predicate pass above believed a covering source would supply the
 		// image, but its copy was refused at encode time.  The target still holds
-		// placement-heap garbage, so clear it rather than mark it valid (N5).  A
+		// placement-heap garbage, so clear it rather than mark it valid.  A
 		// partial copy does not rescue the region the cover would have written,
-		// so only a covering copy that succeeded suppresses the clear (L-12).
+		// so only a covering copy that succeeded suppresses the clear.
 		if (refused_cover && !covered)
 		{
 			// The background is only missing when the predicate pass did not
-			// install it; clearing twice would discard a valid image (R3-18).
+			// install it; clearing twice would discard a valid image.
 			if (!initialised)
 			{
 				state_flags |= rsx::surface_state_flags::erase_bkgnd;
@@ -593,10 +592,10 @@ namespace mtl
 		// through `scale_image`, and `initialize_memory` can clear through a render
 		// pass, so either may have ended the compute encoder opened above.  The
 		// recorder is the authority: reopen one for the producer barrier instead of
-		// using the stale pointer (R3-4).
+		// using the stale pointer.
 		if (copied)
 		{
-			// L-25: only a copy that is still in the open compute encoder needs the
+			// Only a copy that is still in the open compute encoder needs the
 			// producer barrier.  `scale_image` renders through a pass, which closed
 			// the encoder and carries the barrier itself, so opening an encoder that
 			// holds nothing but the barrier would add a pass for no ordering.
@@ -609,8 +608,8 @@ namespace mtl
 		if (!newest_tag) [[unlikely]]
 		{
 			// No source held valid data, so the contents are undefined
-			// (VKRenderTargets.cpp:1118-1125).  A clear already performed above
-			// is the same definition, so it is not repeated (R3-18).
+			// A clear already performed above
+			// is the same definition, so it is not repeated.
 			if (!initialised)
 			{
 				clear_rw_barrier();
@@ -630,7 +629,7 @@ namespace mtl
 		}
 
 		// The copy filled the mosaic, so the multisampled image must be scattered
-		// from it before the draw that follows (VKRenderTargets.cpp:1140-1144).
+		// from it before the draw that follows.
 		if (access == rsx::surface_access::shader_write)
 		{
 			unresolve(cmd);
@@ -646,7 +645,7 @@ namespace mtl
 		}
 
 		// The depth pass scales two whole images, so a depth route needs a region
-		// that covers both of them (M-5).
+		// that covers both of them.
 		const auto covers = [](const command_recorder::typeless_region& region)
 		{
 			return region.rect.x1 == 0 && region.rect.y1 == 0 &&
@@ -655,7 +654,7 @@ namespace mtl
 		};
 
 		// Same host format: the scaler is the whole copy.  A depth image goes
-		// through the depth pass instead of the colour scaler (M-5).
+		// through the depth pass instead of the colour scaler.
 		if (src.image->pixelFormat() == dst.image->pixelFormat())
 		{
 			if (!is_depth_format(src.image->pixelFormat()))
@@ -677,7 +676,7 @@ namespace mtl
 		// A different format needs the conversion into a destination-format
 		// temporary first, so the route exists only when that typeless copy does.
 		// Promising it otherwise would clear the target in the predicate pass and
-		// then refuse the copy (R3-18).
+		// then refuse the copy.
 		command_recorder::typeless_region converted = dst;
 		converted.rect = areai{0, 0, dst.rect.x2 - dst.rect.x1, dst.rect.y2 - dst.rect.y1};
 
@@ -724,7 +723,7 @@ namespace mtl
 		// Same host format: the scaler is the whole copy.  This is the common
 		// resolution-scale and MSAA-to-single-sample inheritance.  A depth image
 		// cannot be a colour attachment, so it uses the depth pass and, for a
-		// combined format, exports the source's stencil plane too (M-5).
+		// combined format, exports the source's stencil plane too.
 		if (src.image->pixelFormat() == dst.image->pixelFormat())
 		{
 			if (is_depth_format(src.image->pixelFormat()))
@@ -753,7 +752,7 @@ namespace mtl
 		// Different formats: convert the source into a temporary in the destination
 		// format at the destination's guest size, then scale that into the target.
 		// The conversion is the same typeless route, so a depth↔colour source works
-		// and a texel-width change is the equal-byte-row copy (N5, N6).
+		// and a texel-width change is the equal-byte-row copy.
 		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
 			dst_format, static_cast<NS::UInteger>(dst_w), static_cast<NS::UInteger>(dst_h), false);
 		descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
@@ -787,7 +786,7 @@ namespace mtl
 		{
 			// The temporary now holds the destination depth encoding; scale it into
 			// the host image with the depth pass, exporting its stencil plane when
-			// the format is combined (M-5).  The pass scales whole images, so a
+			// the format is combined.  The pass scales whole images, so a
 			// partial inheritance cannot take this route.
 			if (!covers(src) || !covers(dst))
 			{
@@ -825,7 +824,7 @@ namespace mtl
 		MTL_PERF_SCOPE(1, "surface/init memory");
 		if (needs_cpu_upload())
 		{
-			// C-15: a load that could not read or decode the guest range used to
+			// A load that could not read or decode the guest range used to
 			// fall through, and this function then marked the surface ready over
 			// whatever the freshly allocated image held.  Clear to the format
 			// default instead, so a failed load serves defined contents.
@@ -846,17 +845,17 @@ namespace mtl
 		{
 			// Default-initialise without loading: a fresh image holds undefined
 			// contents and the read-buffers configuration is off
-			// (VKRenderTargets.cpp:817-828).
+			//
 			clear_memory(cmd, this);
 
 			if (sample_count() > 1 && access.is_transfer_or_read())
 			{
 				// Only the resolve target matters when it is read
-				// (VKRenderTargets.cpp:820-825).
+				//
 				clear_memory(cmd, resolve_surface.get());
 			}
 
-			// A clear defines every sample (VKRenderTargets.cpp:829) (N13).
+			// A clear defines every sample.
 			msaa_flags = rsx::surface_state_flags::ready;
 		}
 
@@ -879,7 +878,7 @@ namespace mtl
 			MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
 			depth->setTexture(target->value());
 			depth->setLoadAction(MTL::LoadActionClear);
-			// B-4: the recorder chooses the action at the pass close.
+			// The recorder chooses the action at the pass close.
 			depth->setStoreAction(MTL::StoreActionUnknown);
 			depth->setClearDepth(1.0);
 
@@ -928,9 +927,9 @@ namespace mtl
 		texture* target = get_surface(rsx::surface_access::transfer_read);
 
 		// A multisampled surface uploads into its sample mosaic, not into the
-		// multisampled image: the guest bytes are the mosaic (T3).  The guest grid
+		// multisampled image: the guest bytes are the mosaic.  The guest grid
 		// is the sample grid even when host MSAA is off, so the upload goes into a
-		// guest-sized temporary and the scaler moves it into the host image (N12).
+		// guest-sized temporary and the scaler moves it into the host image.
 		const u32 guest_w = get_surface_width<rsx::surface_metrics::samples>();
 		const u32 guest_h = get_surface_height<rsx::surface_metrics::samples>();
 		u32 target_w = guest_w;
@@ -946,7 +945,7 @@ namespace mtl
 				// The guest bytes are a guest-grid image whatever the host scale or
 				// MSAA setting is.  Upload into a guest-sized temporary and scale it
 				// into the host image; a depth temporary goes through the depth pass
-				// (N12/F-4).
+				// 
 				MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(
 					target->pixel_format(), guest_w, guest_h, false);
 				descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
@@ -963,7 +962,7 @@ namespace mtl
 				}
 				else
 				{
-					// F-4: without the temporary the host grid may exceed the guest
+					// Without the temporary the host grid may exceed the guest
 					// range the decode reads from.  A decode that would read past the
 					// guest bytes is replaced by a clear, which is defined and cheap.
 					target_w = static_cast<u32>(upload->value()->width());
@@ -1017,7 +1016,7 @@ namespace mtl
 			if (rsx::is_depth_stencil_format(depth_format))
 			{
 				// The stencil plane is a separate aspect, so it is a second upload
-				// (T7).  Both are blits in this encoder, and Metal 4 tracks no
+				// Both are blits in this encoder, and Metal 4 tracks no
 				// hazards, so the depth copy is ordered before the stencil copy.
 				const u32 stencil_pitch = target_w;
 				const command_recorder::upload_allocation stencil_staging =
@@ -1084,7 +1083,7 @@ namespace mtl
 		}
 		else
 		{
-			// T2: the guest word is exchanged only when the surface format's own
+			// The guest word is exchanged only when the surface format's own
 			// swap flag says so, exactly as VK does.  A depth surface is always
 			// stored big-endian by the guest.  The word width still follows the
 			// channel width, not the texel width.
@@ -1095,7 +1094,7 @@ namespace mtl
 			{
 				// The guest window is big-endian and holds the surface planes back
 				// to back.  A GPU swap in the staging buffer avoids dispatching on
-				// guest memory, and avoids touching the window from the CPU (T2).
+				// guest memory, and avoids touching the window from the CPU.
 				const u64 staging_size = static_cast<u64>(rsx_pitch) * target_h;
 				const command_recorder::upload_allocation staging = cmd.alloc_upload(staging_size, 4);
 
@@ -1105,12 +1104,12 @@ namespace mtl
 					return false;
 				}
 
-				// C-16: the exchange path is chosen before the fill is encoded.  The
+				// The exchange path is chosen before the fill is encoded.  The
 				// GPU copy would otherwise be in flight when the CPU path discovered
 				// the kernel was unavailable and wrote the same bytes.
 				if (cmd.can_swap_bytes(element_size))
 				{
-					// R1-window: a range that was mapped after the window import resolves
+					// Window: a range that was mapped after the window import resolves
 					// to its own import; the common case is still the window.
 					u32 source_offset = base_addr;
 					MTL::Buffer* source = m_resources->guest_buffer_for(base_addr, staging_size, source_offset);
@@ -1141,8 +1140,8 @@ namespace mtl
 			}
 			else
 			{
-				// The guest address is the offset into the guest window (HLD-02 §3.5),
-				// unless a later mapping gave the range its own import (R1-window).
+				// The guest address is the offset into the guest window,
+				// unless a later mapping gave the range its own import.
 				const u64 guest_size = static_cast<u64>(rsx_pitch) * target_h;
 				u32 source_offset = base_addr;
 				MTL::Buffer* source = m_resources->guest_buffer_for(base_addr, guest_size, source_offset);
@@ -1156,12 +1155,12 @@ namespace mtl
 		if (sample_count() > 1)
 		{
 			// The upload defines every sample, so it replaces any stale resolve
-			// request instead of adding to it (N13).
+			// request instead of adding to it.
 			msaa_flags = rsx::surface_state_flags::require_unresolve;
 		}
 
 		// The guest-sized upload is complete; move it into the host image when the
-		// two differ (N12/F-4).  The depth path also needs the temporary's stencil
+		// two differ.  The depth path also needs the temporary's stencil
 		// view so the pass can export both planes.
 		if (scaled)
 		{
@@ -1231,7 +1230,7 @@ namespace mtl
 		MTL_PROBE_HISTOGRAM(2, "surface resolve samples", sample_count(), "sample count");
 
 		// The guest layout is a sample mosaic, so the resolve scatters the
-		// multisampled image instead of averaging it (T3).
+		// multisampled image instead of averaging it.
 		if (m_depth)
 		{
 			const bool combined = rsx::is_depth_stencil_format(get_surface_depth_format());
@@ -1274,7 +1273,7 @@ namespace mtl
 		}
 
 		// A multisample image cannot be a compute destination, so the mosaic is
-		// scattered back with one invocation per sample (T3).
+		// scattered back with one invocation per sample.
 		if (m_depth)
 		{
 			const bool combined = rsx::is_depth_stencil_format(get_surface_depth_format());
@@ -1307,34 +1306,6 @@ namespace mtl
 		}
 
 		return true;
-	}
-
-	surface_write_range clip_surface_write_range(u32 src_offset, u32 write_length, u32 pitch, u32 height)
-	{
-		surface_write_range range{};
-
-		if (!write_length || !pitch || !height)
-		{
-			return range;
-		}
-
-		const u64 begin = src_offset;
-		const u64 end = begin + write_length;
-		const u64 first_row = std::min<u64>(begin / pitch, height);
-		const u64 last_row = std::min<u64>((end + pitch - 1) / pitch, height);
-
-		if (first_row >= last_row)
-		{
-			return range;
-		}
-
-		range.first_row = static_cast<u32>(first_row);
-		range.rows = static_cast<u32>(last_row - first_row);
-		range.row_offset = static_cast<u32>(begin - first_row * pitch);
-
-		const u64 span = static_cast<u64>(range.rows) * pitch;
-		range.bytes = static_cast<u32>(std::min<u64>(write_length, span - range.row_offset));
-		return range;
 	}
 
 	// Nearest-neighbour resample of one row between planes of different widths.

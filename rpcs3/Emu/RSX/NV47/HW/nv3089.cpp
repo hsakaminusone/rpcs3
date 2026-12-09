@@ -38,7 +38,7 @@ namespace rsx
 			// hardware's default is 1.0, and a scale of zero cannot be a request:
 			// the subpixel correction below divides by it, and a copy with a zero
 			// scale transfers nothing.  The decoder reports the register as 0
-			// (rsx_decode.h:2044) and expects the trigger to say so, so say it here
+			// and expects the trigger to say so, so say it here
 			// and then use the default.
 			const f32 raw_scale_x = REGS(ctx)->blit_engine_ds_dx();
 			const f32 raw_scale_y = REGS(ctx)->blit_engine_dt_dy();

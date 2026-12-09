@@ -762,7 +762,7 @@ namespace rsx
 			{
 				// The backend reported a clean failure; stopping here avoids
 				// dereferencing a half-initialized device and leaves the error in the
-				// log for the UI (N52).
+				// log for the UI.
 				rsx_log.error("RSX: the renderer failed to initialize; stopping the RSX thread");
 				state += cpu_flag::exit;
 				return;
@@ -1781,7 +1781,7 @@ namespace rsx
 
 		const u64 current_time = get_system_time();
 
-		// The discriminating capture of a desync (RR7-FREEZE-FORENSICS.md §8.1).
+		// The discriminating capture of a desync.
 		// TODO(excise): level 1; the whole capture block is diagnostic and goes
 		// with the probe work.  The shared code only gathers the data and hands
 		// it to the backend through on_fifo_desync; the Metal 4 backend prints

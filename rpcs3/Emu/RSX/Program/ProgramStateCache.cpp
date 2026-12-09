@@ -510,7 +510,7 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 	{
 		const auto inst = v128::loadu(instBuffer, index);
 		const auto d0 = OPDEST::from_be32(inst._u32[0]);
-		const auto opcode_hi = (inst._u32[2] >> 23u) & 0x1u; // SRC1::from_be32(inst._u32[2]).opcode_hi
+		const auto opcode_hi = (inst._u32[2] >> 23u) & 0x1u; //:from_be32(inst._u32[2]).opcode_hi
 		const auto opcode = static_cast<rsx::assembler::FP_opcode>(d0.opcode | (opcode_hi << 6));
 
 		switch (opcode)
@@ -753,7 +753,7 @@ namespace rsx
 #endif
 		// EXCISE-BEGIN fp-literal-stray allow-control-flow: the stray census returns before the program continues
 		// TODO(excise): level 5; the per-lane stray census.  `bswap32-all` proved
-		// the trailing-pair literal is family-wide (F24); this asks whether the
+		// the trailing-pair literal is family-wide; this asks whether the
 		// *same* byte reversal lurks in any other constant quad, which the
 		// narrow correction never visits and `literal watch` never reads.  A lane is a candidate
 		// when it is implausible as the fill produced it but plausible under

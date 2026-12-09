@@ -1169,10 +1169,20 @@ def transform_cmake(text: str, path: str) -> Result:
 JOINED_ARTIFACT_RE = re.compile(r"\{\s*//\s*TODO\(excise\)")
 # RE-5: a release path reads its configuration, not the environment.
 GETENV_RE = re.compile(r"\b(?:std::)?getenv\s*\(")
-# RE-5: identifiers and file:line citations belong to the design docs.
-INTERNAL_ID_RE = re.compile(r"\b(?:HLD-\d+|[A-Z]{1,3}-?\d{1,3})\b")
+# RE-5: identifiers and file:line citations belong to the design docs.  The id
+# pattern matches the shapes internal tags actually take (a dashed tag such as
+# ST-3, or a known no-dash prefix such as SY14), not every letter-plus-digit
+# token: public API and hardware names such as MTL4, F12, FS0, FP16, D24 and
+# Apple10 are legitimate comment vocabulary and must not trip the gate.
+INTERNAL_ID_RE = re.compile(
+    r"\b(?:(?!(?:IEEE|UTF)-)[A-Z]{1,4}\d*-\d{1,4}(?!\d)|(?:SY|MR|TX|SF|WA)\d{1,3}|L\d{2}|N\d{1,2}|C\d{1,2}|F\d(?!\d))\b")
 FILE_LINE_RE = re.compile(r"\b[A-Za-z_]\w*\.(?:cpp|h|hpp|mm|m|c):\d+")
-DOCS_CITATION_RE = re.compile(r"docs/research")
+DOCS_CITATION_RE = re.compile(r"docs/research|\b[A-Za-z_][\w-]*\.md\b")
+# The Metal tree is authored here, so its comments may not name a source file
+# at all, nor cite a design document by section.  Shared backend files keep
+# the wider upstream vocabulary and are held only to the patterns above.
+MTL_FILE_RE = re.compile(r"\b[A-Za-z_][\w-]*\.(?:cpp|h|hpp|mm)\b")
+MTL_SECTION_RE = re.compile(r"§\d")
 
 
 def lint_files(root: Path, files: list[str], texts: dict[str, str], deleted: set[str]) -> list[tuple[str, int, str, str]]:
@@ -1232,22 +1242,25 @@ def comment_spans(text: str) -> list[tuple[int, int]]:
 
 
 def prose_problems(transformed: dict[str, str], deleted: set[str]) -> list[tuple[str, int, str, str]]:
-    """RE-5, opt-in until the existing comments are rewritten (H-3).
-
-    The release tree may not name internal design ids, cite a source line, or
-    point at ``docs/research``; a reader of the public tree has none of them.
-    """
+    """A comment must be self-contained: the release tree may not name internal
+    design ids, cite a source line, or point at a design document; a reader of
+    the public tree has none of them."""
     problems: list[tuple[str, int, str, str]] = []
 
     for rel, text in transformed.items():
         if rel in deleted or not rel.endswith(CODE_SUFFIXES) or not rel.startswith("rpcs3/Emu/RSX/"):
             continue
 
+        patterns = [("internal id in comment", INTERNAL_ID_RE),
+                    ("file:line citation in comment", FILE_LINE_RE),
+                    ("docs/research citation", DOCS_CITATION_RE)]
+        if rel.startswith("rpcs3/Emu/RSX/MTL/"):
+            patterns += [("source file named in comment", MTL_FILE_RE),
+                         ("design section citation in comment", MTL_SECTION_RE)]
+
         for start, end in comment_spans(text):
             comment = text[start:end]
-            for label, pattern in (("internal id in comment", INTERNAL_ID_RE),
-                                   ("file:line citation in comment", FILE_LINE_RE),
-                                   ("docs/research citation", DOCS_CITATION_RE)):
+            for label, pattern in patterns:
                 if pattern.search(comment):
                     problems.append((rel, line_of(text, start), label, comment.strip()[:160]))
                     break
@@ -1721,7 +1734,7 @@ def shared_code_report(original: dict[str, str], transformed: dict[str, str], de
     return report
 
 
-def cmd_check(root: Path, json_out: str | None, allow_orphans: bool = False, prose: bool = False) -> int:
+def cmd_check(root: Path, json_out: str | None, allow_orphans: bool = False, prose: bool = True) -> int:
     original, transformed, deleted, edits, reviews = build_plan(root)
     problems = lint_files(root, tracked_files(root), transformed, deleted)
     orphans = find_orphans(original, transformed, deleted)
@@ -2211,8 +2224,10 @@ def main() -> int:
     ap.add_argument("--previous", default="origin/release/metal4",
                     help="the release ref the new commit descends from (default: origin/release/metal4)")
     ap.add_argument("--push", action="store_true", help="push the release commit (fast-forward only)")
-    ap.add_argument("--prose", action="store_true",
-                    help="also reject internal ids and source citations in comments (RE-5)")
+    ap.add_argument("--prose", action="store_true", default=True,
+                    help="reject internal ids and source citations in comments (default; kept for compatibility)")
+    ap.add_argument("--no-prose", dest="prose", action="store_false",
+                    help="skip the comment-prose gate")
     args = ap.parse_args()
 
     if args.command == "selftest":

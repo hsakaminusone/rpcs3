@@ -6,12 +6,12 @@
 
 namespace mtl
 {
-	// The vertex-stage MTL4ArgumentTable index map (LLD-vertex §3.0).  The numbers are
+	// The vertex-stage MTL4ArgumentTable index map.  The numbers are
 	// the RSX shader ABI (inventory/out/rsx_binding_slots.csv).  The Metal backend
 	// repeats them because the ABI is shared, not because it reuses the Vulkan slot
-	// header (VK/vkutils/pipeline_binding_table.h).
+	// header.
 	//
-	// Slot 6 is the volatile half of the two-stream split (LLD-vertex §3.0); the
+	// Slot 6 is the volatile half of the two-stream split; the
 	// shared slot list stops at 5.
 	enum vertex_slot : u32
 	{
@@ -24,7 +24,7 @@ namespace mtl
 		vertex_textures_slot = 12,      // VTF units 0..3
 	};
 
-	// The VTF units sit at 12+id (LLD-vertex §3.0); there are four
+	// The VTF units sit at 12+id; there are four
 	// (rsx::limits::vertex_textures_count).
 	constexpr u32 vertex_texture_slot(u32 index)
 	{

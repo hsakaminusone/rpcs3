@@ -9,7 +9,7 @@
 namespace mtl
 {
 	// The counts are repeated in the header so it needs no RSX include; assert they
-	// have not drifted from the RSX limits (rsx_utils.h:38-39).
+	// have not drifted from the RSX limits.
 	static_assert(static_cast<u32>(fragment_texture_count) == static_cast<u32>(rsx::limits::fragment_textures_count));
 	static_assert(static_cast<u32>(vertex_texture_count) == static_cast<u32>(rsx::limits::vertex_textures_count));
 
@@ -43,8 +43,9 @@ namespace mtl
 		// is written; afterwards only a changed value is written.
 		const bool first_bind = !m_has_bound[stage];
 		bool changed = false;
-		// REVIEW VI §7.7: the scope of the table diffing, so a coverage run can
-		// report how many encoder-visible writes a draw actually costs.
+		// Count the writes so a coverage run can report how many
+		// encoder-visible writes a draw actually costs: this is the scope of
+		// the table diffing.
 		u32 unit_writes = 0;
 		u32 slot_writes = 0;
 
@@ -80,7 +81,7 @@ namespace mtl
 		// A unit's image and its state are two entries, and they take different
 		// indices: MSL caps the sampler index at 15 while the RSX ABI puts every unit
 		// at 12 or above, so the state takes the unit's position inside the stage's
-		// texture range (MTLArgumentBinds.h, texture_sampler_index).  A depth-as-
+		// texture range.  A depth-as-
 		// texture entry takes one index and no sampler at all (slot_has_sampler),
 		// because its MSL form reads the image directly.  The rule lives in the
 		// header so the writer and the table shape cannot disagree.
@@ -88,7 +89,7 @@ namespace mtl
 		{
 			// Zero is a binding here.  It clears the slot when a unit becomes
 			// disabled, or when a new frame slot starts from the null table
-			// (DEVIATIONS-TEXTURE.md, B3).  setTexture(null) and
+			// setTexture(null) and
 			// setSamplerState(null) are legal; the local probe checked both.
 			if (first_bind || value.texture._impl != old.texture._impl)
 			{
@@ -142,8 +143,7 @@ namespace mtl
 				}
 
 				// The depth-as-texture inputs take one index each and carry no sampler:
-				// their MSL form is a separate texture read with read() (REVIEW-FINDINGS.md
-				// A9; MTLFragmentProgram.cpp declares them and reads them that way), so the
+				// their shader form is a separate texture read with read(), so the
 				// writer binds the image only.
 				for (u32 index = 0; index < fragment_texture_count; ++index)
 				{
@@ -157,7 +157,7 @@ namespace mtl
 		m_bound[stage] = binds;
 		m_has_bound[stage] = true;
 
-		// TODO(excise): level 2; the per-draw table cost §7.7 removes.
+		// TODO(excise): level 2; the per-draw table cost the diffing removes.
 		MTL_PROBE_TOTAL(2, "argtable/slot writes", slot_writes);
 		MTL_PROBE_TOTAL(2, "argtable/unit writes", unit_writes);
 		MTL_PROBE_TOTAL(2, "argtable/binds", 1);
@@ -179,8 +179,7 @@ namespace mtl
 		// The interpreter draws into its own tables, so nothing else ever writes
 		// the compact range; the two caches stay separate.  `bind` writes only the
 		// named slots here: the compact sampler arrays own the texture range, and
-		// their unit order is baked into the shader (LLD-shader-interpreter §4.2,
-		// §7.1).
+		// their unit order is baked into the shader.
 		bool changed = bind(table, vertex_stage, binds, false);
 		const u32 stage = vertex_stage ? 0u : 1u;
 

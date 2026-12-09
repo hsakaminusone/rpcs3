@@ -52,9 +52,10 @@ namespace mtl
 		constexpr u32 fsr_rcas_constants_size = 16;
 		constexpr u32 fsr_alignment = 16;
 
-		// FSR 1, float path, as MSL.  This is a restatement of AMD's ffx_fsr1.h
-		// (MIT), which the Vulkan and OpenGL backends compile from
-		// Program/Upscalers/FSR1/fsr_ubershader.glsl.  The structure, the order of
+		// FSR 1, float path, as MSL.  This is a restatement of AMD's FSR 1
+		// reference header (MIT), which the Vulkan and OpenGL backends compile
+		// from their shared
+		// ubershader source.  The structure, the order of
 		// every arithmetic operation and the two exponent approximations are kept
 		// line for line: FSR is defined by its exact taps, so a "cleaner" formulation
 		// is a different upscaler.
@@ -474,7 +475,7 @@ kernel void fsr_rcas_kernel(texture2d<float, access::read> source [[texture(@FSR
 		descriptor->setSource(NS::String::string(source.c_str(), NS::UTF8StringEncoding));
 
 		// The upscaler is small and bandwidth-bound, so it takes the precise mode
-		// unconditionally instead of inheriting the pipeline maths setting (U1).
+		// unconditionally instead of inheriting the pipeline maths setting.
 		MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
 		options->setMathMode(MTL::MathModeSafe);
 		descriptor->setOptions(options);
@@ -704,7 +705,7 @@ kernel void fsr_rcas_kernel(texture2d<float, access::read> source [[texture(@FSR
 		}
 
 		// The constants are the reference CPU helpers, exactly as the Vulkan pass
-		// builds them (fsr_pass.cpp:150-160, :193-199).
+		// builds them.
 		u32 easu_offset = 0;
 		auto* easu = static_cast<u32*>(constants.overlay_uniform_ring().alloc(fsr_easu_constants_size, easu_offset, fsr_alignment));
 		u32 rcas_offset = 0;
@@ -721,7 +722,7 @@ kernel void fsr_rcas_kernel(texture2d<float, access::read> source [[texture(@FSR
 			static_cast<f32>(width), static_cast<f32>(height));
 
 		// 0 is the sharpest with 2 being the chosen limit, and each progressive unit
-		// halves the sharpening intensity (fsr_pass.cpp:193-199).
+		// halves the sharpening intensity.
 		FsrRcasCon(&rcas[0], fsr::rcas_attenuation(g_cfg.video.rcas_sharpening_intensity));
 
 		MTL4::ComputeCommandEncoder* encoder = recorder.open_compute();
@@ -732,7 +733,7 @@ kernel void fsr_rcas_kernel(texture2d<float, access::read> source [[texture(@FSR
 		}
 
 		// The source was written by the frame's own encoders, so the read needs the
-		// queue form of the edge (HLD-03 §2.1 item 6).
+		// queue form of the edge.
 		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true });
 
 		// Only EASU gathers, so only its table carries the sampler.

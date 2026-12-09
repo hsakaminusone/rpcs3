@@ -14,7 +14,7 @@
 
 namespace mtl
 {
-	// The stage mask of one RSX access (HLD-03 §2.4).  The producer and consumer
+	// The stage mask of one RSX access.  The producer and consumer
 	// columns of that table are the same mask for every row, so one function serves
 	// both.  vertex_stage selects the vertex half of the two shader rows.
 	MTL::Stages access_stages(rsx::surface_access access, bool vertex_stage);
@@ -47,11 +47,11 @@ namespace mtl
 	}
 
 	// The hazard-derived pass scheduler.  It is an optimiser, not the correctness
-	// authority (METAL4-ARCH-REDESIGN-2026-11-09.md C6).
+	// authority.
 	//
 	// Metal 4 tracks no hazards anywhere, so correctness comes from the recorder:
 	// every encoder ends with a producer-scope ALL->ALL device barrier, and the
-	// framebuffer/pass key decides when a draw may share an encoder (C1/C2).  A
+	// framebuffer/pass key decides when a draw may share an encoder.  A
 	// wrong note can therefore cost a barrier or a pass, never a missing one.
 	// Within a pass the scheduler may still order a resource it saw written and
 	// then read; outside it the boundary already orders everything.
@@ -73,7 +73,7 @@ namespace mtl
 	{
 	public:
 		// A frame boundary retires every record, so an edge cannot leak across it
-		// (HLD-03 §5).
+		//
 		void begin_frame();
 
 		// Start a pass.  A pass boundary orders nothing: only barriers do.
@@ -103,7 +103,7 @@ namespace mtl
 		// records the new pass.
 		bool emit_split_barriers(MTL4::CommandEncoder* encoder);
 
-		// An explicit request from the texture cache (I4).  A cyclic reference samples
+		// An explicit request from the texture cache.  A cyclic reference samples
 		// a surface an earlier pass of this frame wrote, so the pair is a queue-scope
 		// edge: the writer's tile has flushed and only the encoder that opens after
 		// the consuming resolve can carry it.  The request is pushed onto the carried

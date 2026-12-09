@@ -327,7 +327,7 @@ void VertexProgramDecompiler::AddCodeCond(const std::string& lhs, const std::str
 		return;
 	}
 
-	// NOTE: x = _select(x, y, cond) is equivalent to x = cond? y : x;
+	// NOTE: x = _select(x, y, cond) is equivalent to x = cond? y: x;
 	const auto dst_var = ShaderVariable(lhs);
 	const auto raw_cond = dst_var.add_mask(GetRawCond());
 	const auto cond = dst_var.match_size(raw_cond);
@@ -558,7 +558,7 @@ std::string VertexProgramDecompiler::Decompile()
 		AddCode(fmt::format("int jump_position = %u;", jump_position));
 		if (properties.bounded_branch_loop)
 		{
-			// ST-7: the guest can branch back to the same instruction forever, and
+			// The guest can branch back to the same instruction forever, and
 			// garbage ucode can do the same.  Bound the loop and clip the vertex if
 			// it is exceeded: 544 instructions x 8, the same budget the interpreter
 			// uses.

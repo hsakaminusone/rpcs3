@@ -65,7 +65,7 @@ namespace mtl
 		// Metal keeps no swizzle on the base texture, so a view is wanted whenever the
 		// composed map is not the identity.  An identity remap alone does not settle it:
 		// a format whose host channel order differs from the guest's still needs the view
-		// (glutils/image.cpp:481-490 applies the same map to the GL texture itself).
+		//
 		if (layout == identity_layout)
 		{
 			return this;
@@ -82,7 +82,7 @@ namespace mtl
 		// six faces are its slice range, not six 2D array elements.  A 3D view
 		// uses depth for the slice range; a 2D array uses its array length.
 		// Forcing a cube to 2D makes a texturecube sampling declaration read only
-		// one face (B6, REVIEW-FINDINGS.md B14/TX7).
+		// one face.
 		MTL::TextureType type = source_type;
 		if (sample_count() > 1)
 		{
@@ -105,7 +105,7 @@ namespace mtl
 
 		if (!view->value())
 		{
-			// G-2: a failed view allocation must not become a nil image the shader
+			// A failed view allocation must not become a nil image the shader
 			// reads.  Fall back to the unswizzled base image, which is valid.
 			rsx_log.error("Metal 4: a texture view could not be created; using the base image");
 			return this;
@@ -123,10 +123,10 @@ namespace mtl
 			return this;
 		}
 
-		// C-33: the view is built from the root image, never from a swizzled
+		// The view is built from the root image, never from a swizzled
 		// view.  A view of a view asks Metal to compose two channel maps, which it
 		// may do, so an sRGB view of a remapped section could sample permuted
-		// channels (P2 T8 caveat).  The channel map the unit asked for is already
+		// channels.  The channel map the unit asked for is already
 		// composed on this object, so the root can carry it directly.
 		texture* root = (m_image != this) ? m_image : this;
 
@@ -161,7 +161,7 @@ namespace mtl
 			channels);
 
 		// A view the device refused is not a usable image; the caller keeps the
-		// root rather than binding a null view (F-2).
+		// root rather than binding a null view.
 		if (!image)
 		{
 			return this;

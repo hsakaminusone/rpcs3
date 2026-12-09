@@ -33,10 +33,10 @@
 namespace mtl
 {
 	// The bound on the commit-feedback wait.  Vulkan bounds the same wait with
-	// FRAME_PRESENT_TIMEOUT, ten seconds (VKPresent.cpp:250).
+	// FRAME_PRESENT_TIMEOUT, ten seconds.
 	static constexpr u32 recorder_feedback_timeout = 10;
 
-	// ST-5 A/B: the upload ring doubles under a heavy frame, and a 2x growth to
+	// The upload ring doubles under a heavy frame, and a 2x growth to
 	// the measured ~390 MB costs 16-64 ms of commit CPU when the new buffer is
 	// published.  A dev run can pre-size every slot's ring instead, which
 	// separates "growth is the stall" from the rest of the upload volume.  The
@@ -55,7 +55,7 @@ namespace mtl
 		return 0;
 	}
 
-	// ST-3: a queue fault is not one condition.  An ignored queue fails every
+	// A queue fault is not one condition.  An ignored queue fails every
 	// later commit in microseconds while a fresh queue works; a hang is one bad
 	// commit; a revoked/removed device or an allocation failure is final.  The
 	// top-level error code alone cannot tell a hang from an ignored queue: both
@@ -183,20 +183,20 @@ namespace mtl
 		m_feedback = std::make_shared<feedback_owner>();
 		m_feedback->recorder = this;
 
-		// R3-9: releases can arrive before the first begin_frame (an upload or a
+		// Releases can arrive before the first begin_frame (an upload or a
 		// scaled image opened from memory).  The next commit, the first one, signals
 		// sequence 1, so stamp those releases with it instead of retiring them while
 		// the command buffer that names them is still being recorded.
 		m_resources->set_open_commit_value(1);
 
-		// N27: latch the rotation length once.  Reading the setting per commit
+		// Latch the rotation length once.  Reading the setting per commit
 		// would let a mid-session change map two frames onto one slot while the
 		// other slot's GPU work is still in flight.
 		m_frames_in_flight = active_frame_slot_count();
 
 		// One timeline for every commit.  The queue signals it after the commit's
 		// work, so the CPU can read completion without the feedback handler's lock
-		// (SY14; metal-cpp MTL4CommandQueue.hpp:142).  A device that cannot create a
+		// A device that cannot create a
 		// shared event cannot report completion at all, which is a backend fault.
 		m_completion_event = m_device->newSharedEvent();
 		if (!m_completion_event)
@@ -205,7 +205,7 @@ namespace mtl
 			return false;
 		}
 
-		// A-3: the surface store and the release queue test this timeline directly.
+		// The surface store and the release queue test this timeline directly.
 		resources.set_rsx_event(m_completion_event);
 
 		for (frame_slot& slot : m_slots)
@@ -216,7 +216,7 @@ namespace mtl
 				return false;
 			}
 
-			// ST-5: the A/B ring.  A failed pre-size is not fatal; the ring then
+			// The A/B ring.  A failed pre-size is not fatal; the ring then
 			// grows adaptively exactly as before.
 			if (const u64 presize = upload_ring_presize())
 			{
@@ -239,7 +239,7 @@ namespace mtl
 			return false;
 		}
 
-		// L32: optional.  A frame that cannot allocate the region falls back to a
+		// Optional.  A frame that cannot allocate the region falls back to a
 		// fresh buffer per resolve, which is correct, just slower.
 		m_resolve_params = resources.new_buffer(static_cast<u64>(frame_slot_count) * resolve_params_bytes, MTL::StorageModeShared);
 		if (!m_resolve_params)
@@ -280,7 +280,7 @@ namespace mtl
 		library_descriptor->setSource(NS::String::string(swap_msl, NS::UTF8StringEncoding));
 
 		// The swap kernel is pure integer arithmetic, but it shares the compiler
-		// with nothing that needs fast math, so Safe keeps it exact (N7).
+		// with nothing that needs fast math, so Safe keeps it exact.
 		MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
 		options->setMathMode(MTL::MathModeSafe);
 		library_descriptor->setOptions(options);
@@ -373,7 +373,7 @@ namespace mtl
 			return false;
 		}
 
-		// C-28: the range is guest-derived.  A dispatch past the end of the buffer
+		// The range is guest-derived.  A dispatch past the end of the buffer
 		// writes into whatever neighbours it in the heap, so it is clamped to the
 		// allocation here rather than trusted.
 		if (offset >= buffer->length())
@@ -392,7 +392,7 @@ namespace mtl
 		}
 
 		// Metal 4 tracks no hazards, so every stage edge across the passes is
-		// explicit (T2).  The edges are encoder-scope: the producer is in this
+		// explicit.  The edges are encoder-scope: the producer is in this
 		// encoder (a blit or a dispatch), not a closed pass.
 		if (!emit_barrier(encoder, barrier_spec{producer, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false}))
 		{
@@ -431,7 +431,7 @@ namespace mtl
 			return true;
 		}
 
-		// C-28: every range is guest-derived, so all of them are checked before the
+		// Every range is guest-derived, so all of them are checked before the
 		// first dispatch.  A caller that falls back to the CPU must not leave a
 		// partially swapped buffer behind.
 		for (const swap_range& range : ranges)
@@ -452,7 +452,7 @@ namespace mtl
 			}
 		}
 
-		// PF-6: adjacent ranges of the same element size are one dispatch.  The
+		// Adjacent ranges of the same element size are one dispatch.  The
 		// uploader carves the staging block level by level, so the common upload is
 		// one contiguous span and this turns N dispatches into one.
 		std::vector<swap_range> merged;
@@ -500,7 +500,7 @@ namespace mtl
 			dispatch_shuffle(encoder, op, buffer, range.offset, size);
 		}
 
-		// PF-6: the dispatches wrote their ranges, so the command after the batch
+		// The dispatches wrote their ranges, so the command after the batch
 		// waits on the dispatch stage alone.
 		for (const swap_range& range : merged)
 		{
@@ -574,7 +574,7 @@ namespace mtl
 			return false;
 		}
 
-		// C-28: both ranges are guest-derived, so each is clamped to the buffer
+		// Both ranges are guest-derived, so each is clamped to the buffer
 		// that actually backs it before the dispatch is encoded.
 		if (src_offset >= src->length() || src_bytes > src->length() - src_offset)
 		{
@@ -634,7 +634,7 @@ namespace mtl
 		// The depth planes and the packed guest words are all buffers, so the
 		// conversion needs no texture binding and the same argument table slot
 		// layout serves both directions.  `mode` names the guest depth encoding
-		// (T6): 0 z24s8_uint, 1 z24s8_float, 2 z16_uint, 3 z16_float.
+		// 0 z24s8_uint, 1 z24s8_float, 2 z16_uint, 3 z16_float.
 		struct convert_params
 		{
 			u32 width;
@@ -780,7 +780,7 @@ kernel void rsx_pack_to_depth(device const uchar* packed [[buffer(0)]],
 		library_descriptor->setSource(NS::String::string(convert_msl, NS::UTF8StringEncoding));
 
 		// The depth pack must round-trip the far plane exactly; a fast-math rewrite
-		// of the divide in the reverse kernel can fail that (N7).
+		// of the divide in the reverse kernel can fail that.
 		MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
 		options->setMathMode(MTL::MathModeSafe);
 		library_descriptor->setOptions(options);
@@ -827,7 +827,7 @@ kernel void rsx_pack_to_depth(device const uchar* packed [[buffer(0)]],
 
 	namespace
 	{
-		// The RSX sample mosaic (T3).  A colour resolve scatters the multisampled
+		// The RSX sample mosaic.  A colour resolve scatters the multisampled
 		// image into the guest sample grid with a compute kernel; a depth/stencil
 		// resolve is a render pass because a depth attachment is the only way to
 		// write depth.  The reverse direction is always a per-sample render pass:
@@ -1096,7 +1096,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			rsx_log.error("Metal: MSAA resolve depth-stencil state creation failed");
 		}
 
-		// N18: the resolve pipelines used to compile lazily on the RSX thread at
+		// The resolve pipelines used to compile lazily on the RSX thread at
 		// the first draw that needed one.  The formats a title resolves with are
 		// known here, so build them during init instead.
 		const MTL::PixelFormat colour_formats[] = {
@@ -1131,7 +1131,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			resolve_render_pipeline(resolve_kind::unresolve_depth, format, 4);
 		}
 
-		// N16: the packed colour formats resolve through a render pass, because a
+		// The packed colour formats resolve through a render pass, because a
 		// packed texture is not shader-writable.  Prebuild their pipelines with the
 		// rest, so the first such resolve does not compile on the RSX thread.
 		const MTL::PixelFormat packed_formats[] = {
@@ -1250,7 +1250,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return block;
 		}
 
-		// The region is spent (or was never allocated).  MR2: the overflow block
+		// The region is spent (or was never allocated). The overflow block
 		// comes from the slot's upload ring, so it lives exactly as long as the
 		// commit that reads it and costs no separate allocation.
 		const upload_allocation overflow = alloc_upload(size, 16);
@@ -1271,7 +1271,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return false;
 		}
 
-		// N16: a packed 16-bit colour texture is a render target (confirmed on this
+		// A packed 16-bit colour texture is a render target (confirmed on this
 		// device under API validation) but not a shader-writeable texture, so the
 		// compute resolve below cannot write its mosaic.  The render pass writes the
 		// same per-sample mapping through the colour attachment.
@@ -1305,7 +1305,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			MTL::RenderPassColorAttachmentDescriptor* color = descriptor->colorAttachments()->object(0);
 			color->setTexture(mosaic);
 			color->setLoadAction(MTL::LoadActionDontCare);
-			// B-4: the store action is chosen at the close, when the next pass is
+			// The store action is chosen at the close, when the next pass is
 			// known.  Metal forbids changing a known action after encoder creation.
 			color->setStoreAction(MTL::StoreActionUnknown);
 
@@ -1419,7 +1419,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
 		depth->setTexture(mosaic);
 		depth->setLoadAction(MTL::LoadActionDontCare);
-		// B-4: chosen at the close; depth and stencil stay both Unknown until then.
+		// Chosen at the close; depth and stencil stay both Unknown until then.
 		depth->setStoreAction(MTL::StoreActionUnknown);
 
 		if (combined)
@@ -1494,7 +1494,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL::RenderPassColorAttachmentDescriptor* color = descriptor->colorAttachments()->object(0);
 		color->setTexture(multisampled);
 		color->setLoadAction(MTL::LoadActionDontCare);
-		// B-4: the recorder chooses the action at the pass close.
+		// The recorder chooses the action at the pass close.
 		color->setStoreAction(MTL::StoreActionUnknown);
 
 		MTL4::RenderCommandEncoder* encoder = open_pass(descriptor);
@@ -1555,7 +1555,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
 		depth->setTexture(multisampled);
 		depth->setLoadAction(MTL::LoadActionDontCare);
-		// B-4: chosen at the close; depth and stencil stay both Unknown until then.
+		// Chosen at the close; depth and stencil stay both Unknown until then.
 		depth->setStoreAction(MTL::StoreActionUnknown);
 
 		if (combined)
@@ -1597,7 +1597,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	namespace
 	{
-		// N7/N8: the kernel mode of a guest depth pack, and the Metal plane the
+		// The kernel mode of a guest depth pack, and the Metal plane the
 		// pack occupies.  Zero is "no conversion".
 		u32 depth_conversion_mode(rsx::surface_depth_format2 format)
 		{
@@ -1635,7 +1635,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (src_format == dst_format)
 		{
 			// An unequal rectangle is a scale, which the scaled inheritance route
-			// handles, not this one (N5).
+			// handles, not this one.
 			return src_w == dst_w && src_h == dst_h;
 		}
 
@@ -1646,7 +1646,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		{
 			const u32 src_texel = get_texel_size(src_format);
 			const u32 dst_texel = get_texel_size(dst_format);
-			// N6: the two sides must name the same guest bytes per row, not the same
+			// The two sides must name the same guest bytes per row, not the same
 			// texel width.  A 4-byte source viewed as a 2-byte texture is half as
 			// wide, which is still a copy.
 			if (!src_texel || !dst_texel || src_h != dst_h ||
@@ -1656,7 +1656,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				return false;
 			}
 
-			// N10: the host formats may store the guest bits in different orders.
+			// The host formats may store the guest bits in different orders.
 			// A pair with no defined shuffle must not be raw-copied.
 			typeless_shuffle first = typeless_shuffle::none;
 			typeless_shuffle second = typeless_shuffle::none;
@@ -1666,7 +1666,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (src_is_depth && dst_is_depth)
 		{
 			// A depth format change needs the pack kernel through a temporary, which
-			// the scaled inheritance route owns (N5).
+			// the scaled inheritance route owns.
 			return false;
 		}
 
@@ -1684,7 +1684,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// The two sides must name the same guest bytes per row, not the same texel
 		// count: modes 0 and 1 write one 32-bit word per depth texel, which a
-		// two-byte colour format reads as two texels (M-5).
+		// two-byte colour format reads as two texels.
 		const s32 depth_w = depth_side.rect.x2 - depth_side.rect.x1;
 		const s32 depth_h = depth_side.rect.y2 - depth_side.rect.y1;
 		const s32 colour_w = colour_side.rect.x2 - colour_side.rect.x1;
@@ -1697,7 +1697,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return false;
 		}
 
-		// N8: the conversion reads the depth plane in the layout its mode names.
+		// The conversion reads the depth plane in the layout its mode names.
 		const MTL::PixelFormat depth_pixel = depth_side.image->pixelFormat();
 
 		if (mode <= 1 && depth_pixel != MTL::PixelFormat::PixelFormatDepth32Float_Stencil8)
@@ -1715,7 +1715,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return false;
 		}
 
-		// N10/M-5: the colour side may be a packed 16-bit format, a plain format
+		// The colour side may be a packed 16-bit format, a plain format
 		// that carries the word unchanged, or a two-byte format that splits it.
 		typeless_shuffle word_shuffle = typeless_shuffle::none;
 		return plan_depth_word_shuffle(colour_side.image->pixelFormat(), mode, true, word_shuffle);
@@ -1726,7 +1726,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (!can_copy_typeless(src, dst))
 		{
 			// One line per (source, destination, reason) keeps a broken scene's log
-			// readable where a per-copy line would flood it (N5).
+			// readable where a per-copy line would flood it.
 			const u64 key = (static_cast<u64>(src.image ? src.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid) << 32) |
 				static_cast<u32>(dst.image ? dst.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid);
 			if (m_typeless_refusals.insert(key).second)
@@ -1743,7 +1743,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const s32 dst_w = dst.rect.x2 - dst.rect.x1;
 		const s32 dst_h = dst.rect.y2 - dst.rect.y1;
 
-		// MR1: the conversion writes `dst` and reads `src`.  The read keeps the
+		// The conversion writes `dst` and reads `src`.  The read keeps the
 		// edge when an earlier command in this encoder wrote `src` (a resolve
 		// chain), so a same-encoder copy never runs ahead of the write it needs.
 		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(root_texture_resource(dst.image), 0, ~0ull,
@@ -1796,7 +1796,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->copyFromTexture(src.image, src.slice, src.level, src_origin, extent,
 				staging.buffer, staging.offset, row_bytes, image_bytes);
 
-			// N10: the staging row is in the source host layout; convert it to the
+			// The staging row is in the source host layout; convert it to the
 			// destination host layout before the second copy.
 			if (!apply_typeless_shuffle(encoder, staging.buffer, staging.offset, image_bytes, first, second,
 				MTL::StageBlit, MTL::StageBlit))
@@ -1805,7 +1805,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				return false;
 			}
 
-			// N6: the row holds the same guest byte count on both sides, so the
+			// The row holds the same guest byte count on both sides, so the
 			// destination extent reads its own texel width out of it at this pitch.
 			encoder->copyFromBuffer(staging.buffer, staging.offset, row_bytes, image_bytes,
 				MTL::Size::Make(dst_w, dst_h, 1),
@@ -1829,7 +1829,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		// The kernel runs over the depth grid.  The colour side may have twice as
-		// many texels of half the width, so its extent is separate (M-5).
+		// many texels of half the width, so its extent is separate.
 		const u32 width = static_cast<u32>(depth_side.rect.x2 - depth_side.rect.x1);
 		const u32 height = static_cast<u32>(depth_side.rect.y2 - depth_side.rect.y1);
 		const u32 colour_width = static_cast<u32>(colour_side.rect.x2 - colour_side.rect.x1);
@@ -1845,7 +1845,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const u64 pack_bytes = static_cast<u64>(pack_row) * height;
 		const u64 stencil_bytes = stencil ? static_cast<u64>(stencil_row) * height : 0;
 
-		// MR2: the conversion's working set comes from the slot's upload ring.
+		// The conversion's working set comes from the slot's upload ring.
 		const upload_allocation depth_block = cmd.alloc_upload(depth_bytes, 256);
 		const upload_allocation pack_block = cmd.alloc_upload(pack_bytes, 256);
 		const upload_allocation stencil_block = stencil ? cmd.alloc_upload(stencil_bytes, 256) : upload_allocation{};
@@ -1867,7 +1867,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		params->reserved0 = 0;
 		params->reserved1 = 0;
 
-		// N10/M-5: the depth kernel reads and writes guest words.  A packed or
+		// The depth kernel reads and writes guest words.  A packed or
 		// narrower colour format stores a permuted or split word on the host side,
 		// so convert it as it crosses the pack buffer.
 		typeless_shuffle packed_to_host = typeless_shuffle::none;
@@ -1911,7 +1911,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->setArgumentTable(blit_table());
 			encoder->dispatchThreads(dispatch_size, MTL::Size::Make(16, 16, 1));
 
-			// N10: the pack kernel wrote guest words; the colour texture wants the
+			// The pack kernel wrote guest words; the colour texture wants the
 			// host packed word.
 			if (!apply_typeless_shuffle(encoder, pack_block.buffer, pack_block.offset, pack_bytes, packed_to_host,
 				typeless_shuffle::none, MTL::StageDispatch, MTL::StageBlit))
@@ -1928,7 +1928,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			encoder->copyFromTexture(colour_side.image, colour_side.slice, colour_side.level, src_origin, colour_extent,
 				pack_block.buffer, pack_block.offset, pack_row, pack_bytes);
 
-			// N10: the colour texture gave the host packed word; the pack kernel
+			// The colour texture gave the host packed word; the pack kernel
 			// wants the guest word.
 			if (!apply_typeless_shuffle(encoder, pack_block.buffer, pack_block.offset, pack_bytes, packed_to_guest,
 				typeless_shuffle::none, MTL::StageBlit, MTL::StageDispatch))
@@ -2414,7 +2414,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	// Drop the Metal objects of one slot.  A committed command buffer and its
 	// allocator are retained by the queue until their work completes, so releasing
 	// this reference is safe even when the commit never reported back; resetting
-	// the allocator is not (DEVIATIONS-SYNC.md, SY3).
+	// the allocator is not.
 	void command_recorder::release_slot(frame_slot& slot)
 	{
 		if (slot.upload_buffer)
@@ -2426,7 +2426,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.frame_upload_bytes = 0;
 		}
 
-		// M-1: a slot abandoned with live spill or transient chunks must not leak
+		// A slot abandoned with live spill or transient chunks must not leak
 		// them; every one is retired on the timeline like the ring.
 		for (MTL::Buffer* transient : slot.transient_uploads)
 		{
@@ -2503,7 +2503,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	}
 
 	// Build the Metal objects of one slot.  The slots are built here and rebuilt
-	// when a commit never reports its feedback (HLD-04 §3.1).
+	// when a commit never reports its feedback.
 	bool command_recorder::allocate_slot(frame_slot& slot)
 	{
 		release_slot(slot);
@@ -2516,7 +2516,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		descriptor->setMaxBufferBindCount(argument_buffer_count);
 		descriptor->setMaxTextureBindCount(argument_texture_count);
 		descriptor->setMaxSamplerStateBindCount(argument_sampler_count);
-		// An unbound slot reads a deterministic null (HLD-05 §4.10).
+		// An unbound slot reads a deterministic null.
 		descriptor->setInitializeBindings(true);
 
 		slot.allocator = m_device->newCommandAllocator();
@@ -2532,7 +2532,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			!slot.interpreter_vertex_table || !slot.interpreter_fragment_table || !slot.blit_table)
 		{
 			// Hand the partial slot back so on_shutdown releases exactly what was
-			// created.  The caller turns this into a failed init (N52).
+			// created.  The caller turns this into a failed init.
 			release_slot(slot);
 			return false;
 		}
@@ -2556,7 +2556,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return true;
 		}
 
-		// R1: a lost device will never signal again, so the wait reports the
+		// A lost device will never signal again, so the wait reports the
 		// failure at once instead of spending the timeout on a value the timeline
 		// cannot reach.  The caller already reports the loss.
 		if (device_lost())
@@ -2568,7 +2568,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// not stop the RSX thread.  The policy -- loss check, deadline, and the
 		// sliced event wait -- is the shared timeline's, so there is one place to
 		// reason about it and the same rules serve every caller.
-		// R7: the only place the RSX thread waits on the GPU, so the wait count and
+		// The only place the RSX thread waits on the GPU, so the wait count and
 		// the time spent here are the submission cost a profile should show.
 		stats& counters = stats::get();
 		counters.gpu_waits.fetch_add(1, std::memory_order_relaxed);
@@ -2581,13 +2581,13 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			[this] { return m_lost && m_lost->load(std::memory_order_acquire); },
 			[] { return Emu.IsStopped(); },
 			[] { return std::chrono::steady_clock::now(); },
-			// C-21: a fault that arrives while this thread waits is processed here,
+			// A fault that arrives while this thread waits is processed here,
 			// between the two-millisecond slices, so the loss it latches ends the
 			// wait instead of the timeout doing it.
 			[this] { drain_feedback(); },
 		};
 
-		// G-1: a timeout is a late commit, not a dead device.  Keep waiting, report
+		// A timeout is a late commit, not a dead device.  Keep waiting, report
 		// it as a long wait, and escalate the warning at 10, 30 and 60 seconds.
 		// Only a lost device or a stopping emulator ends the wait.
 		constexpr u32 escalation_seconds[] = { 10, 30, 60 };
@@ -2687,7 +2687,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	command_recorder::~command_recorder()
 	{
-		// G-3: the loss branch of shutdown skips command_recorder::shutdown(), and a
+		// The loss branch of shutdown skips command_recorder::shutdown(), and a
 		// present feedback block can arrive seconds later.  Null the recorder under
 		// the same lock the handler takes, so a late block skips it instead of
 		// dereferencing freed memory.  A handler that is already running holds the
@@ -2715,10 +2715,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		unregister_recorder(this);
 		// EXCISE-END fault-witness-peer-unregister
 
-		// Drain the ring before the objects go away (HLD-04 §2.4).  The wait is
+		// Drain the ring before the objects go away.  The wait is
 		// bounded: a commit whose signal never arrives must not hold the shutdown
 		// for ever, because the window close that owns this call would never return.
-		// G-1: unlike a renderer wait, this one may give up after the deadline.
+		// Unlike a renderer wait, this one may give up after the deadline.
 		u64 target = 0;
 
 		for (const frame_slot& slot : m_slots)
@@ -2742,7 +2742,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		}
 
 		// Releasing a slot whose GPU work is unfinished frees memory the queue may
-		// still read (DEVIATIONS-SYNC.md, SY3).  The process is closing, so leaking
+		// still read.  The process is closing, so leaking
 		// the objects is the safe choice.
 		if (idle)
 		{
@@ -2783,7 +2783,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// The queue would signal a released event on a late commit.
 			if (m_completion_event)
 			{
-				// A-3: the surface store and the release queue must stop reading the
+				// The surface store and the release queue must stop reading the
 				// timeline before the event is released.
 				m_resources->set_rsx_event(nullptr);
 				m_completion_event->release();
@@ -2872,7 +2872,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// Feedback blocks can arrive after this point.  Wait for the ones already
 		// running, then null the recorder so a late block skips it instead of
-		// dereferencing freed state (L3).
+		// dereferencing freed state.
 		if (m_feedback)
 		{
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(recorder_feedback_timeout);
@@ -2913,15 +2913,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/begin frame");
-		// C-21: act on any feedback that arrived since the last drain before the
+		// Act on any feedback that arrived since the last drain before the
 		// slot test, so a failed commit is classed as such here and the frame ring
 		// stops on the thread that owns it.
 		drain_feedback();
 		frame_slot& slot = m_slots[m_slot];
 
-		// The slot returns only after its last commit (HLD-04 §3.2).  The wait is
+		// The slot returns only after its last commit.  The wait is
 		// bounded, because a feedback that never arrives must not stop the RSX
-		// thread (VKPresent.cpp:250 bounds the same wait with
+		// thread ( bounds the same wait with
 		// FRAME_PRESENT_TIMEOUT).
 		bool reported = true;
 		{
@@ -2938,7 +2938,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (!reported)
 		{
-			// L1: a slot whose commit never reported is not recycled.  Its
+			// A slot whose commit never reported is not recycled.  Its
 			// allocator, the command buffers it handed out and every ring they read
 			// may still be in use, so resetting or freeing them is undefined.  The
 			// only safe action is to stop recording and report the loss; the core
@@ -2952,15 +2952,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// The frame clock must observe the completion before it is advanced to the
 		// new frame: the surface reuse test needs the value the GPU has reached,
-		// not the one the slot is about to record (A-3).
+		// not the one the slot is about to record.
 		const u64 signaled = m_completion_event ? m_completion_event->signaledValue() : 0;
-		// A-5: a frame boundary retires every resource, so the segment's store
+		// A frame boundary retires every resource, so the segment's store
 		// elisions do not carry across it.
 		m_pass_graph.begin_segment();
 		m_resources->on_commit_complete(signaled);
 		m_resources->on_frame_begin(m_slot);
 
-		// R2: retire what the timeline has already passed, and stamp later releases
+		// Retire what the timeline has already passed, and stamp later releases
 		// with the value this frame's next commit will signal.
 		m_resources->collect_releases(signaled);
 
@@ -2971,7 +2971,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		m_resources->set_open_commit_value(m_completion_sequence + 1);
 
-		// M-7: every heap in the empty list got there through a release that the
+		// Every heap in the empty list got there through a release that the
 		// timeline already passed (or through a release recorded before the first
 		// commit), so it is safe to reclaim now.  Waiting for the whole ring to go
 		// idle left the list uncollected for most of a session.
@@ -2988,7 +2988,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			// Every command buffer of the slot has completed, so the allocator can
 			// be reset and its buffers reused.  A slot is recycled once per frame;
-			// a mid-frame commit reuses the allocator without this reset (A1/R1).
+			// a mid-frame commit reuses the allocator without this reset.
 			if (!recycle_slot("begin frame"))
 			{
 				return false;
@@ -3184,11 +3184,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	void command_recorder::mark_device_lost(const char* why, u64 waited_value, loss_source source)
 	{
-		// G-1: a CPU wait that times out is a late commit, not a lost device.  A
+		// A CPU wait that times out is a late commit, not a lost device.  A
 		// stuck drawable, a closed lid or a thermally throttled frame makes the
 		// present queue late; await_value() keeps waiting and reports the long
 		// wait.  Only Metal signals -- GPU feedback or the removal notification --
-		// may latch the loss.  ST-3's GPU feedback is authoritative and is still
+		// may latch the loss.  GPU feedback is authoritative and is still
 		// never deferred.
 		if (classify_loss(source, true, 0) == loss_action::wait)
 		{
@@ -3196,7 +3196,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
-		// G-9: report through the device's lifecycle, which is the only owner of
+		// Report through the device's lifecycle, which is the only owner of
 		// the loss state.  The edge trigger lives there, so the fatal log is still
 		// written exactly once even when several subsystems see the same loss.
 		if (!m_lifecycle || m_lifecycle->note_loss())
@@ -3280,7 +3280,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	// EXCISE-BEGIN submit-watchdog-impl allow-control-flow: the watchdog checks and returns without marking a loss
 	void command_recorder::check_submit_watchdog()
 	{
-		// M-17: a diagnostic may not change the path it measures, so this is a
+		// A diagnostic may not change the path it measures, so this is a
 		// check of the completion event, never a wait on it.  A zero setting
 		// disables it (the driver's own timeout still applies).
 		const u32 watchdog = probe::watchdog_ms();
@@ -3334,7 +3334,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return true;
 		}
 
-		// A1/N26: the pool is bounded.  A slot that has committed every pooled
+		// The pool is bounded.  A slot that has committed every pooled
 		// buffer awaits its own completion, resets the allocator and starts over at
 		// the first buffer.  The wait is safe here: `buffer_open` is false, so every
 		// pooled buffer is committed and the completion value covers all of them.
@@ -3343,7 +3343,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// boundary or a read-back.
 		if (slot.buffer_index >= max_slot_command_buffers)
 		{
-			// PF-1: this is a full slot drain, so it is a counter, not a hidden
+			// This is a full slot drain, so it is a counter, not a hidden
 			// cost.  The cap is high enough that reaching it means the frame really
 			// did commit 64 times.
 			stats::get().pool_waits.fetch_add(1, std::memory_order_relaxed);
@@ -3371,7 +3371,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			if (!slot.buffers[index])
 			{
-				// L-15: a missing command buffer is an allocation failure the caller
+				// A missing command buffer is an allocation failure the caller
 				// already handles as device loss; throwing here killed the process
 				// before the core could report it.
 				rsx_log.error("Metal 4: command buffer allocation failed");
@@ -3401,9 +3401,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		slot.label_staging_offset = 0;
 		slot.resolve_params_offset = 0;
 
-		// P-11: shrink the ring to the high-water mark of the last few frames.
+		// Shrink the ring to the high-water mark of the last few frames.
 		// The slot is idle, so the old buffer can be released on the timeline.
-		// M-1: the frame total, not the live offset, is what a mid-frame growth
+		// The frame total, not the live offset, is what a mid-frame growth
 		// would otherwise undercount.
 		slot.upload_high_water = std::max(slot.upload_high_water, slot.frame_upload_bytes);
 		slot.frame_upload_bytes = 0;
@@ -3434,7 +3434,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		slot.transient_uploads.clear();
 
-		// M-1: the spill chunk is retired with the slot that referenced it.
+		// The spill chunk is retired with the slot that referenced it.
 		if (slot.spill_buffer)
 		{
 			m_resources->defer_release(slot.spill_buffer);
@@ -3446,7 +3446,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		slot.upload_offset = 0;
 
-		// C-27: the slot's last commit has completed, so no command buffer it
+		// The slot's last commit has completed, so no command buffer it
 		// handed out can still name a retained pipeline.
 		for (NS::Object* pipeline : slot.retained_pipelines)
 		{
@@ -3498,7 +3498,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// The GPU is about to read guest memory that the CPU may still have a
 		// deferred mprotect for, so apply the queue before the commit.  It is a
 		// no-op when the queue is empty, and Vulkan does the same before it submits
-		// (VKGSRender.cpp:2536; C25).
+		//
 		rsx::mm_flush();
 		publish_residency();
 
@@ -3522,7 +3522,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	u64 command_recorder::commit_readback_copy()
 	{
-		// P-3: the copy is the boundary.  `commit_open_buffer` closes the compute
+		// The copy is the boundary.  `commit_open_buffer` closes the compute
 		// encoder the copy used and ends the buffer, so the value names a unit
 		// that contains the copy and nothing this frame encodes afterwards.  The
 		// map then waits for that value instead of a later, larger commit.
@@ -3533,7 +3533,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			stats::get().readback_commits.fetch_add(1, std::memory_order_relaxed);
 			// A read materialised the attachments that the copy reads, so a store
 			// elision from the segment that just ended cannot apply to the next
-			// one (A-5).  `flush_for_readback` applies the same rule after its
+			// one.  `flush_for_readback` applies the same rule after its
 			// blocking wait; here the map performs the wait.
 			m_pass_graph.begin_segment();
 		}
@@ -3565,7 +3565,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL_NOTE(4, "Metal 4: slot %u submitted at %.3f, %s %p", m_slot, slot.diagnostic_commit_time.load(std::memory_order_relaxed), m_drawable ? "with drawable" : "no drawable", static_cast<const void*>(m_drawable));
 
 		// The drawable is signalled only after the commit that fills it, so the
-		// present is ordered behind the frame (C7, HLD-03 §4.9).
+		// present is ordered behind the frame.
 		if (m_drawable)
 		{
 			// TODO(excise): level 1; block timer.
@@ -3574,7 +3574,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			m_drawable = nullptr;
 		}
 
-		// The rotation length was latched at init (N27); the per-slot rings stay
+		// The rotation length was latched at init; the per-slot rings stay
 		// sized to the maximum.
 		m_slot = (m_slot + 1) % m_frames_in_flight;
 
@@ -3609,13 +3609,13 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
-		// A-5: the readback materialised the attachments, so the elisions of the
+		// The readback materialised the attachments, so the elisions of the
 		// segment that just ended cannot apply to the next one.
 		m_pass_graph.begin_segment();
 
 		// The completion proves every commit that referenced the slot's label
 		// staging region done, so the region can be reused and its addresses
-		// retired (A1/R1).
+		// retired.
 		slot.label_staging_offset = 0;
 		slot.labels.clear();
 		slot.committed_label_count = 0;
@@ -3642,7 +3642,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 #endif // MTL_DEBUG_LOGS
 
 		// The next encoder begins the slot's next buffer lazily; a readback does
-		// not reset the allocator or reopen one eagerly (A1/R1).
+		// not reset the allocator or reopen one eagerly.
 		m_encoder = nullptr;
 		++m_encoder_generation;
 		m_compute_encoder = nullptr;
@@ -3795,12 +3795,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// The pass boundary is the natural place for a label batch: no open pass is
 		// split, and the writes are ordered before the pass's load actions.
-		// P-8: labels are batched into the commit, not flushed at every pass
+		// Labels are batched into the commit, not flushed at every pass
 		// boundary.  A label's queue barrier already orders it behind all prior
 		// work, so encoding it later preserves the release and saves the copy
 		// encoder (and the pass split it caused).  The commit path still flushes.
 
-		// A-5: describe the pass that is about to open.  The pass that closes at
+		// Describe the pass that is about to open.  The pass that closes at
 		// this boundary learns whether its attachments are overwritten without a
 		// read, so its store can be elided.  Reading the descriptor here, rather
 		// than accepting a caller-built set, is what makes internal resolve and
@@ -3811,7 +3811,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_pending_next_pass = nullptr;
 
 		// A back-end release asked for its label at the next boundary instead of
-		// splitting the pass it arrived in (A2).  The pass is closed now, so this
+		// splitting the pass it arrived in.  The pass is closed now, so this
 		// commit costs nothing extra.
 		if (m_label_dependencies.pending())
 		{
@@ -3829,7 +3829,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		++m_pass_serial;
 		m_pass_encoder = encoder;
 		stats::get().render_encoders.fetch_add(1, std::memory_order_relaxed);
-		// A-5: this pass is now the one the next boundary plans for.  A pass with
+		// This pass is now the one the next boundary plans for.  A pass with
 		// no attachment (a resolve with a DontCare target, or a conversion) is
 		// still recorded, so the next boundary sees the exact command order.
 		if (encoder)
@@ -3845,7 +3845,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			m_debug_group_open = true;
 		}
 		// A pass writes its attachments through the fragment/tile stages, and a
-		// vertex-stage image write is still a pass write (R3).
+		// vertex-stage image write is still a pass write.
 		m_encoder_writes = MTL::StageVertex | MTL::StageFragment | MTL::StageTile;
 		m_encoder_used = 0;
 		// EXCISE-BEGIN encoder-provenance-open-pass
@@ -3866,7 +3866,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/open compute");
 
-		// Labels stay batched for the commit (P-8); this encoder is the caller's
+		// Labels stay batched for the commit; this encoder is the caller's
 		// copy and does not need to carry them.
 		return open_copy_encoder(nullptr, 0, 0);
 	}
@@ -3877,7 +3877,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "recorder/open compute");
 
-		// Labels stay batched for the commit (P-8).
+		// Labels stay batched for the commit.
 		return open_copy_encoder(target, offset, size, read);
 	}
 
@@ -3927,7 +3927,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
-		// PF-6: the same range can be written more than once in an encoder (an
+		// The same range can be written more than once in an encoder (an
 		// open then a dispatch over the same buffer).  Its producers are the union,
 		// so the later edge waits for everything that wrote it.
 		for (usz index = 0; index < m_copy_write_count; ++index)
@@ -4045,7 +4045,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const void* read)
 	{
 		// A compute encoder is reused for consecutive copies, so a texture upload
-		// of N units costs one encoder rather than N (HLD-04 §3.1).
+		// of N units costs one encoder rather than N.
 		if (m_compute_encoder)
 		{
 			// Metal 4 rule: commands inside one compute encoder may run
@@ -4053,9 +4053,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// encoders, and barrierAfterStages only blocks later ones, so neither
 			// orders two copies that share this encoder.  A clear followed by an
 			// upload would otherwise race and publish a partially written image
-			// that changes from frame to frame (S1).
+			// that changes from frame to frame.
 			//
-			// MR1: when the caller names the resource this command writes, the edge
+			// When the caller names the resource this command writes, the edge
 			// is only needed if that write overlaps one already issued in this
 			// encoder.  Uploads of different textures are disjoint, which is the
 			// common batch.  A command that also reads a resource keeps the edge
@@ -4068,7 +4068,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			if (write_hit || read_hit)
 			{
-				// PF-6: the earlier writes name their own producer stages, so an
+				// The earlier writes name their own producer stages, so an
 				// encoder that only blitted does not wait for a dispatch stage its
 				// write never used, and vice versa.
 				MTL::Stages producers = static_cast<MTL::Stages>(0);
@@ -4107,7 +4107,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			{
 				note_copy_read(read, 0, ~0ull);
 			}
-			// A-5: a copy is a segment command the graph accounts for, so the
+			// A copy is a segment command the graph accounts for, so the
 			// overlay can compare the copy traffic with the attachment traffic.
 			m_pass_graph.note_copy(size == ~0ull ? 0 : size);
 			// EXCISE-BEGIN fault-witness-copy
@@ -4145,7 +4145,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		{
 			note_copy_read(read, 0, ~0ull);
 		}
-		// A-5: account the copy in the open segment.
+		// Account the copy in the open segment.
 		m_pass_graph.note_copy(size == ~0ull ? 0 : size);
 
 		// EXCISE-BEGIN encoder-provenance-open-compute
@@ -4179,7 +4179,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		const u64 align = std::max<u64>(alignment ? alignment : 1u, 1u);
 		u64 offset = utils::align<u64>(slot.upload_offset, align);
 
-		// M-1: bump out of a spill chunk.  The chunk is reused until full and then
+		// Bump out of a spill chunk.  The chunk is reused until full and then
 		// retired to the slot's transient list, so a frame that uploads more than
 		// the ring cap pays one bounded allocation per 16 MB instead of one per
 		// upload and never grows the per-slot ring past the cap.
@@ -4238,7 +4238,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return spilled;
 		};
 
-		// P-11: a one-off upload larger than the cap gets its own buffer instead
+		// A one-off upload larger than the cap gets its own buffer instead
 		// of growing all three slots to that spike's size.
 		if (size + align > max_capacity)
 		{
@@ -4299,7 +4299,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL::Buffer* guest = m_resources->guest_buffer();
 
 		// The guest window is one buffer and a guest address is its offset
-		// (HLD-02 §3.5).  A misaligned or out-of-window label cannot be written by
+		// A misaligned or out-of-window label cannot be written by
 		// the GPU, so the caller stores it on the CPU instead.
 		if (!guest || (address & 3) || address > guest->length() || guest->length() - address < sizeof(u32))
 		{
@@ -4356,7 +4356,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// The GPU writes the labels when it runs this commit.  The guest is the one
 		// waiting, so the RSX thread does not: the next encoder begins a fresh
 		// buffer from the same allocator, and `sync_label` awaits the value this
-		// commit returns (A1/R1).
+		// commit returns.
 		commit_open_buffer("label commit");
 	}
 
@@ -4427,7 +4427,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// Every committed label of the slot is now visible: the wait above was
 			// for the slot's last commit, which the serialized queue orders after
 			// them all.  A label staged in the current slot's open buffer has not
-			// been committed yet, so that slot keeps it (R3-31).
+			// been committed yet, so that slot keeps it.
 			if (index == m_slot)
 			{
 				const u32 committed = std::min<u32>(slot.committed_label_count,
@@ -4448,7 +4448,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	void command_recorder::publish_residency()
 	{
 		// A buffer that names an allocation the set has not published reads zeros in
-		// silence (HLD-02 F1), so the set is committed before the buffer is.
+		// silence, so the set is committed before the buffer is.
 		if (m_resources)
 		{
 			m_resources->flush_residency();
@@ -4468,7 +4468,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// The encoder opens first: opening it can begin a new command buffer, and
 		// the batch that survives that is the one this copy must encode.
 		// The label batch writes guest memory, whose resource this side does not
-		// name, so the barrier stays unconditional (MR1).
+		// name, so the barrier stays unconditional.
 		MTL4::ComputeCommandEncoder* encoder = open_copy_encoder(nullptr, 0, 0);
 
 		if (!encoder)
@@ -4486,14 +4486,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			*reinterpret_cast<const u32*>(static_cast<const u8*>(m_label_staging->contents()) + m_slot * label_staging_bytes + first));
 
 		// A label is a release, so the write must not run before the work encoded
-		// ahead of it.  One queue-scope barrier covers the whole batch (HLD-03 §2.1).
+		// ahead of it.  One queue-scope barrier covers the whole batch.
 		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 
 		for (u32 i = 0; i < m_pending_count; ++i)
 		{
 			// A label page has its own import, made after the CPU mapped the page,
 			// because the application-lifetime window keeps the GPU on the physical
-			// page that existed when it was created (L136).  An address outside the
+			// page that existed when it was created.  An address outside the
 			// window falls back to the window itself.
 			u32 dst_offset = 0;
 			MTL::Buffer* dst = m_resources->label_buffer(m_pending_labels[i], dst_offset);
@@ -4536,7 +4536,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_pending_count = 0;
 	}
 
-	// A-5: apply the store plan the graph chose for the pass that is closing.  A
+	// Apply the store plan the graph chose for the pass that is closing.  A
 	// false entry is a demonstrated overwrite, so its tile never has to be
 	// written; every true entry keeps the descriptor's Store (and any resolve it
 	// carries).  Called before endEncoding(), the last point Metal 4 accepts a
@@ -4549,13 +4549,13 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
-		// B-4: every pass opens with StoreActionUnknown, so the action must be set
+		// Every pass opens with StoreActionUnknown, so the action must be set
 		// here for every attachment, not only for the elided ones.  A false plan
 		// entry is a demonstrated overwrite (DontCare); a true entry restores the
 		// store the descriptor intended, and a resolve keeps its resolve action.
 		// A transient (memoryless) attachment always compiles to DontCare: it has
 		// no memory to store, and the empty plan of a stale-graph close must not
-		// turn it into a store either (REVIEW VI §7.5).
+		// turn it into a store either.
 		auto action_for = [](bool keep, bool resolves)
 		{
 			if (!keep)
@@ -4571,7 +4571,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			const pass_graph::attachment_use& use = pass.color[index];
 
 			// A descriptor that already declares DontCare cannot be changed: Metal
-			// treats a non-Unknown store action as final (B-4).
+			// treats a non-Unknown store action as final.
 			if (!use.stores)
 			{
 				continue;
@@ -4597,7 +4597,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL_PERF_SCOPE(1, "recorder/close encoder");
 		if (m_encoder)
 		{
-			// A-5: the pass about to end chooses its store actions here, while the
+			// The pass about to end chooses its store actions here, while the
 			// encoder is still open.  `m_pending_next_pass` is the pass that asked
 			// for this boundary; null (a copy, readback, submit or frame end) keeps
 			// every store.  The graph only elides a store it can prove the next pass
@@ -4613,7 +4613,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				}
 				else if (m_pass_encoder)
 				{
-					// B-4: the pass opened Unknown, so it must still be told to store
+					// The pass opened Unknown, so it must still be told to store
 					// everything even when the graph cannot prove an overwrite.
 					apply_store_plan(m_pass_encoder, pass_graph::store_plan{}, m_pass_graph.open_pass_use());
 				}
@@ -4661,11 +4661,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// Metal 4 tracks no hazards, so once this encoder ends, nothing else in the
 			// backend is obliged to reconstruct what it wrote.  StageAll includes the
 			// tile stage, so a stored attachment is ordered even when the producer was
-			// a render pass's tile flush (L202 question (a); KK does the same in
-			// end_encoder, kk_cmd_buffer.c:266).  A-5 names the producer: only the
+			// a render pass's tile flush.  The producer side names only the
 			// stages this encoder actually wrote.
 			//
-			// C-1: the consumer can only be narrowed when the successor is known.
+			// The consumer can only be narrowed when the successor is known.
 			// A submit, readback, label commit or compute open sets no pending pass,
 			// and the render pass in the next command buffer or frame would then have
 			// no edge at all.  Unknown therefore takes the full backstop; a known
@@ -4673,7 +4672,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			const MTL::Stages consumer_stages = next_is_render_pass
 				? (MTL::StageVertex | MTL::StageFragment | MTL::StageTile)
 				: MTL::StageAll;
-			// C-5: Metal drops a barrier for a consumer stage with no work.  If this
+			// Metal drops a barrier for a consumer stage with no work.  If this
 			// encoder recorded no draw or copy, carry its producer set (and anything
 			// already carried) to the next boundary.  The next consumer then sees an
 			// edge even when this encoder was an empty pass between two dispatches.
@@ -4711,7 +4710,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer, const char* what)
 	{
 		stats::get().commits.fetch_add(1, std::memory_order_relaxed);
-		// C-21: the feedback ring is drained on this thread, so a commit does not
+		// The feedback ring is drained on this thread, so a commit does not
 		// run ahead of a failure the previous one already reported.
 		drain_feedback();
 		// TODO(excise): level 1; block timer.
@@ -4720,7 +4719,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// delivered, so one instance serves one commit (Apple, MTL4CommitOptions and
 		// MTL4CommandQueue::commit; KK builds one per submit in kk_queue_commit).  A
 		// reused instance delivers feedback for its first commit alone, which leaves
-		// the slot in flight and stops the frame ring (REVIEW-FINDINGS.md, F17).
+		// the slot in flight and stops the frame ring.
 		//
 		// The submit record is published before the commit, not after it.  Metal can
 		// deliver a failed commit's feedback from inside m_queue->commit(), while
@@ -4809,7 +4808,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			options = MTL4::CommitOptions::alloc()->init();
 
 			// The block captures the owner, not the recorder, so it can outlive
-			// shutdown without dereferencing freed state (L3).
+			// shutdown without dereferencing freed state.
 			std::shared_ptr<feedback_owner> owner = m_feedback;
 
 			if (owner)
@@ -4844,7 +4843,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// The queue signals the event after this commit's work, so one monotone
 		// value per commit tells the CPU when the slot has run.  This is the only
 		// completion point the waits use; the feedback handler stays for the
-		// commit-diagnostic counters and the query gate (SY14).
+		// commit-diagnostic counters and the query gate.
 		++m_completion_sequence;
 		slot.completion_value = completion;
 		m_queue->signalEvent(m_completion_event, completion);
@@ -4860,12 +4859,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// EXCISE-BEGIN submit-watchdog-commit
 		// A probe-only watchdog: a check of the oldest in-flight submit, never a
 		// wait on this one, so turning it on does not serialize the submit path
-		// (M-17).  The next commit or frame begin reports a hang that outlives the
+		// The next commit or frame begin reports a hang that outlives the
 		// budget, and the ring above names what was in flight.
 		check_submit_watchdog();
 		// EXCISE-END submit-watchdog-commit
 
-		// R2: a new commit becomes the open one, and anything the timeline has
+		// A new commit becomes the open one, and anything the timeline has
 		// already passed is retired here rather than at the next frame begin.
 		m_resources->set_open_commit_value(m_completion_sequence + 1);
 		m_resources->collect_releases(m_completion_event->signaledValue());
@@ -4888,7 +4887,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return nullptr;
 	}
 
-	// C-21: the producer half.  Metal's dispatch thread may not touch RSX state
+	// The producer half.  Metal's dispatch thread may not touch RSX state
 	// (the submit ring, the witness rings, the queue latch, the log), so it copies
 	// the feedback into the lock-free ring and returns.  The error classification
 	// and its underlying text are read here, while the error object is still
@@ -5042,7 +5041,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			recent->gpu_start.store(gpu_start, std::memory_order_relaxed);
 			recent->gpu_end.store(gpu_end, std::memory_order_relaxed);
 
-			// C-26: the system abandons a cross-queue wait after about four
+			// The system abandons a cross-queue wait after about four
 			// seconds.  The dependent commit then starts with the waited timeline
 			// still behind it and runs on incomplete data, with no error.  Detect
 			// it from the feedback and flag the commit, so its outputs are treated
@@ -5107,7 +5106,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			const char* const message = record.message;
 			const NS::Integer code = record.code;
 
-			// ST-3: the fault was classified on the feedback thread, while the error
+			// The fault was classified on the feedback thread, while the error
 			// object was valid; the classification and its underlying text travel in
 			// the mailbox.  A GPU fault is never deferred.
 			const std::string underlying_detail = record.underlying;
@@ -5115,7 +5114,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			static constexpr const char* fault_names[] = { "none", "hang", "ignored", "revoked", "removed", "oom", "other" };
 			const char* fault_name = fault_names[static_cast<u32>(fault)];
 
-			// L3: a GPU error is a lost device, not a completed commit.  The
+			// A GPU error is a lost device, not a completed commit.  The
 			// completion counter must not advance, or the query gate would read a
 			// result the GPU never produced.  Metal's own text goes into the reason:
 			// the fatal line is the one that reaches the log even when the process is
@@ -5133,7 +5132,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			reason += " reported a GPU error (code " + std::to_string(static_cast<long long>(code)) + "): ";
 			reason += message;
 
-			// ST-3: the classification and the underlying error, so an ignored
+			// The classification and the underlying error, so an ignored
 			// queue is distinguishable from a hang in the fatal line.
 			reason += " [fault ";
 			reason += fault_name;
@@ -5146,7 +5145,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				reason += "]";
 			}
 
-			// MTL4CommandQueueErrorTimeout is 1 (MTL4CommandQueue.h).  A timeout is
+			// MTL4CommandQueueErrorTimeout is 1.  A timeout is
 			// not a bad resource: the commit ran past the system's GPU time limit,
 			// which on a present queue that waits on another queue means the waited
 			// timeline never advanced.
@@ -5245,7 +5244,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			dump_fault_witness(index);
 			// EXCISE-END fault-witness-dump
 
-			// ST-3: the fault policy.  A hang kills one commit; a second hang inside
+			// The fault policy.  A hang kills one commit; a second hang inside
 			// the window is the driver's own escalation, and after two or three of
 			// them a queue rejects every commit in microseconds.  An ignored queue
 			// therefore has to be replaced, not the device.  A revoked or removed
@@ -5327,7 +5326,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			debug_now_seconds() - gpu_end);
 
 		// The feedback is the error and timing channel; completion is the timeline
-		// value the queue signals (A-3).
+		// value the queue signals.
 	}
 
 	bool command_recorder::ring_idle() const

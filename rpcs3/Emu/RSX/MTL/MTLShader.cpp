@@ -13,7 +13,7 @@
 
 // SPIRV-Cross is third-party.  The include directory is SYSTEM
 // (3rdparty/spirv-cross/rpcs3.cmake), and the pragmas keep the diagnostics out
-// if the header is ever reached as a normal include (the SPIRVCommon.cpp idiom).
+// if the header is ever reached as a normal include.
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #else
@@ -52,11 +52,11 @@ namespace mtl
 	namespace
 	{
 		// Which MSL space a SPIRV-Cross resource couples to.  The Vulkan binding the
-		// Metal GLSL wrapper declares is already the fixed RSX slot (HLD-05 §3.1), so
+		// Metal GLSL wrapper declares is already the fixed RSX slot, so
 		// the texture and buffer indices are that binding.  Only a combined image
 		// sampler takes a different sampler index: MSL caps the sampler index at 15
 		// and the texture units start at 12, so a unit takes its position inside the
-		// stage's texture range instead (REVIEW-FINDINGS.md A9).  The depth mirror and
+		// stage's texture range instead.  The depth mirror and
 		// the depth input are separate images, so they take the binding in the texture
 		// space and no sampler index at all.
 		enum class sampler_coupling
@@ -90,8 +90,8 @@ namespace mtl
 				// range: the rule lives in the header so the shader side and the table
 				// writer cannot disagree.  A combined image sampler outside the units is
 				// an overlay pass's own sampler, and the overlay argument table takes
-				// the shader's binding as its index (MTLOverlays.cpp binds the sampler
-				// state at it), so it keeps the binding.  Two such samplers must not
+				// the shader's binding as its index (the overlay pass binds the
+				// sampler state at it), so it keeps the binding.  Two such samplers must not
 				// share index zero: the Metal compiler rejects the second declaration
 				// with "cannot reserve 'sampler' resource location at index 0".
 				msl_binding.msl_sampler = slot_has_sampler(binding) ? texture_sampler_index(binding) : binding;
@@ -111,7 +111,7 @@ namespace mtl
 	// be compiled with exceptions (Emu/CMakeLists.txt): SPIRV-Cross reports an
 	// unsupported or malformed module by throwing, and without a catch its own
 	// exception-to-assertion form aborts the process instead of failing one
-	// pipeline (REALISATION.md, "The remaining risk").
+	// pipeline.
 	static bool build_msl(const std::vector<u32>& spv, bool is_vertex, std::string& msl, u32* color_output_mask, u32 push_slot)
 	{
 		if (spv.empty())
@@ -123,14 +123,14 @@ namespace mtl
 		spirv_cross::CompilerMSL compiler(spv);
 		spirv_cross::CompilerMSL::Options options{};
 		// MSL 2.3 covers the [[color(n)]] framebuffer fetch and the
-		// [[user(locnN)]] varyings the RSX map needs (HLD-05 §6 Q5).
+		// [[user(locnN)]] varyings the RSX map needs.
 		options.set_msl_version(2, 3);
 		// The VS reads its attributes from the texture_buffer streams, not from a
-		// vertex descriptor (HLD-05 §3.5).
+		// vertex descriptor.
 		options.texture_buffer_native = true;
 		// RSX programmable blending is a tile framebuffer read, and MSL 2.3 has it
 		// natively: an input attachment becomes a [[color(i)]] fragment input
-		// (HLD-05 §2.4).  Without this the cross-compiler emits it as a texture
+		// Without this the cross-compiler emits it as a texture
 		// binding that nothing can supply.
 		options.use_framebuffer_fetch_subpasses = true;
 		compiler.set_msl_options(options);
@@ -168,7 +168,7 @@ namespace mtl
 		}
 
 		// The two RSX push-constant blocks become constant buffers at the
-		// substituted slots (HLD-05 §3.3, §3.2 †; MTLArgumentBinds.h:42-43).
+		// substituted slots.
 		for (const spirv_cross::Resource& resource : resources.push_constant_buffers)
 		{
 			(void)resource;
@@ -271,13 +271,12 @@ namespace mtl
 		descriptor->setSource(NS::String::string(msl.c_str(), NS::UTF8StringEncoding));
 
 		// Relaxed is the default: it keeps the fast reciprocal and rsqrt paths but
-		// does not let the compiler assume finiteness, which Fast may do (C1).  The
-		// GUI setting selects the enum, and the legacy checkbox still forces Safe
-		// (review §10.2).
+		// does not let the compiler assume finiteness, which Fast may do.  The
+		// GUI setting selects the enum, and the legacy checkbox still forces Safe.
 		MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
 		options->setMathMode(msl_math_mode());
 		// Keep the shared-edge vertex position identical to the value another draw
-		// computes for the same guest input (C5).
+		// computes for the same guest input.
 		options->setPreserveInvariance(g_cfg.video.metal_invariance.get());
 		descriptor->setOptions(options);
 

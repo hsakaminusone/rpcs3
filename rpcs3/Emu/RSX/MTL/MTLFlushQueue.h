@@ -1,9 +1,9 @@
-// R8: the deferred flush queue.  A guest write into a range the texture cache
+// The deferred flush queue.  A guest write into a range the texture cache
 // owns faults on the protected page, and the guest bytes are canonical, so the
 // dirty sections must reach guest memory before the faulting instruction is
 // retried.  The fault runs on the guest thread and the flush needs an encoder,
 // so the faulting thread posts the request, raises the backend interrupt and
-// waits (GLGSRender.cpp:1298-1307, :1385-1396).
+// waits.
 //
 // The wait is not an optimisation: the page keeps its protection until the flush
 // completes, so a request that is never drained leaves the guest faulting on the
@@ -18,8 +18,8 @@
 
 #ifdef RSX_ENABLE_METAL4
 
-// metal-cpp must be reached before GSRender.h (see MTLGSRender.cpp); the
-// renderer's own header carries the class this type nests in.
+// metal-cpp is reached before the renderer header here; that header carries
+// the class this type nests in.
 #include "MTLGSRender.h"
 #include "MTLTextureCache.h"
 
@@ -38,7 +38,7 @@ namespace mtl
 			texture_cache::thrashed_set sections;
 			bool invalidate_samplers = false;
 
-			// ST-4: both flags cross threads, so both are atomic.  `received` was a
+			// Both flags cross threads, so both are atomic.  `received` was a
 			// volatile bool written outside the lock and read under it, which is a
 			// data race.
 			atomic_t<bool> processed = false;

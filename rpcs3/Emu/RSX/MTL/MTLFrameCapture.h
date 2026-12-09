@@ -1,6 +1,6 @@
-// R8: the capture readback helpers, split out of MTLGSRender.cpp.  The definition
-// lives in MTLFrameCapture.cpp; the counters the capture shares with the draw and
-// present paths stay in MTLDiagnosticState.h, so this header only names the work.
+// The capture readback helpers.  The counters the capture shares with the draw
+// and present paths stay in the diagnostic state, so this header only names
+// the work.
 #pragma once
 
 #include "MTLDevice.h"

@@ -17,20 +17,20 @@
 
 namespace mtl
 {
-	// RSX fragment ucode -> Vulkan-rule GLSL 450 (HLD-05 §2.3 route A).  The seam
-	// mtl::decompile_fragment_program (MTLProgramPipeline.cpp) calls this and feeds
+	// RSX fragment ucode -> Vulkan-rule GLSL 450.  The seam
+	// mtl::decompile_fragment_program calls this and feeds
 	// the text to spirv::compile_glsl_to_spv.
 	//
 	// `constant_offsets` is the literal relocation table the decompiler decoded
-	// (FragmentProgramDecompiler.h:189).  The draw path needs it to fill the
-	// fragment constant file (ProgramStateCache.h:141), and the decompiler is the
+	// The draw path needs it to fill the
+	// fragment constant file, and the decompiler is the
 	// only thing that can produce it.
 	// `id` is the compiled-program id the cache assigned, used only by the
 	// TODO(excise) MTL_PROBE_VARIANT=force-fp diagnostic to name the one program whose
 	// output is forced.
 	std::string decompile_fragment_glsl(const RSXFragmentProgram& prog, std::vector<u32>* constant_offsets = nullptr, u32 id = 0);
 
-	// The subclass the base-class contract names (FragmentProgramDecompiler.h:8-21).
+	// The subclass the base-class contract names.
 	// It emits GLSL text only; the SPIR-V, MSL and library steps stay in
 	// MTLProgramPipeline.
 	struct MTLFragmentDecompilerThread : public FragmentProgramDecompiler
@@ -46,7 +46,7 @@ namespace mtl
 		void Task();
 
 		// The shader-interpreter source shares the decompiler's declarations but
-		// not its generated main (LLD-shader-interpreter.md §6).
+		// not its generated main.
 		void emitInterpreterPrelude(std::stringstream& OS);
 		void emitInterpreterGlobals(std::stringstream& OS);
 

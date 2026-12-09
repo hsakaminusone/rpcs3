@@ -50,7 +50,7 @@ namespace mtl::draw
 		u32 pass_count = 1;
 	};
 
-	// D5: a converted strip is drawn as its list topology.  Every other clause
+	// A converted strip is drawn as its list topology.  Every other clause
 	// keeps its guest topology.
 	inline rsx::primitive_type host_primitive(rsx::primitive_type clause_primitive, bool converted_to_list)
 	{
@@ -112,7 +112,7 @@ namespace mtl::draw
 	inline window stage_window(const window_input& in)
 	{
 		window out;
-		// C-9: the subtraction is in 32 bits in the guest fields, so a stray
+		// The subtraction is in 32 bits in the guest fields, so a stray
 		// 0xFFFFFFFF maximum with restart disabled wrapped to a count of zero or
 		// widened the window to ~1M vertices.  Compute in 64 bits and clamp: the
 		// draw reads a bounded range rather than guest memory past the stream.
@@ -120,7 +120,7 @@ namespace mtl::draw
 		out.count = static_cast<u32>(std::min<u64>(span, 0x100000u));
 		out.base = in.min_index;
 
-		// R3-17: a converted strip's indices already include the base, so adding
+		// A converted strip's indices already include the base, so adding
 		// it again would move the window off the staged data.
 		if (in.index_rebase && !in.converted_to_list)
 		{
@@ -132,8 +132,8 @@ namespace mtl::draw
 
 	// The constrained host index count for one guest subrange.  A guest range
 	// can name more indices than the index buffer still holds, and Apple's GPU
-	// is not robust to an out-of-bounds 16-bit index read (KosmikKrisp WA13),
-	// so the encode clamps the draw to the bytes that remain (C31).  A zero
+	// is not robust to an out-of-bounds 16-bit index read,
+	// so the encode clamps the draw to the bytes that remain.  A zero
 	// result means the range cannot be encoded, and the caller stops.
 	inline u32 clamped_index_count(rsx::primitive_type clause_primitive,
 		u32 guest_count, u32 index_length, u32 byte_offset, u32 type_size)

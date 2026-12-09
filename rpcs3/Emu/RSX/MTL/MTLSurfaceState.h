@@ -13,19 +13,19 @@ namespace rsx
 
 namespace mtl
 {
-	// One RSX surface identity (LLD-surface §3.1/§3.2): a guest address and a guest
-	// pitch.  The address is the app-address identity, not a Metal field (HLD-02
-	// §2.1).  The pitch is the guest bytes-per-row, distinct from the texture row
-	// stride (native_pitch, HLD-02 §2.3).
+	// One RSX surface identity: a guest address and a guest
+	// pitch.  The address is the guest-side identity, not a Metal field.  The
+	// pitch is the guest bytes-per-row, distinct from the texture row
+	// stride.
 	struct surface_attachment
 	{
 		u32 address = 0;
 		u32 pitch = 0;
 	};
 
-	// The latched `surface` cluster state (LLD-surface §2).  These registers are the
+	// The latched `surface` cluster state.  These registers are the
 	// operands that build the attachment set.  The MTL::Texture, the aliasing and
-	// the residency belong to the surface store (HLD-02 §2.5), not here.
+	// the residency belong to the surface store, not here.
 	struct surface_state
 	{
 		rsx::surface_color_format color_format{};
@@ -45,18 +45,18 @@ namespace mtl
 		// draw_state.clear; the region is draw_state.scissor.
 		MTL::ClearColor clear_color{};
 		// The colour channels the clear actually writes for this format, and whether
-		// one MTLLoadActionClear can express them (MTLFormats.h to_color_write_mask).
+		// one MTLLoadActionClear can express them.
 		u32 clear_colormask = 0;
 		bool clear_color_fast = false;
 		f32 clear_depth = 1.0f;
 		u8 clear_stencil = 0;
 		// A stencil write mask below 0xff makes the stencil clear a partial write, so
 		// the pass cannot express it as MTLLoadActionClear and the fill runs instead
-		// (S5; VKGSRender.cpp:1624-1638).
+		//
 		bool clear_stencil_fast = true;
 
 		// Extent.  The surface clip is authoritative; the SET_SURFACE_FORMAT log2
-		// fields are not (LLD-surface §2.4, invariant 1).
+		// fields are not.
 		u16 width() const { return clip_width; }
 		u16 height() const { return clip_height; }
 
@@ -65,7 +65,7 @@ namespace mtl
 		bool has_stencil() const;
 
 		// Least guest pitch that holds the surface (invariant 2).  The layout step
-		// uses it to correct or to drop a depth surface (RSXThread.cpp:1644).
+		// uses it to correct or to drop a depth surface.
 		u32 minimum_color_pitch() const;
 		u32 minimum_zeta_pitch() const;
 	};
@@ -75,8 +75,8 @@ namespace mtl
 	surface_state capture_surface_state(const rsx::context& ctx);
 
 	// Set the format, the extent and the sample count on a texture descriptor
-	// (LLD-surface §3.1).  The caller sets the storage mode and the usage; HLD-02
-	// decides those.
+	// The caller sets the storage mode and the usage; this fills only the
+	// surface's own fields.
 	void fill_texture_descriptor(MTL::TextureDescriptor* descriptor, const surface_state& state, bool depth);
 }
 

@@ -150,7 +150,7 @@ namespace rsx::producer_origin
 	inline scan_result scan_guest_ram(const u8* needle, u32 self_lo, u32 self_hi, u64 budget_ms)
 	{
 		// The defect quads are guest *images*, and the program image lives in RSX
-		// local memory (F56).  Scanning only main RAM can never find one, so local
+		// local memory.  Scanning only main RAM can never find one, so local
 		// memory is searched first and main RAM with the remaining budget.
 		constexpr u32 local_base = 0xC000'0000u;
 		constexpr u32 local_end = local_base + 0x1000'0000u;
