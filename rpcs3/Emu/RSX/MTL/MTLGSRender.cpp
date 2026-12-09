@@ -25,6 +25,7 @@
 #include "MTLFramebuffer.h"
 #include "MTLInstrumentation.h"
 #include "MTLPassScheduler.h"
+#include "MTLPipelineCacheFiles.h"
 #include "MTLPresent.h"
 #include "MTLPresenter.h"
 #include "MTLProgramPipeline.h"
@@ -115,30 +116,9 @@ namespace mtl
 			}
 
 			const std::string directory = cache_root + "shaders_cache/pipelines/metal";
-			fs::dir entries(directory);
-
-			if (!entries)
-			{
-				return;
-			}
-
 			const std::string keep = fmt::format("v%u", MTL_PIPELINE_LIST_VERSION);
-			std::vector<std::string> stale;
 
-			for (auto&& entry : entries)
-			{
-				if (!entry.is_directory || entry.name == keep)
-				{
-					continue;
-				}
-
-				stale.push_back(directory + "/" + entry.name);
-			}
-
-			for (const std::string& path : stale)
-			{
-				fs::remove_all(path);
-			}
+			prune_pipeline_list_folders(directory, keep);
 		}
 
 #if MTL_DEBUG_LOGS

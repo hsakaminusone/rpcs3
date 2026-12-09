@@ -737,6 +737,7 @@ if(TARGET 3rdparty_metal)
         RSX/MTL/MTLHandles.cpp
         RSX/MTL/MTLTextureCache.cpp
         RSX/MTL/MTLGSRender.cpp
+        RSX/MTL/MTLPipelineCacheFiles.cpp
         RSX/MTL/MTLDrawPrepare.cpp
         RSX/MTL/MTLDrawEmit.cpp
         RSX/MTL/MTLFrameCapture.cpp
