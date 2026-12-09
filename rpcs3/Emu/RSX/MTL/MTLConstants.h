@@ -537,7 +537,14 @@ namespace mtl
 		static constexpr u64 overlay_vertex_capacity = 4u * 1024u * 1024u;
 		static constexpr u64 overlay_uniform_capacity = 128u * 1024u;
 
-		void init(resource_manager& resources, u32 frame_count);
+		// Build every ring at draw-path capacities, or, for the present
+		// thread's heap, at overlay-only capacities: the present side stages
+		// overlay vertices and uniforms and nothing else, so the draw rings
+		// it never allocates from would only wire tens of megabytes per slot
+		// on an 8 GB machine.  Every ring still grows on demand if a caller
+		// ever does allocate from it, so the small profile is a sizing
+		// choice, not a functional one.
+		void init(resource_manager& resources, u32 frame_count, bool present_profile = false);
 		void shutdown();
 		void begin_frame(u32 slot);
 

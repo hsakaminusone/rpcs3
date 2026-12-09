@@ -228,38 +228,47 @@ namespace mtl
 		return static_cast<std::byte*>(m_buffer->contents()) + reservation.offset;
 	}
 
-	void constants_heap::init(resource_manager& resources, u32 frame_count)
+	void constants_heap::init(resource_manager& resources, u32 frame_count, bool present_profile)
 	{
 		// The heap sizes to the recorder's ring, because a slot's blocks are reused
 		// only after that slot's frame has completed.
 		ensure(frame_count == frame_slot_count);
 
+		// The present thread stages only overlay vertices and uniforms.  Its
+		// draw rings start at a single block and its streams at a page, and
+		// every ring grows on demand from there, so nothing it does not use
+		// stays wired.  The overlay vertex ring keeps a working size because
+		// a flip's UI geometry is real per-flip data; it too grows on demand.
+		const u32 draw_blocks = present_profile ? 1u : draw_capacity;
+		const u64 stream_bytes = present_profile ? 4096u : stream_capacity;
+		const u64 overlay_vertex_bytes = present_profile ? 256u * 1024u : overlay_vertex_capacity;
+
 		for (ring_set& set : m_sets)
 		{
-			set.vertex_context.init(resources, draw_capacity);
-			set.draw_parameters.init(resources, draw_capacity);
-			set.fragment_context.init(resources, draw_capacity);
-			set.sampler_info.init(resources, draw_capacity);
-			set.stipple.init(resources, draw_capacity);
-			set.blend_values.init(resources, draw_capacity);
-			set.fill_values.init(resources, fill_capacity);
-			set.blit_values.init(resources, blit_capacity);
-			set.vertex_draw_params.init(resources, draw_capacity);
-			set.fragment_constants.init(resources, constant_capacity);
+			set.vertex_context.init(resources, draw_blocks);
+			set.draw_parameters.init(resources, draw_blocks);
+			set.fragment_context.init(resources, draw_blocks);
+			set.sampler_info.init(resources, draw_blocks);
+			set.stipple.init(resources, draw_blocks);
+			set.blend_values.init(resources, draw_blocks);
+			set.fill_values.init(resources, present_profile ? 1u : fill_capacity);
+			set.blit_values.init(resources, present_profile ? 1u : blit_capacity);
+			set.vertex_draw_params.init(resources, draw_blocks);
+			set.fragment_constants.init(resources, present_profile ? 1u : constant_capacity);
 			// One change is one 468-vec4 file, so the ring holds the changes, not
 			// the vec4.
-			set.transform_constants.init(resources, transform_capacity * vertex_constant_count);
-			set.instancing_constants.init(resources, constant_capacity);
-			set.instancing_lookup.init(resources, constant_capacity);
+			set.transform_constants.init(resources, (present_profile ? 1u : transform_capacity) * vertex_constant_count);
+			set.instancing_constants.init(resources, present_profile ? 1u : constant_capacity);
+			set.instancing_lookup.init(resources, present_profile ? 1u : constant_capacity);
 		}
 
 		for (stream_set& set : m_streams)
 		{
-			set.persistent.init(resources, stream_capacity);
-			set.volatile_stream.init(resources, volatile_capacity);
-			set.index.init(resources, index_capacity);
-			set.instructions.init(resources, instruction_capacity);
-			set.overlay_vertices.init(resources, overlay_vertex_capacity);
+			set.persistent.init(resources, stream_bytes);
+			set.volatile_stream.init(resources, present_profile ? 4096u : volatile_capacity);
+			set.index.init(resources, present_profile ? 4096u : index_capacity);
+			set.instructions.init(resources, present_profile ? 4096u : instruction_capacity);
+			set.overlay_vertices.init(resources, overlay_vertex_bytes);
 			set.overlay_uniforms.init(resources, overlay_uniform_capacity);
 		}
 	}

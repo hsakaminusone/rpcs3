@@ -562,7 +562,9 @@ namespace mtl
 		// whose heap is not resident faults in silence.
 		ensure(m_frame_resources->resources.residency_attached_to(m_device->present_queue()));
 
-		m_present_resources->constants.init(m_present_resources->resources, frame_slot_count);
+		// The present side stages overlays only: give its heap the small
+		// profile instead of wiring a second copy of the draw rings.
+		m_present_resources->constants.init(m_present_resources->resources, frame_slot_count, true);
 
 		if (!m_present_resources->output.init(*m_device, m_present_resources->resources))
 		{
