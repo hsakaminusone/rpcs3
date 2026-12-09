@@ -418,6 +418,28 @@ namespace mtl
 		bool swap_bytes_batch(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
 			std::span<const swap_range> ranges);
 
+		// Whether a batch exchange can run at all on this buffer: every
+		// non-empty range names a supported element size whose kernel exists
+		// here, and every range lies wholly inside a buffer of
+		// `buffer_length` bytes.  Pure and side-effect free, so a caller can
+		// ask before choosing between the GPU exchange and its CPU fallback.
+		// The pipeline-presence flags are the caller's device facts, passed in
+		// so the range rules are testable without a device.
+		static bool swap_batch_valid(u64 buffer_length, bool has_bswap16, bool has_bswap32,
+			std::span<const swap_range> ranges);
+
+		// The buffer form of the question above, answered from this device.
+		bool can_swap_bytes_batch(MTL::Buffer* buffer, std::span<const swap_range> ranges) const;
+
+		// Encode a batch exchange that was accepted: adjacent same-size ranges
+		// merge into one dispatch, fenced once on each side.  This returns
+		// nothing because after the first dispatch there is no failure left to
+		// report.  Reporting one anyway would send the caller down its CPU
+		// fallback and exchange the same bytes a second time, undoing the
+		// first exchange.
+		void encode_swap_bytes_batch(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+			std::span<const swap_range> ranges);
+
 		// Whether swap_bytes can run at all on this device.  A caller that
 		// has not encoded its fill yet asks first, because encoding the GPU copy
 		// and then discovering the kernel is refused would leave the CPU path

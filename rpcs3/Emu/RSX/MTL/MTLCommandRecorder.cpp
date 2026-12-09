@@ -418,22 +418,9 @@ namespace mtl
 		return emit_barrier(encoder, barrier_spec{MTL::StageDispatch, consumer, MTL4::VisibilityOptionDevice, false});
 	}
 
-	bool command_recorder::swap_bytes_batch(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+	bool command_recorder::swap_batch_valid(u64 buffer_length, bool has_bswap16, bool has_bswap32,
 		std::span<const swap_range> ranges)
 	{
-		if (!encoder || !buffer)
-		{
-			return false;
-		}
-
-		if (ranges.empty())
-		{
-			return true;
-		}
-
-		// Every range is guest-derived, so all of them are checked before the
-		// first dispatch.  A caller that falls back to the CPU must not leave a
-		// partially swapped buffer behind.
 		for (const swap_range& range : ranges)
 		{
 			if (!range.size)
@@ -441,17 +428,44 @@ namespace mtl
 				continue;
 			}
 
-			if ((range.element_size != 2 && range.element_size != 4) || range.offset >= buffer->length())
+			if (range.element_size != 2 && range.element_size != 4)
 			{
 				return false;
 			}
 
-			if (!shuffle_pipeline(range.element_size == 2 ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32))
+			if ((range.element_size == 2 && !has_bswap16) || (range.element_size == 4 && !has_bswap32))
+			{
+				return false;
+			}
+
+			// The whole range must lie inside the buffer.  Spelled as a
+			// subtraction so a guest-derived offset near the wrap point
+			// cannot overflow into looking in bounds.
+			if (range.offset > buffer_length || range.size > buffer_length - range.offset)
 			{
 				return false;
 			}
 		}
 
+		return true;
+	}
+
+	bool command_recorder::can_swap_bytes_batch(MTL::Buffer* buffer, std::span<const swap_range> ranges) const
+	{
+		if (!buffer)
+		{
+			return false;
+		}
+
+		return swap_batch_valid(buffer->length(),
+			shuffle_pipeline(typeless_shuffle::bswap16) != nullptr,
+			shuffle_pipeline(typeless_shuffle::bswap32) != nullptr,
+			ranges);
+	}
+
+	void command_recorder::encode_swap_bytes_batch(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+		std::span<const swap_range> ranges)
+	{
 		// Adjacent ranges of the same element size are one dispatch.  The
 		// uploader carves the staging block level by level, so the common upload is
 		// one contiguous span and this turns N dispatches into one.
@@ -481,23 +495,22 @@ namespace mtl
 
 		if (merged.empty())
 		{
-			return true;
+			return;
 		}
 
 		// One pair of edges fences the whole batch: the dispatches write disjoint
 		// bytes, so they may overlap each other, and every later blit reads
-		// host-order bytes.
-		if (!emit_barrier(encoder, barrier_spec{ MTL::StageBlit, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false }))
-		{
-			return false;
-		}
+		// host-order bytes.  Both edges are blit/dispatch pairs inside one
+		// encoder, which the barrier emitter always accepts; the results are
+		// not reported because the dispatches between them are already
+		// encoded and there is no failure left to act on.
+		static_cast<void>(emit_barrier(encoder, barrier_spec{ MTL::StageBlit, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false }));
 
 		for (const swap_range& range : merged)
 		{
-			const u64 size = std::min<u64>(range.size, buffer->length() - range.offset);
 			const typeless_shuffle op =
 				(range.element_size == 2) ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32;
-			dispatch_shuffle(encoder, op, buffer, range.offset, size);
+			dispatch_shuffle(encoder, op, buffer, range.offset, range.size);
 		}
 
 		// The dispatches wrote their ranges, so the command after the batch
@@ -507,9 +520,33 @@ namespace mtl
 			note_copy_write(buffer, range.offset, range.size, MTL::StageDispatch);
 		}
 
-		return emit_barrier(encoder, barrier_spec{ MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false });
+		static_cast<void>(emit_barrier(encoder, barrier_spec{ MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false }));
 	}
 
+	bool command_recorder::swap_bytes_batch(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+		std::span<const swap_range> ranges)
+	{
+		if (!encoder || !buffer)
+		{
+			return false;
+		}
+
+		if (ranges.empty())
+		{
+			return true;
+		}
+
+		// Every range is guest-derived, so the whole batch is validated before
+		// the first dispatch.  Once encoding starts it cannot fail, so the
+		// caller never falls back to exchanging already-exchanged bytes.
+		if (!can_swap_bytes_batch(buffer, ranges))
+		{
+			return false;
+		}
+
+		encode_swap_bytes_batch(encoder, buffer, ranges);
+		return true;
+	}
 	bool command_recorder::can_swap_bytes(u32 element_size) const
 	{
 		if (element_size != 2 && element_size != 4)

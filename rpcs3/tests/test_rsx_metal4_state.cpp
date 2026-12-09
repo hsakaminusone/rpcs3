@@ -3096,4 +3096,63 @@ TEST(MTLContract, VertexLayoutMustCarryTheBoundContext)
 	EXPECT_EQ(block->calculate_required_range(0, 4), std::make_pair(0u, 1u));
 }
 
+TEST(MTLContract, SwapBatchValidationRejectsTheWholeBatchForOneBadRange)
+{
+	// A batch exchange is all-or-nothing: one range past the buffer end, one
+	// with an unsupported element size, or one whose kernel is missing must
+	// refuse the batch before anything is encoded, because a caller that
+	// falls back to the CPU after a partial GPU exchange swaps those bytes
+	// twice.
+	using swap_range = mtl::command_recorder::swap_range;
+
+	const std::array<swap_range, 3> valid{{
+		{0, 16, 2},
+		{16, 32, 4},
+		{48, 16, 2},
+	}};
+	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, true, true, valid));
+
+	// One range running past the end refuses the whole batch.
+	const std::array<swap_range, 3> past_end{{
+		{0, 16, 2},
+		{16, 32, 4},
+		{48, 32, 2},
+	}};
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, true, past_end));
+
+	// A range starting at the end, and one whose offset would wrap, too.
+	const std::array<swap_range, 1> at_end{{
+		{64, 2, 2},
+	}};
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, true, at_end));
+
+	const std::array<swap_range, 1> wrapping{{
+		{~0ull - 3, 16, 4},
+	}};
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, true, wrapping));
+
+	// An unsupported element size.
+	const std::array<swap_range, 1> bad_element{{
+		{0, 12, 3},
+	}};
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, true, bad_element));
+
+	// A missing kernel refuses only the ranges that need it.
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, false, true, valid));
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, false, valid));
+
+	const std::array<swap_range, 1> only_four{{
+		{0, 32, 4},
+	}};
+	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, false, true, only_four));
+
+	// Empty ranges carry no exchange and never refuse the batch.
+	const std::array<swap_range, 2> with_empty{{
+		{0, 0, 2},
+		{0, 32, 4},
+	}};
+	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, true, true, with_empty));
+	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, false, false, std::span<const swap_range>{}));
+}
+
 #endif // RSX_ENABLE_METAL4
