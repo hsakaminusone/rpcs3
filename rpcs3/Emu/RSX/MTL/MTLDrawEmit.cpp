@@ -1517,8 +1517,46 @@ namespace mtl
 						break;
 					}
 
-					encoder->drawIndexedPrimitives(primitive, count, index_type, index_buffer_address + byte_offset,
-						input.index_length - byte_offset, 1, 0, 0);
+					MTL::GPUAddress subrange_address = index_buffer_address + byte_offset;
+					const u32 subrange_length = input.index_length - byte_offset;
+
+					// A 16-bit subrange after an odd-count subrange starts at a
+					// 2-byte offset (the restart-enabled case the widen path
+					// cannot take).  Apple's 16-bit out-of-bounds guarantee is
+					// not documented for an offset that is not 32-bit aligned,
+					// so copy just this subrange to an aligned ring span.  The
+					// allocation may grow the ring and retire the buffer the
+					// source bytes live in; that buffer stays valid until the
+					// ring recycles, and the pointer comparison finds it.
+					if ((subrange_address & 3u) != 0)
+					{
+						auto& ring = frame.constants.index_ring();
+						const void* contents_before = ring.data();
+						u32 aligned_offset = 0;
+						void* dst = ring.alloc(static_cast<u64>(count) * type_size, aligned_offset, 4);
+
+						if (!dst)
+						{
+							break;
+						}
+
+						const void* source_base = (ring.data() == contents_before || !contents_before)
+							? contents_before
+							: (ring.retired().empty() ? nullptr : ring.retired().back()->contents());
+						const auto* source = static_cast<const u8*>(source_base);
+
+						if (!source)
+						{
+							break;
+						}
+
+						std::memcpy(dst, source + input.index_offset + byte_offset,
+							static_cast<usz>(count) * type_size);
+						subrange_address = ring.address() + aligned_offset;
+					}
+
+					encoder->drawIndexedPrimitives(primitive, count, index_type, subrange_address,
+						subrange_length, 1, 0, 0);
 					index_offset += count;
 				}
 			}
