@@ -41,4 +41,3 @@ namespace rsx::assembler
 
 	FlowGraph deconstruct_fragment_program(const RSXFragmentProgram& prog);
 }
-

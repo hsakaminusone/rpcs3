@@ -7,6 +7,7 @@
 #include "Emu/Memory/vm.h"
 #include "Emu/system_config.h"
 
+
 #define ENABLE_SURFACE_CACHE_DEBUG 0
 
 namespace rsx
@@ -133,6 +134,11 @@ namespace rsx
 	{
 		rsx::context* ctx = nullptr; // Context owning the surface cache this surface belongs to
 		u64 last_use_tag = 0;         // tag indicating when this block was last confirmed to have been written to
+		// Bumped on every write that reaches the surface.  A GPU copy of the
+		// surface (Metal's depth mirror) uses this as its cache key: unlike the
+		// guest tag it changes for every write pass, including several in one
+		// guest write.
+		u64 write_serial = 0;
 		u32 base_addr = 0;
 
 #if (ENABLE_SURFACE_CACHE_DEBUG)
@@ -182,6 +188,7 @@ namespace rsx
 			bool locked = false;
 		}
 		texture_cache_metadata;
+
 
 		render_target_descriptor() {}
 
@@ -649,6 +656,8 @@ namespace rsx
 			rsx::surface_state_flags resolve_flags = surface_state_flags::require_resolve,
 			surface_raster_type type = rsx::surface_raster_type::undefined)
 		{
+			++write_serial;
+
 			if (write_tag)
 			{
 				// Update use tag if requested
@@ -693,6 +702,7 @@ namespace rsx
 		inline void on_write_fast(u64 write_tag)
 		{
 			ensure(write_tag);
+			++write_serial;
 			last_use_tag = write_tag;
 
 			if (spp > 1 && sample_layout != surface_sample_layout::null)
@@ -785,6 +795,7 @@ namespace rsx
 
 		void on_swap_out()
 		{
+
 			if (is_locked())
 			{
 				on_unlock();
@@ -797,6 +808,7 @@ namespace rsx
 
 		void on_swap_in(bool lock)
 		{
+
 			if (!is_locked() && lock)
 			{
 				on_lock();
@@ -818,6 +830,7 @@ namespace rsx
 			rsx_pitch = ref->get_rsx_pitch();
 			last_use_tag = ref->last_use_tag;
 			raster_type = ref->raster_type;     // Can't actually cut up swizzled data
+
 		}
 
 		bool is_locked() const
@@ -827,6 +840,7 @@ namespace rsx
 
 		bool has_flushable_data() const
 		{
+
 			ensure(is_locked());
 			ensure(texture_cache_metadata.timestamp);
 			return (texture_cache_metadata.timestamp < last_use_tag);

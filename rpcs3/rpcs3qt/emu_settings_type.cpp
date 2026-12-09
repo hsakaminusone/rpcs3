@@ -113,6 +113,12 @@ const std::map<emu_settings_type, cfg_location> settings_location =
 	{ emu_settings_type::DriverWakeUpDelay,          get_cfg_location(local_cfg.video.driver_wakeup_delay) },
 	{ emu_settings_type::AllowHostGPULabels,         get_cfg_location(local_cfg.video.host_label_synchronization) },
 	{ emu_settings_type::DisableMSLFastMath,         get_cfg_location(local_cfg.video.disable_msl_fast_math) },
+	{ emu_settings_type::MetalInvariance,            get_cfg_location(local_cfg.video.metal_invariance) },
+	{ emu_settings_type::MetalMathMode,              get_cfg_location(local_cfg.video.metal_math_mode) },
+	{ emu_settings_type::MetalPipelineArchive,       get_cfg_location(local_cfg.video.metal_pipeline_archive) },
+	{ emu_settings_type::MetalDiagnostics,           get_cfg_location(local_cfg.video.metal_diagnostics) },
+	{ emu_settings_type::MetalMemoryBudget,          get_cfg_location(local_cfg.video.metal_memory_budget_mb) },
+	{ emu_settings_type::MetalFramesInFlight,        get_cfg_location(local_cfg.video.metal_frames_in_flight) },
 	{ emu_settings_type::OutputScalingMode,          get_cfg_location(local_cfg.video.output_scaling) },
 	{ emu_settings_type::ForceHwMSAAResolve,         get_cfg_location(local_cfg.video.force_hw_MSAA_resolve) },
 	{ emu_settings_type::DisableAsyncHostMM,         get_cfg_location(local_cfg.video.disable_async_host_memory_manager) },
@@ -126,6 +132,9 @@ const std::map<emu_settings_type, cfg_location> settings_location =
 
 	// Vulkan
 	{ emu_settings_type::VulkanAdapter,                    get_cfg_location(local_cfg.video.vk.adapter) },
+#ifdef __APPLE__
+	{ emu_settings_type::VulkanAppleDriver,                get_cfg_location(local_cfg.video.vk.apple_driver) },
+#endif
 	{ emu_settings_type::VulkanAsyncTextureUploads,        get_cfg_location(local_cfg.video.vk.asynchronous_texture_streaming) },
 	{ emu_settings_type::VulkanAsyncSchedulerDriver,       get_cfg_location(local_cfg.video.vk.asynchronous_scheduler) },
 	{ emu_settings_type::ExclusiveFullscreenMode,          get_cfg_location(local_cfg.video.vk.exclusive_fullscreen_mode) },

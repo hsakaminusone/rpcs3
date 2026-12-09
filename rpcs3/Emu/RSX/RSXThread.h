@@ -36,6 +36,9 @@ extern atomic_t<bool> g_disable_frame_limit;
 extern rsx::frame_trace_data frame_debug;
 extern rsx::frame_capture_data frame_capture;
 
+#include <functional>
+#include <mutex>
+
 namespace rsx
 {
 	struct context;
@@ -135,6 +138,7 @@ namespace rsx
 		u32 last_code_jump = 0;
 		u32 last_sema_cmd = 0;
 		u32 last_sema_addr = 0;
+
 		atomic_t<u32> external_interrupt_lock{ 0 };
 		atomic_t<bool> external_interrupt_ack{ false };
 		atomic_t<u32> is_initialized{0};
@@ -152,6 +156,7 @@ namespace rsx
 
 		static void fifo_wake_delay(u64 div = 1);
 		u32 get_fifo_cmd() const;
+
 
 		void dump_regs(std::string&, std::any& custom_data) const override;
 		void cpu_wait(bs_t<cpu_flag> old) override;
@@ -233,6 +238,15 @@ namespace rsx
 
 		// I hate this flag, but until hle is closer to lle, its needed
 		bool isHLE{ false };
+
+		// R1-window: a mapping notification can arrive on the guest's mapping
+		// thread while the RSX thread installs or drops the handler.
+		std::mutex m_guest_mapping_mutex;
+		std::function<void(u32, u32)> m_guest_memory_mapped;
+		// True while a handler is installed.  Every guest mapping checks it, so a
+		// backend that installs nothing (every backend but Metal today) pays one
+		// atomic load instead of a lock and a closure copy on the mapping thread.
+		std::atomic<bool> m_guest_mapping_handler_installed{false};
 		bool serialized = false;
 
 		int debug_level = CELL_GCM_DEBUG_LEVEL0;
@@ -246,7 +260,7 @@ namespace rsx
 		std::array<u32, 4> get_color_surface_addresses() const;
 		u32 get_zeta_surface_address() const;
 
-		bool invalidate_fragment_program(u32 dst_dma, u32 dst_offset, u32 size);
+		bool invalidate_fragment_program(u32 dst_dma, u32 dst_offset, u32 size, const char* writer = "?");
 		void on_framebuffer_options_changed(u32 opt);
 
 	public:
@@ -387,6 +401,15 @@ namespace rsx
 		 * handles it immediately.
 		 */
 		void on_notify_memory_mapped(u32 address_base, u32 size);
+
+		// A backend that imported a guest range as one no-copy GPU buffer has to
+		// be told when the guest maps the range again, because the import keeps
+		// the physical page from the first import.  The handler runs on the
+		// guest's mapping thread; a backend must only queue work (R1-window).
+		// It is installed and dropped with set_guest_memory_mapped_handler(), which
+		// serialises against the mapping thread.
+		void notify_guest_mapping(u32 address_base, u32 size);
+		void set_guest_memory_mapped_handler(std::function<void(u32, u32)> handler);
 
 		/**
 		 * Notify that a section of memory is to be unmapped

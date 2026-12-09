@@ -1,0 +1,917 @@
+#pragma once
+
+#include "MTLDevice.h"
+#include "MTLResourceManager.h"
+#include "MTLFormats.h"
+
+#ifdef RSX_ENABLE_METAL4
+
+#include "MTLArgumentBinds.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
+#include "MTLPassGraph.h"
+#include "MTLTimeline.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace mtl
+{
+	class command_recorder;
+	class blitter;
+	struct index_conversion;
+
+	// B-8: an access set must name the resource a view aliases.  A stencil or
+	// format view is a separate MTL::Texture object, so its raw pointer never
+	// matches the image the other command touched; parentTexture() names the
+	// owning image for both.  C-12: rootResource() is the storage owner (a heap
+	// for a heap-allocated texture), which would merge every image in one heap.
+	inline const void* root_texture_resource(const MTL::Texture* texture)
+	{
+		if (!texture)
+		{
+			return nullptr;
+		}
+
+		if (MTL::Texture* parent = texture->parentTexture())
+		{
+			return parent;
+		}
+
+		return texture;
+	}
+
+	// The commit feedback blocks outlive the recorder: Metal keeps a block until
+	// the queue delivers its feedback, which can be after shutdown.  The block
+	// therefore captures this owner by value and reaches the recorder only
+	// through the pointer it guards (L3).
+	struct feedback_owner
+	{
+		std::mutex lock;
+		command_recorder* recorder = nullptr;
+		std::atomic<u32> in_flight{0};
+	};
+
+	// One frame slot: one allocator, a bounded pool of command buffers, and one
+	// argument table per stage (HLD-04 §3.1).  A mid-frame commit (read-back,
+	// label release) ends the open buffer and continues in the next one, so the
+	// allocator is reset only when the slot is recycled, never while its buffers
+	// may still run (A1/R1).
+	struct frame_slot
+	{
+		MTL4::CommandAllocator* allocator = nullptr;
+		// A1/PF-1: the pool is bounded by `max_slot_command_buffers`.  A title that
+		// commits more than that in one frame awaits its own completion and resets
+		// the allocator, rather than growing an unbounded pool.  PF-1 raised the cap
+		// from 16 to 64 because the pool's wait drains the newest buffer and thus
+		// the whole slot; with speculative read-backs no longer committing and
+		// hints coalescing, a frame that still reaches 64 is pathological (N26).
+		std::vector<MTL4::CommandBuffer*> buffers;
+		// The object the next buffer uses.  Every entry below it has been
+		// allocated at least once; a reset reuses them from zero.
+		u32 buffer_index = 0;
+		MTL4::ArgumentTable* vertex_table = nullptr;
+		MTL4::ArgumentTable* fragment_table = nullptr;
+		// The interpreter draws from its own tables so its compact texture and
+		// sampler bindings never collide with a regular draw's bindings in the
+		// shared tables (LLD-shader-interpreter §4.2, §7.1).
+		MTL4::ArgumentTable* interpreter_vertex_table = nullptr;
+		MTL4::ArgumentTable* interpreter_fragment_table = nullptr;
+		// The blit pass binds a source texture, its sampler and its values through a
+		// table of its own.  argument_binder only tracks its own writes, so a table
+		// shared with a draw would let a stale bind of the blit's sampler survive
+		// into the next draw's slot (MTLArgumentBinds.h, argument_binder).
+		MTL4::ArgumentTable* blit_table = nullptr;
+		// The completion-event value this slot's last commit reaches when the GPU
+		// has finished it.  Zero means the slot is idle.  The queue signals in
+		// commit order, so one monotone value covers every slot (SY14).  Only the
+		// RSX thread writes or reads it; the event's own value is the cross-thread
+		// signal the wait polls.
+		u64 completion_value = 0;
+		// The bytes of the slot's label-staging region that its command buffers
+		// already reference.  The region is reset only when no command buffer of the
+		// slot can still run, because the GPU reads the staged words at execution
+		// time, not at encode time (HLD-04 §4 invariant 2).
+		u32 label_staging_offset = 0;
+		// The bytes of the slot's resolve-parameter region that its command buffers
+		// already reference (L32).  Reset with the slot, like the label region.
+		u32 resolve_params_offset = 0;
+		// MR2: the slot's upload ring.  CPU-written staging for texture uploads,
+		// clears and conversions is carved from one shared buffer with a bump
+		// allocator.  The offset only moves forward until the slot is recycled
+		// after its last commit, so a block the GPU still reads is never
+		// overwritten.  A frame that outgrows the buffer gets a larger one, and the
+		// old one is released on the timeline.
+		MTL::Buffer* upload_buffer = nullptr;
+		u64 upload_capacity = 0;
+		u64 upload_offset = 0;
+		// P-11: the largest bump the slot needed since the last shrink check,
+		// and how many completed frames that check has waited.  A spawn-time
+		// streaming spike must not leave a three-slot oversized ring for the
+		// session.
+		u64 upload_high_water = 0;
+		u32 upload_idle_frames = 0;
+		// M-1: bytes this slot uploaded in the current frame.  A mid-frame ring
+		// growth used to reset the offset, so the high-water mark only saw the
+		// bytes written after the swap and the shrink then cut a ring the next
+		// heavy frame immediately regrew.
+		u64 frame_upload_bytes = 0;
+		// A single upload larger than the ring cap lives here until the slot is
+		// recycled; it is not allowed to grow the ring without bound.
+		std::vector<MTL::Buffer*> transient_uploads;
+		// M-1: the ring is capped.  An upload that does not fit the remaining ring
+		// space is bumped out of a spill chunk instead of doubling the ring past
+		// the cap, so one heavy frame cannot leave a 390 MB ring behind it.
+		MTL::Buffer* spill_buffer = nullptr;
+		u64 spill_capacity = 0;
+		u64 spill_offset = 0;
+		// C-27: an MTL4 encoder does not retain the pipeline state it is set to.
+		// The program cache and the interpreter cache may evict or replace a
+		// pipeline while the frame's command buffers are still recorded, so the
+		// slot holds its own reference to every pipeline a draw binds until the
+		// slot's last commit has completed.  `last_retained` deduplicates the
+		// common case of consecutive draws sharing one pipeline.
+		std::vector<NS::Object*> retained_pipelines;
+		NS::Object* last_retained = nullptr;
+		// True when the slot's command buffer has been begun since its last end.
+		bool buffer_open = false;
+		// The number of label addresses in `labels` that belong to a command
+		// buffer already committed.  The rest are still staged or encoded in the
+		// open buffer, so an acquire on one must commit it first (A1/R1).
+		u32 committed_label_count = 0;
+		// The addresses whose label writes are in this slot's command buffer (or
+		// its last commit, until that commit reports back).  A guest acquire on one
+		// of them must wait for this slot before it reads the old guest word.
+		std::vector<u32> labels;
+
+	};
+
+	// The command recorder (HLD-01 C4, HLD-04 §3.1).  It is the single chokepoint
+	// for the frame's encoder stream: one open encoder at a time, one way to open a
+	// pass, one way to submit.  Encoding stays on the RSX thread (HLD-04 §2.3).
+	class command_recorder
+	{
+	public:
+		~command_recorder();
+
+		// Prepare the ring.  False when a persistent object could not be created;
+		// the caller reports the failure and the core stops the RSX thread cleanly
+		// (N52).
+		// `queue` defaults to the device's RSX queue.  The present side passes its
+		// own queue (N40), so the drawable wait it issues never stalls RSX commits.
+		bool init(device& dev, resource_manager& resources, MTL4::CommandQueue* queue = nullptr);
+		// False when the frame ring did not drain.  The caller then leaks the
+		// backend rather than freeing objects the GPU may still read (L2).
+		// G-6: the wait is bounded and the budget is the caller's.  The renderer
+		// gives the whole teardown one deadline instead of every ring spending a
+		// full timeout of its own, so a closed window never waits tens of seconds.
+		bool shutdown(u32 timeout_seconds = 10);
+
+		// True once a commit timed out or a feedback reported an error.  The core
+		// stops issuing draws and the UI can report the loss (L1, L3).
+		//
+		// N30: the device's shared flag is checked too.  The present thread has
+		// its own recorder, so a loss it saw would otherwise leave the RSX
+		// recorder submitting to a dead queue.
+		bool device_lost() const
+		{
+			// G-9: one flag.  The lifecycle owns the state; `m_lost` is the hot
+			// boolean view that is only ever published alongside a lifecycle
+			// transition (device::note_lost or mark_device_lost below).
+			return m_lost && m_lost->load(std::memory_order_acquire);
+		}
+
+		// ST-3: a GPU fault the queue can survive.  A hang kills one commit; an
+		// ignored queue fails every later commit in microseconds.  Neither is a
+		// lost device: the renderer recreates the queue and keeps playing.  The
+		// fault is raised from the feedback thread and consumed on the RSX thread,
+		// which owns the queue and the surface cache.
+		enum class queue_fault : u8 { none, hang, ignored };
+
+		queue_fault take_queue_fault()
+		{
+			return m_queue_fault.exchange(queue_fault::none, std::memory_order_acq_rel);
+		}
+
+		// C-21: process the commit feedback Metal's dispatch thread has published.
+		// The handler copies one record per commit into a lock-free single-
+		// producer ring; this consumes it on the thread that owns the recorder,
+		// where the fault witness, the device-loss latch and the log may run.  It
+		// is called before every wait slice (MTLTimeline.h) and before every
+		// commit, so a fault ends an in-flight wait instead of leaving the RSX
+		// thread to its timeout.
+		void drain_feedback();
+
+		// Swap in a fresh queue and drop everything recorded against the old one.
+		// The caller has already advanced the completion timeline past the failed
+		// commit, so no waiter is blocked on work the dead queue will never run.
+		void adopt_queue(MTL4::CommandQueue* queue);
+
+		// Wait for the slot to come back from the GPU, recycle its frame resources,
+		// then open the slot's command buffer (HLD-04 §3.2).  Returns false when the
+		// previous commit of this slot did not report its feedback: the slot then
+		// holds fresh objects and its previous work is abandoned, so a consumer that
+		// tracks the slot must not treat that work as complete (Q3).
+		bool begin_frame();
+		void submit();
+
+		// R1: the completion timeline, for gates that do not need a feedback.  The
+		// open value is the value the commit that is recording will signal, and
+		// `signaled_value` is what the GPU has actually reached.  A query encoded
+		// in the open buffer is final once the signalled value reaches the open
+		// value, which is one wait on the event rather than a feedback round trip.
+		u64 open_commit_value() const { return m_completion_sequence + 1; }
+
+		// P-3: wait for one completion value without exposing the recorder's poll
+		// loop to a cached section.
+		bool await_readback_value(u64 value, const char* what) { return await_value(value, what); }
+
+		// C-26: a commit whose cross-queue wait the system abandoned.  The count
+		// is drained by the renderer, which then treats the sampled outputs as
+		// dirty.
+		u32 take_unsynchronised_commits() { return m_unsynchronised_commits.exchange(0, std::memory_order_acq_rel); }
+		u64 signaled_value() const { return (m_completion_event ? m_completion_event->signaledValue() : 0); }
+
+		// N40: the timeline a consumer on another queue waits on.  The value is the
+		// last commit this recorder made, so a present on its own queue reaches the
+		// frame's writes before it reads the source or signals the drawable.
+		MTL::SharedEvent* completion_event() const { return m_completion_event; }
+		u64 last_committed_value() const { return m_completion_sequence; }
+
+		// Queue a wait for `event` to reach `value` before this queue's later
+		// commits execute.  The present side calls it at the start of a composition;
+		// a no-op event or value means there is nothing to order against.
+		void wait_for_event(MTL::Event* event, u64 value);
+
+		// Wait for every committed slot to report its feedback.  A CPU-visible
+		// memory write outside a frame uses this before it publishes the value.
+		bool wait_idle();
+
+		// A CPU readback must observe the copy it encoded, and a Metal 4 command
+		// buffer is the unit of submission, so the frame commits early and waits for
+		// the slot to come back.  The slot is re-entered, because the frame owns
+		// exactly one slot, and the present drawable is left for the frame's own
+		// submit (REVIEW-FINDINGS.md, B4).
+		void flush_for_readback();
+
+		// P-11: ask for the work encoded so far to be submitted without waiting.
+		// A guest sync hint says a blocking read is coming, so the commit starts
+		// the copy while the RSX thread keeps encoding; the read later waits on a
+		// commit that is already in flight instead of one it has just made
+		// (VKGSRender.cpp:1839).  `due` is the point past which a parked FIFO can
+		// no longer wait for a pass boundary; the earliest request wins.
+		void request_commit(std::chrono::steady_clock::time_point due = {});
+
+		// Write `value` (the guest word, in memory order) to `address` on the GPU, at
+		// the current point in the command stream.  The write is recorded, not
+		// submitted, so the caller never waits for the GPU to reach it.  False when
+		// the address is not in the guest window; the caller then stores it on the
+		// CPU after a drain.  A label is the only signal the GPU gives the guest, so
+		// a CPU store cannot be ordered against the work it releases (L130).
+		bool write_label(u32 address, u32 value);
+
+		// True while a label write is recorded in a command buffer that has not been
+		// submitted: a guest that waits for it would wait for ever.
+		bool label_writes_pending() const { return m_pending_count != 0; }
+
+		// True while a commit is outstanding because a label write or a sync hint
+		// asked for one.  The boundary commit clears it, so the acquire path asks
+		// this to decide whether it must commit before re-reading its word.
+		bool commit_requested() const { return m_label_dependencies.pending(); }
+
+		// True when the local task must commit the open buffer now: an
+		// outstanding request has reached its deadline (or carries none, which
+		// means the next opportunity), or a staged label write was never
+		// scheduled at all.  This replaces the recorder-side deadline flags.
+		bool commit_due(std::chrono::steady_clock::time_point now) const
+		{
+			if (m_label_dependencies.pending())
+			{
+				return m_label_dependencies.overdue(now);
+			}
+
+			return m_pending_count != 0;
+		}
+
+		// Submit the frame's recorded work so the pending label writes become
+		// visible, and leave the slot to be re-entered by the next command.  A guest
+		// waiting on a label needs this; it does not wait for the GPU, the guest's
+		// own wait is the wait (HLD-04 §4.3).
+		void commit_pending_labels();
+
+		// Submit the open buffer without waiting.  A label commit one is the
+		// common path; this entry is for a dependency the recorder does not own,
+		// such as a ZCULL report whose hint must not be dropped.
+		u64 commit_open_no_wait(const char* what) { return commit_open_buffer(what); }
+
+		// P-3: end the open buffer at a read-back copy and return the value that
+		// will signal it.  A Metal 4 completion covers a whole command buffer, so
+		// a copy that shares its buffer with later draws makes the guest's map
+		// wait for those draws too.  Committing here bounds the wait to the copy
+		// and the work that produced its source.  The RSX thread does not wait:
+		// only the map that needs the bytes does.
+		u64 commit_readback_copy();
+
+		// A semaphore acquire read the pre-release word, and a label write to
+		// `address` is still recorded or in flight.  Commit the batch and wait for
+		// the slot that carries it, then return true so the caller re-reads the
+		// word.  False when no write to this address is pending, which is the
+		// common case and costs one scan of the per-slot address lists.
+		bool sync_label(u32 address);
+
+		// A-5: the recorder reads the pass's attachment set back from the
+		// descriptor, so the graph has one source of truth and every render pass
+		// (framebuffer, resolve, conversion, present) is recorded the same way.
+		MTL4::RenderCommandEncoder* open_pass(const MTL4::RenderPassDescriptor* descriptor, MTL4::RenderEncoderOptions options = MTL4::RenderEncoderOptionNone);
+		MTL4::ComputeCommandEncoder* open_compute();
+
+		// MR1: the same encoder, for a copy that writes `target`.  Commands inside
+		// one compute encoder may run concurrently, so a reused encoder needs an
+		// ordering edge only when the new write can overlap an earlier one.  The
+		// recorder keeps the write set of the open encoder; a disjoint target
+		// skips the Blit|Dispatch -> Blit|Dispatch barrier, an overlap (or an
+		// unknown target, via the no-argument overload) keeps it.
+		//
+		// `read` is a resource the same command reads.  It keeps the edge when an
+		// earlier command in this encoder wrote it: a read is never reordered
+		// against a write it depends on, even when the write offsets are disjoint.
+		MTL4::ComputeCommandEncoder* open_compute(const void* target, u64 offset = 0, u64 size = ~0ull,
+			const void* read = nullptr);
+
+		// MR2: carve `size` bytes of CPU-written staging from the slot's upload
+		// ring.  The block stays valid until the slot is recycled, so it may be
+		// referenced by every command buffer of the frame.  Empty on failure.
+		struct upload_allocation
+		{
+			MTL::Buffer* buffer = nullptr;
+			u64 offset = 0;
+			void* data = nullptr;
+		};
+		upload_allocation alloc_upload(u64 size, u64 alignment = 16);
+
+		// L-25: the compute encoder that is already open, or null.  A caller that
+		// only wants to emit a producer barrier uses this instead of open_compute(),
+		// so a copy that already crossed an encoder boundary does not pay for an
+		// encoder that carries nothing but the barrier.
+		MTL4::ComputeCommandEncoder* current_compute() const { return m_compute_encoder; }
+
+		// Byte-swap `size` bytes of `buffer` at `offset` in place, one guest element
+		// of `element_size` (2 or 4) at a time.  The copies around it are blits in
+		// the same compute encoder, and Metal 4 tracks no hazards, so the dispatch
+		// is fenced on both sides with an encoder-scope edge (T2).  Returns false
+		// when nothing was dispatched (no encoder, no shuffle kernel), so a caller
+		// that relies on the exchange can fall back instead of publishing guest-
+		// order bytes as host-order.
+		bool swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size);
+
+		// PF-6: the same exchange for several disjoint ranges, fenced once.  An
+		// upload of N subresources used to dispatch N swaps, each with its own
+		// Blit -> Dispatch -> Blit edges.  The ranges are disjoint and the
+		// dispatches write different bytes, so one pair of edges covers them.
+		struct swap_range
+		{
+			u64 offset = 0;
+			u64 size = 0;
+			u32 element_size = 0;
+		};
+		bool swap_bytes_batch(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+			std::span<const swap_range> ranges);
+
+		// C-16: whether swap_bytes can run at all on this device.  A caller that
+		// has not encoded its fill yet asks first, because encoding the GPU copy
+		// and then discovering the kernel is refused would leave the CPU path
+		// racing that copy.
+		bool can_swap_bytes(u32 element_size) const;
+
+		// PF-14: one draw's guest index array as the conversion kernel reads it,
+		// declared in MTLDrawSubmission.h so the renderer header can name it.
+		// Exchange `request.count` guest elements into `dst` at `dst_offset`,
+		// big-endian to host order, widening u16 to u32 when asked.  Returns false
+		// when the source range cannot be clamped inside its buffer or the
+		// pipeline is unavailable; the caller then converts on the CPU.
+		bool convert_indices(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* dst, const index_conversion& request);
+
+		// Whether the conversion kernel exists on this device.
+		bool can_convert_indices() const { return m_index_convert != nullptr; }
+
+		// N10: run the two-pass colour shuffle the planner chose (MTLFormats.h,
+		// plan_typeless_shuffle) over `size` bytes of `buffer`, with `producer` and
+		// `consumer` naming the stages around it.  The passes and the edges are
+		// skipped when the plan is empty, so the call still emits the producer ->
+		// consumer edge the caller needs.  False when a pipeline is unavailable or
+		// a barrier is refused.
+		bool apply_typeless_shuffle(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+			u64 offset, u64 size, typeless_shuffle first, typeless_shuffle second,
+			MTL::Stages producer, MTL::Stages consumer);
+		MTL::ComputePipelineState* shuffle_pipeline(typeless_shuffle op) const;
+		static u32 shuffle_element_size(typeless_shuffle op);
+		void dispatch_shuffle(MTL4::ComputeCommandEncoder* encoder, typeless_shuffle op,
+			MTL::Buffer* buffer, u64 offset, u64 size);
+
+		// One side of a typeless copy.  `depth` names the guest depth encoding,
+		// because a D32F_S8 image cannot tell z24s8_uint from z24s8_float (T6).
+		struct typeless_region
+		{
+			MTL::Texture* image = nullptr;
+			areai rect{};
+			u32 level = 0;
+			u32 slice = 0;
+			// The texel coordinate inside a 3D image.  A texture-cache copy can
+			// target a depth slice above zero, so the destination origin needs it
+			// (M-5).
+			u32 z = 0;
+			bool depth = false;
+			rsx::surface_depth_format2 depth_format = rsx::surface_depth_format2::z24s8_uint;
+		};
+
+		// Copy `src` into `dst` when the two images describe the same guest bytes
+		// under different formats: same format is a texture copy, two colour
+		// formats stage through a buffer, and depth ↔ colour is a compute
+		// conversion.  Returns false when no bit-preserving route exists (T6).
+		bool copy_typeless(command_recorder& cmd, const typeless_region& src, const typeless_region& dst);
+
+		// The decision half of copy_typeless: the same checks with nothing encoded.
+		// Surface inheritance asks this before it decides whether a covering source
+		// initialises the destination at all (N5).
+		bool can_copy_typeless(const typeless_region& src, const typeless_region& dst) const;
+
+		// The built-in scaled copy the surface store uses for an inheritance whose
+		// formats or sizes differ (N5).  The renderer binds it once; null declines
+		// the scaled route and the surface initialises instead.
+		void set_blitter(blitter* engine) { m_scaled_copy = engine; }
+		blitter* get_blitter() const { return m_scaled_copy; }
+
+
+		// Resolve a multisampled colour image into the guest sample mosaic (T3).
+		// The mosaic is width*samples_x by height*samples_y; the compute kernel
+		// scatters each guest sample to its slot, so the guest bytes stay canonical.
+		bool resolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic);
+
+		// Resolve depth (and stencil, for a combined format) into the mosaic.  The
+		// multisampled stencil view is read as a uint texture; `combined` adds the
+		// stencil attachment and the [[stencil]] output.
+		bool resolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
+			MTL::Texture* multisampled_stencil, u8 grid_x, u8 grid_y, bool combined);
+
+		// Scatter the mosaic back into the multisampled colour image.  A compute
+		// kernel cannot write a multisample texture, so this is a per-sample pass.
+		bool unresolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic,
+			u8 host_samples, u8 grid_x, u8 grid_y);
+
+		// Scatter the mosaic depth (and stencil) back into the multisampled image.
+		bool unresolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
+			MTL::Texture* mosaic_stencil, u8 host_samples, u8 grid_x, u8 grid_y, bool combined);
+
+		// Average the mosaic over the guest grid into a pixel-sized image.  The
+		// present path uses it to keep the hardware-average look without a
+		// pixel-sized resolve target in the surface itself (T3).
+		void average_mosaic(MTL::Texture* mosaic, MTL::Texture* output);
+
+		// End the open encoder, if any.  Every encoder ends with a producer-scope
+		// ALL->ALL barrier: Metal 4 tracks no hazards, so the encoder boundary is
+		// the one place the backend can guarantee that a later encoder observes
+		// everything an earlier one wrote.  This is the recorder's contract, not the
+		// scheduler's; the scheduler is an optimiser and may not weaken it
+		// (METAL4-ARCH-REDESIGN-2026-11-09.md C2).
+		void close_encoder();
+
+		// The encoder currently open on the recorder, or null.  A caller that keeps
+		// an encoder across draws must compare its own pointer with this: a copy,
+		// upload, readback or re-entered slot closes the encoder behind its back.
+		MTL4::CommandEncoder* current_encoder() const { return m_encoder; }
+
+		// A monotonically increasing value bumped whenever the open encoder
+		// changes.  A recycled encoder pointer is not a fresh encoder, so state
+		// that a new encoder resets (visibility-result mode, for one) is keyed on
+		// this instead of the pointer.
+		u32 encoder_generation() const { return m_encoder_generation; }
+
+		// PF-5: a serial for render passes, bumped whenever a render encoder opens.
+		// The depth mirror is refreshed once per pass: a pass that writes depth and
+		// then needs the mirror again must not split itself on every draw.
+		u32 pass_serial() const { return m_pass_serial; }
+
+
+		// The lifetime of the argument table objects.  A re-entered slot that had to
+		// take fresh objects has new tables, and a writer that caches what it wrote
+		// into the old ones must start over: an unchanged slot would otherwise stay
+		// unbound and read null.  The generation changes only when a table is
+		// replaced, never on the ordinary slot rotation (which resets the writers
+		// at the frame boundary).
+		u32 table_generation() const { return m_table_generation; }
+
+		// C-5: the render encoder received at least one draw.  The boundary
+		// barrier for an encoder with no work is dropped by Metal, so its producer
+		// stages must travel to the next consumer instead.
+		void note_render_work() { m_encoder_used |= MTL::StageVertex | MTL::StageFragment; }
+
+		// C-27: keep a bound pipeline state alive until this slot's commits have
+		// completed.  The recorder owns the reference, so a cache eviction cannot
+		// free an object a recorded draw still names.
+		void retain_pipeline(NS::Object* pipeline);
+
+		MTL4::ArgumentTable* vertex_table() const { return m_slots[m_slot].vertex_table; }
+		MTL4::ArgumentTable* fragment_table() const { return m_slots[m_slot].fragment_table; }
+		MTL4::ArgumentTable* interpreter_vertex_table() const { return m_slots[m_slot].interpreter_vertex_table; }
+		MTL4::ArgumentTable* interpreter_fragment_table() const { return m_slots[m_slot].interpreter_fragment_table; }
+		MTL4::ArgumentTable* blit_table() const { return m_slots[m_slot].blit_table; }
+
+		// The open slot, so the per-frame rings size and reset with it.
+		u32 slot() const { return m_slot; }
+
+		// A-5: the segment's pass accounting, read by the diagnostics overlay.
+		const pass_graph& graph() const { return m_pass_graph; }
+
+		// The drawable this frame presents (C7).  The recorder waits for it before
+		// it encodes and signals it after the commit, so a present stays on the one
+		// submit path (HLD-03 §4.9).  Null drops the present.
+		void set_present_drawable(MTL::Drawable* drawable);
+
+
+		// The resource layer, for the traits that allocate a surface.
+		resource_manager& resources() const { return *m_resources; }
+
+	private:
+		// A label batch is staged per frame slot; the GPU reads the staged words when
+		// the command buffer runs, so a region is only rewritten once its slot has
+		// completed every commit that references it.
+		static constexpr u32 label_staging_capacity = 4096;
+		static constexpr u32 label_staging_bytes = label_staging_capacity * sizeof(u32);
+
+		// L32: the resolve kernels read a 16-byte parameter block.  The blocks come
+		// from a region of one shared buffer per frame slot, bump-allocated and
+		// reset with the slot, for the same reason the label words are staged per
+		// slot: the GPU reads them when the command buffer runs, not when it is
+		// encoded, so the region is only rewritten once its slot has completed.
+		// 4 KiB is 256 resolves in one frame, far past any real one; a frame that
+		// spends it falls back to a fresh buffer rather than stalling.
+		static constexpr u32 resolve_params_bytes = 4096;
+
+		// A1/N26: the per-slot command-buffer pool.  Sixteen commits in one frame is
+		// already far past a normal frame (a mid-frame commit exists for a label
+		// acquire or a read-back), so the cap bounds a pathological title without
+		// making a normal one wait.
+		static constexpr u32 max_slot_command_buffers = 64;
+
+		void release_slot(frame_slot& slot);
+		// L32: a resolve parameter block, either from the slot's region or, when the
+		// region is spent, from a buffer released with the commit that reads it.
+		struct resolve_params_block
+		{
+			MTL::Buffer* buffer = nullptr;
+			void* contents = nullptr;
+			u64 address = 0;
+		};
+		resolve_params_block alloc_resolve_params();
+		bool allocate_slot(frame_slot& slot);
+		u64 commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer, const char* what);
+
+		// True when the slot's last commit has reached the GPU.  One atomic load,
+		// so a wait that is already satisfied costs the same as a test (SY14).
+		bool slot_idle(const frame_slot& slot) const;
+		bool ring_idle() const;
+
+		// Poll the completion event until `value` is reached.  False on timeout.
+		// The feedback handler is not on this path: the event is the GPU's own
+		// signal, and a condition variable would add a lock and a wake-up to a
+		// check that is almost always already true.
+		//
+		// G-1: a CPU timeout is not a loss, so the wait keeps going and reports the
+		// long wait.  `max_timeouts` bounds it where teardown must return (zero
+		// means wait until the value is signalled or the lifecycle reports a loss).
+		bool await_value(u64 value, const char* what, u32 timeout_seconds = 10, u32 max_timeouts = 0);
+		bool await_slot(const frame_slot& slot, const char* what);
+
+		// Begin the slot's next command buffer.  This normally never waits: the
+		// allocator keeps handing out buffers until the slot's pool is full, and
+		// only then does the slot await its own completion and reset (A1/R1/N26).
+		bool next_buffer();
+
+		// End the open command buffer, commit it and return the completion value
+		// the queue will signal.  Zero when nothing was open.  The caller decides
+		// whether to await the value; a label commit does not.
+		u64 commit_open_buffer(const char* what);
+
+		// Wait for the slot's last commit and reset its allocator and buffer pool.
+		// Called when the slot is recycled at the frame boundary.
+		bool recycle_slot(const char* what);
+
+		// Latch device loss.  Recording stops; nothing in flight is freed.
+		// `waited_value` is the cross-queue value the failing commit waited on,
+		// when the reporter knows it, so the peer dump prints that commit's work.
+		// A CPU timeout while the present fence is pending may be a slow drawable
+		// rather than a fault, so it is deferred once; GPU feedback is
+		// authoritative and is never deferred (ST-1).
+		void mark_device_lost(const char* why, u64 waited_value, loss_source source);
+
+
+		// Open the compute encoder that carries copies, closing an open pass.  A
+		// consecutive copy reuses it, so a batch costs one encoder (HLD-04 §3.1).
+		// `target` is the resource the next command writes, or null when the
+		// caller cannot name one (the barrier is then unconditional).  `read` is a
+		// resource the same command reads; it forces the edge when an earlier
+		// command in this encoder wrote it.
+		MTL4::ComputeCommandEncoder* open_copy_encoder(const void* target, u64 offset, u64 size,
+			const void* read = nullptr);
+
+		// MR1: the writes the open compute encoder has issued, in command order.
+		// A resource is identified by its object pointer; a texture is one
+		// whole-resource range.  The set is bounded, and an overflow makes every
+		// later check conservative.
+		struct copy_write
+		{
+			const void* resource = nullptr;
+			u64 offset = 0;
+			u64 size = 0;
+			// PF-6: the stages that wrote this range.  The write table is keyed on
+			// the root resource, so an intra-encoder edge can name just the stages
+			// that produced the range a later command touches instead of blocking
+			// both blits and dispatches.  A range noted by more than one command
+			// keeps the union.
+			MTL::Stages stages = MTL::StageBlit | MTL::StageDispatch;
+		};
+
+		bool copy_writes_overlap(const void* resource, u64 offset, u64 size) const;
+		void note_copy_write(const void* resource, u64 offset, u64 size,
+			MTL::Stages stages = MTL::StageBlit | MTL::StageDispatch);
+
+		// PF-6: the stages of the earlier writes that overlap this range.  The
+		// union is what a consumer has to wait for; a missing entry or an
+		// overflowed table returns both copy stages, which is the safe answer.
+		MTL::Stages copy_write_stages(const void* resource, u64 offset, u64 size) const;
+
+		// B-8: a write to a resource an earlier command in the same encoder read
+		// needs the edge too.  Reads are tracked separately and both sets are
+		// keyed on the root resource, so a stencil or format view matches its
+		// parent image.
+		bool copy_reads_overlap(const void* resource, u64 offset, u64 size) const;
+		void note_copy_read(const void* resource, u64 offset, u64 size);
+
+		// Emit the pending label writes into one compute encoder.  One queue barrier
+		// orders the whole batch after the work encoded ahead of it.
+		void flush_label_writes();
+
+		// Publish the allocations the resource manager made persistent since the last
+		// commit.  Residency additions are batched, and this is the one place that
+		// has to make sure they are in the set before the buffer is committed (P6).
+		void publish_residency();
+
+		// Build the guest-endian byte-swap kernels (T2).  They live with the
+		// recorder because every upload and read-back path needs them, and the
+		// recorder already owns the compiler and the shared blit argument table.
+		void build_swap_pipelines();
+
+		// Build the depth ↔ z24s8 conversion kernels (T6).
+		void build_convert_pipelines();
+
+		// Build the MSAA resolve/unresolve kernels and pipelines (T3).
+		void build_resolve_pipelines();
+
+		// The resolve pass needs the guest grid, which is not derivable from the
+		// render target alone, so it travels in a small constant buffer.
+		struct resolve_params
+		{
+			u32 grid_x;
+			u32 grid_y;
+			u32 pad0;
+			u32 pad1;
+		};
+
+		enum class resolve_kind : u32
+		{
+			resolve_color,
+			present_average,
+			// N16: a single-sample colour render pass.  The packed 16-bit formats
+			// are render targets but not shader-writable textures, so their resolve
+			// cannot run as a compute kernel.
+			resolve_color_render,
+			unresolve_color,
+			resolve_depth,
+			resolve_depth_stencil,
+			unresolve_depth,
+			unresolve_depth_stencil,
+		};
+
+		MTL::RenderPipelineState* resolve_render_pipeline(resolve_kind kind, MTL::PixelFormat format, u8 samples);
+		MTL::ComputePipelineState* resolve_compute_pipeline(resolve_kind kind);
+
+		MTL::Device* m_device = nullptr;
+		// L-16: the task options carry the archive serializer, so pipelines built
+		// through this recorder are archived like the draw pipelines.
+		MTL4::CompilerTaskOptions* m_task_options = nullptr;
+		MTL4::CommandQueue* m_queue = nullptr;
+		MTL4::Compiler* m_compiler = nullptr;
+		resource_manager* m_resources = nullptr;
+		MTL::Library* m_swap_library = nullptr;
+		MTL::ComputePipelineState* m_bswap16 = nullptr;
+		MTL::ComputePipelineState* m_bswap32 = nullptr;
+		MTL::ComputePipelineState* m_swap_16 = nullptr;
+		// PF-14: the guest index array exchange into the index ring.
+		MTL::ComputePipelineState* m_index_convert = nullptr;
+		MTL::Library* m_convert_library = nullptr;
+		MTL::ComputePipelineState* m_depth_to_pack = nullptr;
+		MTL::ComputePipelineState* m_pack_to_depth = nullptr;
+		// N5: one line per (source format, destination format, reason) refusal, so a
+		// broken scene does not log a refusal per copy per frame.
+		std::unordered_set<u64> m_typeless_refusals;
+		// The blit engine the surface store scales an inheritance through (N5).
+		blitter* m_scaled_copy = nullptr;
+		MTL::Library* m_resolve_library = nullptr;
+		MTL::ComputePipelineState* m_resolve_color_state = nullptr;
+		MTL::ComputePipelineState* m_present_average_state = nullptr;
+		MTL::DepthStencilState* m_resolve_depth_state = nullptr;
+		std::unordered_map<u64, MTL::RenderPipelineState*> m_resolve_pipelines;
+		std::array<frame_slot, frame_slot_count> m_slots{};
+		// Latched at init from "Metal Frames In Flight" (N27).  The setting is
+		// static in the UI, but a config reload must never remap slots mid-run.
+		u32 m_frames_in_flight = frame_slot_count;
+		// The GPU completion timeline.  Every commit takes the next value and the
+		// queue signals it once that commit's work has run, so a slot is complete
+		// when `signaledValue` reaches its value (metal-cpp MTL4CommandQueue.hpp:142;
+		// KK signals the same way in kk_queue.c:230).
+		MTL::SharedEvent* m_completion_event = nullptr;
+		// The last completion value this recorder committed.  The RSX thread
+		// advances it, and the feedback/loss path reads it from another thread, so
+		// it is atomic like the submit ring beside it.
+		std::atomic<u64> m_completion_sequence{0};
+
+		// ST-3: the fault the feedback thread classified, and the instant of the
+		// previous hang.  A queue that hangs twice inside the window is treated as
+		// ignored, because the driver's own escalation is what makes a hung queue
+		// reject everything (measured: after two to three hangs a queue commits in
+		// microseconds and runs nothing).
+		std::atomic<queue_fault> m_queue_fault{queue_fault::none};
+		std::atomic<u64> m_last_hang_ns{0};
+
+		// Advance the completion event past a commit the GPU dropped, so a waiter
+		// on that value is released instead of waiting for ever.  Called from the
+		// feedback thread; the event is monotone, so a larger value is the only
+		// write it accepts.
+		void advance_completion(u64 value);
+
+		// The last submits, kept so a lost device can name them.  A trace line per
+		// submit is capped per call site, so a long run silences exactly the
+		// submits a hang happens in; a hang in the last run lost its census that
+		// way.  The ring costs one store per commit and is dumped only on the
+		// failure path, which is the one moment the identity is needed.
+		//
+		// The writer is the RSX thread and the reader can be the feedback thread, so
+		// every field is atomic.  `value` is published last with release ordering:
+		// a reader that sees a value sees the fields written before it, and no field
+		// access is a data race even while the ring wraps.
+		struct recent_submit
+		{
+			std::atomic<u64> value{0};
+			std::atomic<u64> upload{0};
+			std::atomic<u64> capacity{0};
+			std::atomic<u64> submitted_ns{0};
+			std::atomic<u32> index{0};
+			std::atomic<u32> buffer{0};
+			std::atomic<u32> stamps{0};
+			std::atomic<u32> labels{0};
+			std::atomic<const char*> what{nullptr};
+			// The cross-queue wait this commit carried, when it is the first commit
+			// after a wait_for_event().  `*_issue` is the signalled value when the
+			// wait was queued; `*_commit` is the value when the commit was made.
+			// GPU start/end come from the feedback: a commit that never started
+			// has start 0, which separates a bad wait from hung work of its own.
+			std::atomic<u64> wait_value{0};
+			std::atomic<u64> wait_signaled_issue{0};
+			std::atomic<u64> wait_signaled_commit{0};
+			std::atomic<MTL::SharedEvent*> wait_event{nullptr};
+			// C-26: the system abandons a cross-queue wait after about four
+			// seconds, and the dependent commit then runs without the edge.  This
+			// is set when the feedback shows that happened, so the RSX thread can
+			// treat the commit's outputs as unsynchronised.
+			std::atomic<u32> unsynchronised{0};
+			std::atomic<f64> gpu_start{0.0};
+			std::atomic<f64> gpu_end{0.0};
+			std::atomic<u32> failed{0};
+		};
+		static constexpr u32 recent_submit_count = 32;
+		recent_submit m_recent_submits[recent_submit_count]{};
+		std::atomic<u32> m_recent_submit_cursor{0};
+		// The submit record for one completion value.  A feedback that fails is
+		// delivered while commit_slot is still inside m_queue->commit(), before
+		// the completion counter advances, so the record is published before the
+		// commit and found by value rather than by the ring cursor.
+		recent_submit* find_recent_submit(u64 value);
+
+		// C-21: one commit feedback, published by Metal's dispatch thread and
+		// consumed by the recorder's own thread.  The producer writes every field
+		// and then publishes `head` with release ordering, so a record the
+		// consumer observes is complete; the consumer returns entries with
+		// `tail`, which the producer tests before it reuses one.  One producer and
+		// one consumer, and each recorder commits from a single thread, so the
+		// ring needs no lock and no per-field atomics.
+		struct feedback_record
+		{
+			u32 index = 0;
+			// 0 for success, or gpu_fault (MTLCommandRecorder.cpp) when the
+			// commit reported an error.
+			u32 fault = 0;
+			u64 value = 0;
+			s64 code = 0;
+			f64 gpu_start = 0.0;
+			f64 gpu_end = 0.0;
+			char message[192]{};
+			char underlying[192]{};
+			const char* what = nullptr;
+		};
+		static constexpr u32 feedback_record_count = 64;
+		feedback_record m_feedback_records[feedback_record_count]{};
+		std::atomic<u32> m_feedback_head{0};
+		std::atomic<u32> m_feedback_tail{0};
+		void post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion);
+		void process_feedback(const feedback_record& record);
+
+
+		// The recorder's name in every message that reports a failed commit, so
+		// it is production, not witness state.
+		const char* m_debug_name = "?";
+
+		// C-26: commits whose wait the system abandoned (see recent_submit).  The
+		// detection is diagnostic, but the count is production: the renderer drains
+		// it and treats the sampled outputs as dirty.
+		std::atomic<u32> m_unsynchronised_commits{0};
+
+		MTL::Buffer* m_label_staging = nullptr;
+		// The per-slot resolve-parameter regions (L32).  One buffer, one region per
+		// slot, so a block written for one frame slot is never rewritten while that
+		// slot is in flight.
+		MTL::Buffer* m_resolve_params = nullptr;
+		std::array<u32, label_staging_capacity> m_pending_labels{};
+		u32 m_pending_count = 0;
+		// A back-end release asked for the labels to be committed at the next pass
+		// boundary instead of splitting the open pass (A2).  The dependency is
+		// the value that commit will signal, with the release deadline carried
+		// by the entry; the boundary commit clears the queue.
+		dependency_timeline m_label_dependencies;
+		u32 m_slot = 0;
+		// Bumped by allocate_slot() when a slot has to take fresh argument tables.
+		// See table_generation().
+		u32 m_table_generation = 0;
+		MTL4::CommandEncoder* m_encoder = nullptr;
+		u32 m_encoder_generation = 0;
+		u32 m_pass_serial = 0;
+		MTL4::ComputeCommandEncoder* m_compute_encoder = nullptr;
+
+		// A-5: the segment's pass graph and the pass that will open next.  The
+		// pointer is only valid for the duration of open_pass(); close_encoder()
+		// consumes it and resets it.
+		pass_graph m_pass_graph;
+		const pass_graph::pass_use* m_pending_next_pass = nullptr;
+		MTL4::RenderCommandEncoder* m_pass_encoder = nullptr;
+		void apply_store_plan(MTL4::RenderCommandEncoder* encoder, const pass_graph::store_plan& plan,
+			const pass_graph::pass_use& pass);
+		// A-5: read the attachment set back from a descriptor.  Internal passes
+		// (resolve, conversion, present) build their own descriptors, so this is
+		// what lets the graph record every render pass, not only the framebuffer's.
+		static pass_graph::pass_use describe_pass(const MTL4::RenderPassDescriptor* descriptor);
+
+		// R3: the encoder-end barrier is the correctness backstop.  The producer
+		// side is the stages this encoder wrote, and the consumer side stays
+		// StageAll; A-5 deleted the all-stages A/B switch.
+		MTL::Stages m_encoder_writes = MTL::StageAll;
+		// C-5: the stages this encoder actually received work for.  A render pass
+		// with no draw, or a compute encoder that only carried a barrier, has no
+		// work for its declared stages, and Metal then drops the boundary barrier
+		// for those stages.  The producer set is carried to the next real consumer.
+		MTL::Stages m_encoder_used = 0;
+		MTL::Stages m_carried_producers = 0;
+
+		// MR1: the copy write set of the open compute encoder (open_copy_encoder).
+		static constexpr usz copy_write_capacity = 64;
+		std::array<copy_write, copy_write_capacity> m_copy_writes{};
+		usz m_copy_write_count = 0;
+		bool m_copy_writes_overflow = false;
+		std::array<copy_write, copy_write_capacity> m_copy_reads{};
+		usz m_copy_read_count = 0;
+		bool m_copy_reads_overflow = false;
+
+		// R7: the pass carries a debug group when the diagnostics overlay is on, so
+		// a GPU capture or the Xcode pass viewer names the RSX pass.
+		bool m_debug_group_open = false;
+
+
+		// Set when the slot could not be recycled: every commit of the slot is
+		// abandoned and the slot holds fresh objects.  The next command uses them
+		// instead of waiting for a completion that will never arrive (L1).
+		// G-9: the loss state lives in device_lifecycle; this recorder keeps no
+		// second latch, only the device's published view (m_lost).
+		// The device's own loss flag, so check_device_status() sees the same state.
+		std::atomic<bool>* m_lost = nullptr; // Feedback blocks capture this owner, not `this` (L3).
+		// The device's loss lifecycle, beside the flag it mirrors (review VI 7.3).
+		device_lifecycle* m_lifecycle = nullptr;
+		std::shared_ptr<feedback_owner> m_feedback;
+		MTL::Drawable* m_drawable = nullptr;
+	};
+}
+
+#endif // RSX_ENABLE_METAL4

@@ -29,6 +29,9 @@ namespace vk
 		using image_storage_type      = vk::image;
 		using texture_format          = VkFormat;
 		using viewable_image_type     = vk::viewable_image*;
+
+		static constexpr bool requires_feedback_loop_copy = false;
+		static constexpr bool requires_page_aligned_protection = false;
 	};
 
 	class cached_texture_section : public rsx::cached_texture_section<vk::cached_texture_section, vk::texture_cache_traits>
@@ -530,7 +533,7 @@ namespace vk
 
 		bool is_depth_texture(u32 rsx_address, u32 rsx_size) override;
 
-		void on_frame_end() override;
+		bool on_frame_end() override;
 
 		vk::viewable_image* upload_image_simple(vk::command_buffer& cmd, VkFormat format, u32 address, u32 width, u32 height, u32 pitch);
 

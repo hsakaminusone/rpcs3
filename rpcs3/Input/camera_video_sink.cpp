@@ -241,4 +241,3 @@ u32 camera_video_sink::read_index() const
 	// The read buffer index cannot be the same as the write index
 	return (m_write_index + 1u) % ::narrow<u32>(m_image_buffer.size());
 }
-

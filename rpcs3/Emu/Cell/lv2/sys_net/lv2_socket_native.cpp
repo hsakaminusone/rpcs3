@@ -1221,7 +1221,7 @@ void lv2_socket_native::set_dgram_disable_connreset()
 {
 	if (type == SYS_NET_SOCK_DGRAM)
 	{
-		np::set_dgram_socket_disable_connreset(native_socket);	
+		np::set_dgram_socket_disable_connreset(native_socket);
 	}
 }
 

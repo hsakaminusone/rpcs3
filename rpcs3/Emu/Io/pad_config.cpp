@@ -37,7 +37,7 @@ std::vector<pad::combo> cfg_pad::get_combos(std::string_view button_string)
 				was_sep = false;
 				btn_start = i;
 			}
-		
+
 			if (i == (str.size() - 1))
 			{
 				buttons.insert(std::string(str.substr(btn_start, i - btn_start + 1)));

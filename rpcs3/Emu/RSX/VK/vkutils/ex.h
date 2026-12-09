@@ -61,4 +61,3 @@ namespace vk
 using VkDescriptorImageInfoEx = vk::VkDescriptorImageInfoEx;
 using VkDescriptorBufferViewEx = vk::VkDescriptorBufferViewEx;
 using VkDescriptorBufferInfoEx = vk::VkDescriptorBufferInfoEx;
-

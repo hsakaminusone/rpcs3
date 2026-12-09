@@ -99,6 +99,21 @@ namespace rsx
 			void* volatile_data) const;
 
 		/**
+		 * Copy the live transform-constant file out.
+		 *
+		 * A backend that resolves a clause's subdraws before encoding them runs
+		 * `execute_pipeline_dependencies` for every subdraw first, and that decode
+		 * moves the registers the encode would otherwise read.  The file a subdraw
+		 * needs is therefore captured at the moment its dependencies have run, and
+		 * the matching fill below writes the ring block from that capture instead
+		 * of from the registers.
+		 */
+		void copy_transform_constants(std::vector<u128>& out) const;
+
+		// The same fill, from a captured file rather than the live registers.
+		static void fill_vertex_program_constants_data(const u128* source, void* buffer, const std::span<const u16>& reloc_table);
+
+		/**
 		 * Fill buffer with 4x4 scale offset matrix.
 		 * Vertex shader's position is to be multiplied by this matrix.
 		 * if flip_y is set, the matrix is modified to use d3d convention.

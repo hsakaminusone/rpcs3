@@ -7,6 +7,10 @@
 #include <thread>
 #include <string>
 
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
+
 // Hardware core layout
 enum class native_core_arrangement : u32
 {
@@ -333,6 +337,11 @@ public:
 	// Sets the native thread priority
 	static void set_native_priority(int priority);
 
+#if defined(__APPLE__)
+	// Restores an exact QoS class and relative priority (CPU-2).
+	static void restore_native_priority(qos_class_t qos, int relative);
+#endif
+
 	// Sets the preferred affinity mask for this thread
 	static void set_thread_affinity_mask(u64 mask);
 
@@ -345,11 +354,17 @@ public:
 	// Get current thread stack addr and size
 	static std::pair<void*, usz> get_thread_stack();
 
-	// Sets the native thread priority and returns it to zero at destructor
+	// Sets the native thread priority and restores the thread's previous class
+	// at scope exit.  Resetting to zero is not the inverse of the constructor:
+	// zero maps to USER_INITIATED on Apple, so a thread created USER_INTERACTIVE
+	// came back one class lower after every temporary lowering (CPU-2).
 	struct scoped_priority
 	{
 		explicit scoped_priority(int prio) noexcept
 		{
+#if defined(__APPLE__)
+			m_valid = pthread_get_qos_class_np(pthread_self(), &m_class, &m_relative) == 0;
+#endif
 			set_native_priority(prio);
 		}
 
@@ -359,8 +374,22 @@ public:
 
 		~scoped_priority() noexcept
 		{
+#if defined(__APPLE__)
+			if (m_valid)
+			{
+				restore_native_priority(m_class, m_relative);
+				return;
+			}
+#endif
 			set_native_priority(0);
 		}
+
+	private:
+#if defined(__APPLE__)
+		qos_class_t m_class = QOS_CLASS_DEFAULT;
+		int m_relative = 0;
+		bool m_valid = false;
+#endif
 	};
 
 	// Get thread ID (works for all threads)

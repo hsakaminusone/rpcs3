@@ -395,6 +395,18 @@
                 </widget>
                </item>
                <item>
+                <widget class="QGroupBox" name="gb_vulkanDriver">
+                 <property name="title">
+                  <string>Vulkan Driver</string>
+                 </property>
+                 <layout class="QVBoxLayout" name="gb_vulkanDriver_layout">
+                  <item>
+                   <widget class="QComboBox" name="vulkanDriver"/>
+                  </item>
+                 </layout>
+                </widget>
+               </item>
+               <item>
                 <widget class="QWidget" name="widget_gpu_top" native="true">
                  <layout class="QHBoxLayout" name="widget_gpu_top_layout" stretch="1,1">
                   <property name="leftMargin">
@@ -2912,6 +2924,81 @@
                     <property name="text">
                      <string>Disable MSL Fast Math</string>
                     </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QCheckBox" name="metalInvariance">
+                    <property name="text">
+                     <string>Preserve Vertex Invariance</string>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalMathModeGroup">
+                    <property name="title">
+                     <string>Metal Shader Math Mode</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalMathModeGroup_layout">
+                     <item>
+                      <widget class="QComboBox" name="metalMathMode"/>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalPipelineGroup">
+                    <property name="title">
+                     <string>Metal Pipeline Archive</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalPipelineGroup_layout">
+                     <item>
+                      <widget class="QCheckBox" name="metalPipelineArchive">
+                       <property name="text">
+                        <string>Store Compiled Pipelines</string>
+                       </property>
+                      </widget>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalFramesInFlightGroup">
+                    <property name="title">
+                     <string>Metal Frames In Flight</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalFramesInFlightGroup_layout">
+                     <item>
+                      <widget class="QSpinBox" name="metalFramesInFlight"/>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalMemoryBudgetGroup">
+                    <property name="title">
+                     <string>Metal Memory Budget</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalMemoryBudgetGroup_layout">
+                     <item>
+                      <widget class="QSpinBox" name="metalMemoryBudget"/>
+                     </item>
+                    </layout>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QGroupBox" name="metalDiagnosticsGroup">
+                    <property name="title">
+                     <string>Metal Diagnostics</string>
+                    </property>
+                    <layout class="QVBoxLayout" name="metalDiagnosticsGroup_layout">
+                     <item>
+                      <widget class="QCheckBox" name="metalDiagnostics">
+                       <property name="text">
+                        <string>Show Overlay And Stats</string>
+                       </property>
+                      </widget>
+                     </item>
+                    </layout>
                    </widget>
                   </item>
                   <item>

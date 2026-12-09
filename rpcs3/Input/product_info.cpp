@@ -87,7 +87,7 @@ namespace input
 			.class_id = CELL_PAD_PCLASS_TYPE_DRUM,
 			.vendor_id = vendor_id::sony_cea,
 			.product_id = product_id::harmonix_rockband_drum_kit,
-			.pclass_profile = 
+			.pclass_profile =
 				CELL_PAD_PCLASS_PROFILE_DRUM_SNARE |
 				CELL_PAD_PCLASS_PROFILE_DRUM_TOM |
 				CELL_PAD_PCLASS_PROFILE_DRUM_TOM2 |

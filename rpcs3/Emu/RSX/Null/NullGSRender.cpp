@@ -9,9 +9,10 @@ NullGSRender::NullGSRender(rsx::context* ctx, rsx::display_output* output) noexc
 {
 }
 
-void NullGSRender::on_init()
+bool NullGSRender::on_init()
 {
 	create_frame_context();
+	return true;
 }
 
 void NullGSRender::on_shutdown()

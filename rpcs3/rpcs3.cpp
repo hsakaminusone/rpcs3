@@ -23,6 +23,10 @@
 #include "rpcs3qt/uuid.h"
 
 #include "headless_application.h"
+#include "Emu/RSX/MTL/MTLAvailability.h"
+#ifdef RSX_ENABLE_METAL4
+#include "Emu/RSX/MTL/MTLDevice.h"
+#endif
 #include "Utilities/sema.h"
 #include "Utilities/date_time.h"
 #include "util/console.h"
@@ -577,6 +581,13 @@ int run_rpcs3(int argc, char** argv)
 #endif
 
 	s_argv0 = argv[0]; // Save for report_fatal_error
+
+#ifdef RSX_ENABLE_METAL4
+	// G-19: Metal reads its debug layer from the environment at the first device,
+	// and setenv races getenv in any other thread.  This is the earliest point
+	// after the config is available, before QApplication starts its threads.
+	mtl::apply_debug_layer_environment();
+#endif
 
 	std::span<char* const> argv_span{ argv, argc + 0u };
 	std::span<char* const> emu_argv;

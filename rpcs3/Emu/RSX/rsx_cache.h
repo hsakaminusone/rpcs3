@@ -298,7 +298,13 @@ namespace rsx
 
 			// Preload everything needed to compile the shaders
 			unpacked_type unpacked;
-			uint nb_workers = g_cfg.video.renderer == video_renderer::vulkan ? utils::get_thread_count() : 1;
+			// Vulkan and Metal compile pipelines off the loading thread, so the
+			// worker count is a queue depth there (HLD-07 §4.3).  The other
+			// backends stay on one thread.  A non-zero setting bounds the workers;
+			// zero keeps the all-core default.
+			const bool threaded = g_cfg.video.renderer == video_renderer::vulkan || g_cfg.video.renderer == video_renderer::metal;
+			const u32 configured_workers = g_cfg.video.shader_compiler_threads_count.get();
+			uint nb_workers = threaded ? (configured_workers ? configured_workers : utils::get_thread_count()) : 1;
 
 			load_shaders(nb_workers, unpacked, directory_path, entries, entry_count, dlg);
 
@@ -306,6 +312,14 @@ namespace rsx
 			entry_count = unpacked.size();
 
 			compile_shaders(nb_workers, unpacked, entry_count, dlg, skip_after, std::forward<Args>(args)...);
+
+			// Metal submits library and link jobs instead of blocking a worker.
+			// The loader drains them here, before the dialog closes.  The other
+			// backends have no such hook and keep their synchronous path.
+			if constexpr (requires { m_storage.preload_wait(dlg); })
+			{
+				m_storage.preload_wait(dlg);
+			}
 
 			if (dlg)
 			{
@@ -498,6 +512,7 @@ namespace rsx
 			virtual ~default_vertex_cache() = default;
 			virtual const storage_type* find_vertex_range(u32 /*local_addr*/, u32 /*data_length*/) { return nullptr; }
 			virtual void store_range(u32 /*local_addr*/, u32 /*data_length*/, u32 /*offset_in_heap*/) {}
+			virtual void purge_range(u32 /*local_addr*/, u32 /*data_length*/) {}
 			virtual void purge() {}
 		};
 
@@ -508,6 +523,30 @@ namespace rsx
 			u32 data_length;
 			u64 fingerprint;
 		};
+
+		// PF-4: the cache had no purge on a PPU write, and its old fingerprint was
+		// the first 8 bytes of the range, so a guest write after that word left
+		// converted vertices stale.  Hashing the whole range at store and again at
+		// lookup makes a write anywhere in it a miss, whatever thread made it.
+		inline u64 hash_vertex_range(const void* data, u32 length)
+		{
+			const u8* src = static_cast<const u8*>(data);
+			u64 hash = rpcs3::fnv_seed;
+
+			for (; length >= 8; length -= 8, src += 8)
+			{
+				u64 word;
+				std::memcpy(&word, src, sizeof(word));
+				hash = rpcs3::hash64(hash, word);
+			}
+
+			for (; length; --length, ++src)
+			{
+				hash = rpcs3::hash64(hash, *src);
+			}
+
+			return hash;
+		}
 
 		// A weak vertex cache with no data checks or memory range locks
 		// Of limited use since contents are only guaranteed to be valid once per frame
@@ -537,9 +576,11 @@ namespace rsx
 					return nullptr;
 				}
 
-				// Check if data in local_address changed vs what was stored in the vertex_cache
+				// Check if data in local_address changed vs what was stored in the
+				// vertex_cache.  The hash covers the whole range, so a PPU write
+				// anywhere in it invalidates the entry (PF-4).
 				if (auto sudo_ptr = vm::get_super_ptr<char>(local_addr);
-					data_length >= 8 && found->second.fingerprint != *utils::bless<u64>(sudo_ptr))
+					found->second.fingerprint != hash_vertex_range(sudo_ptr, data_length))
 				{
 					vertex_ranges.erase(key);
 					return nullptr;
@@ -555,13 +596,38 @@ namespace rsx
 				v.local_address = local_addr;
 				v.offset_in_heap = offset_in_heap;
 
-				if (auto sudo_ptr = vm::get_super_ptr<char>(local_addr); data_length >= 8)
+				if (auto sudo_ptr = vm::get_super_ptr<char>(local_addr))
 				{
-					v.fingerprint = *utils::bless<u64>(sudo_ptr);
+					v.fingerprint = hash_vertex_range(sudo_ptr, data_length);
 				}
 
 				const auto key = hash(local_addr, data_length);
 				vertex_ranges[key] = v;
+			}
+
+			void purge_range(u32 local_addr, u32 data_length) override
+			{
+				if (!data_length)
+				{
+					return;
+				}
+
+				const u64 first = local_addr;
+				const u64 last = first + data_length;
+
+				for (auto it = vertex_ranges.begin(); it != vertex_ranges.end();)
+				{
+					const u64 entry_first = it->second.local_address;
+					const u64 entry_last = entry_first + it->second.data_length;
+
+					if (entry_first < last && first < entry_last)
+					{
+						it = vertex_ranges.erase(it);
+						continue;
+					}
+
+					++it;
+				}
 			}
 
 			void purge() override

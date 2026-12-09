@@ -68,7 +68,7 @@ namespace gui
 		case game_list_columns::dir_size: return "column_dir_size";
 		case game_list_columns::count: return "";
 		}
-	
+
 		fmt::throw_exception("get_game_list_column_name: Invalid column");
 	}
 
@@ -87,7 +87,7 @@ namespace gui
 		case trophy_list_columns::trophy_set: return "trophy_column_trophy_set";
 		case trophy_list_columns::count: return "";
 		}
-	
+
 		fmt::throw_exception("get_trophy_list_column_name: Invalid column");
 	}
 
@@ -106,7 +106,7 @@ namespace gui
 		case trophy_game_list_columns::comm_id: return "trophy_game_column_comm_id";
 		case trophy_game_list_columns::count: return "";
 		}
-	
+
 		fmt::throw_exception("get_trophy_game_list_column_name: Invalid column");
 	}
 

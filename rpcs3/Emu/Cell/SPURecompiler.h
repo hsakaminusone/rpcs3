@@ -351,7 +351,7 @@ public:
 		// Supplemental loop condition:
 		// Inner conditions that depend on extrnal values (not produced inside the loop)
 		// all should evaluate to false in order for the optimization to work (at the moment)
-		// So succeeding can be treated linearly 
+		// So succeeding can be treated linearly
 		u64 expected_sup_conds = 0;
 		u64 current_sup_conds_index = 0;
 		std::vector<supplemental_condition_t> sup_conds;
@@ -404,12 +404,12 @@ public:
 
 			spu_itype_t reverse1_type()
 			{
-				return access_type(modified); 
+				return access_type(modified);
 			}
 
 			spu_itype_t reverse2_type()
 			{
-				return access_type(modified - 1); 
+				return access_type(modified - 1);
 			}
 
 			spu_itype_t reverse3_type()
@@ -620,7 +620,7 @@ public:
 				case spu_itype::ORI:
 				case spu_itype::XORI:
 				case spu_itype::ANDI:
-				
+
 				case spu_itype::CEQI:
 				case spu_itype::CEQHI:
 				case spu_itype::CEQBI:

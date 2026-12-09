@@ -3,6 +3,7 @@
 #include "vm_ptr.h"
 #include "vm_reservation.h"
 
+
 #include "Utilities/Thread.h"
 #include "Utilities/address_range.h"
 #include "Emu/CPU/CPUThread.h"
@@ -57,8 +58,9 @@ namespace vm
 	// For SPU
 	u8* const g_free_addr = g_stat_addr + 0x1'0000'0000;
 
-	// Reservation stats
-	alignas(4096) u8 g_reservations[65536 / 128 * 64]{0};
+	// Reservation stats (CPU-6: a slot per guest cache line, sized to the host
+	// line on Apple silicon)
+	alignas(128) u8 g_reservations[reservation_table_size]{0};
 
 	// Pointers to shared memory mirror or zeros for "normal" memory
 	alignas(4096) atomic_t<u64> g_shmem[65536]{0};
@@ -805,7 +807,10 @@ namespace vm
 		//       the RSX might try to invalidate memory that got unmapped and remapped
 		if (const auto rsxthr = g_fxo->try_get<rsx::thread>())
 		{
-			if (flags & page_1m_size && ~bflags & rsx_incomp)
+			// The 1 MB guest-heap invalidation must run before the range is mapped,
+			// while the vm lock is held, or the RSX can invalidate an unmapped
+			// range.  The no-copy import hook moved below the page flags (N32).
+			if (~bflags & rsx_incomp && (flags & page_1m_size))
 			{
 				rsxthr->on_notify_memory_mapped(addr, size);
 			}
@@ -865,6 +870,14 @@ namespace vm
 			{
 				fmt::throw_exception("Concurrent access (addr=0x%x, size=0x%x, flags=0x%x, current_addr=0x%x)", addr, size, flags, i * 4096);
 			}
+		}
+
+		// N32: the no-copy import hook runs only after the page flags are set.  If
+		// the RSX thread drained the queue between the old hook and this loop, its
+		// check_addr failed and the range was dropped permanently.
+		if (const auto rsxthr = g_fxo->try_get<rsx::thread>(); rsxthr && (~bflags & rsx_incomp))
+		{
+			rsxthr->notify_guest_mapping(addr, size);
 		}
 
 		range_lock->release(0);
@@ -2532,6 +2545,7 @@ namespace vm
 		// Non-null terminated but terminated by size limit (so the string may continue)
 		return size == max_size;
 	}
+
 }
 
 template <>

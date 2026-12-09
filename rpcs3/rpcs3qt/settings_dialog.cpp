@@ -13,11 +13,13 @@
 #include <QScreen>
 #include <QShortcut>
 #include <QStyleFactory>
+#include <QSysInfo>
 
 #include "gui_settings.h"
 #include "qt_utils.h"
 #include "uuid.h"
 #include "settings_dialog.h"
+
 #include "ui_settings_dialog.h"
 #include "tooltips.h"
 #include "input_dialog.h"
@@ -34,6 +36,8 @@
 #include "Emu/system_config.h"
 #include "Emu/title.h"
 #include "Emu/Audio/audio_device_enumerator.h"
+#include "Emu/RSX/VK/vkutils/vk_driver_selection.h"
+#include "Emu/RSX/MTL/MTLAvailability.h"
 
 #include "Loader/PSF.h"
 
@@ -393,8 +397,27 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 	});
 
 	// Comboboxes
-	EnhanceComboBox(emu_settings_type::Renderer, ui->renderBox, tooltips.settings.renderer, ui->gb_renderer);
+	EnhanceComboBox(emu_settings_type::Renderer, ui->renderBox, tooltips.settings.renderer, ui->gb_renderer,
+		false, false, 0, false, true, mtl::metal4_available(QSysInfo::productVersion().section('.', 0, 0).toInt()) ? QStringList{} : QStringList{QStringLiteral("Metal")});
 	SubscribeTooltip(ui->gb_graphicsAdapter, tooltips.settings.graphics_adapter);
+#ifdef __APPLE__
+	{
+		// KosmicKrisp is only usable on arm64 hosts running macOS 26 or newer.
+		const vk::driver_selection::host_arch host_arch =
+#if defined(ARCH_ARM64)
+			vk::driver_selection::host_arch::arm64;
+#else
+			vk::driver_selection::host_arch::x86_64;
+#endif
+		const bool kosmickrisp_supported = vk::driver_selection::host_supports_kosmickrisp(QSysInfo::productVersion().section('.', 0, 0).toInt(), host_arch);
+
+		EnhanceComboBox(emu_settings_type::VulkanAppleDriver, ui->vulkanDriver, tooltips.settings.vulkan_apple_driver, ui->gb_vulkanDriver,
+			false, false, 0, false, true, kosmickrisp_supported ? QStringList{} : QStringList{QStringLiteral("KosmicKrisp")});
+	}
+#else
+	// The MoltenVK/KosmicKrisp split only exists on macOS.
+	ui->gb_vulkanDriver->setVisible(false);
+#endif
 
 	EnhanceComboBox(emu_settings_type::Resolution, ui->resBox, tooltips.settings.resolution, ui->gb_default_resolution, false, false, 0, false, false);
 	// remove unsupported resolutions from the dropdown
@@ -798,8 +821,14 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 			ui->graphicsAdapterBox->clear();
 			ui->graphicsAdapterBox->addItems(renderer.adapters);
 
-			// Reset Adapter to old config
-			int idx = ui->graphicsAdapterBox->findText(renderer.old_adapter);
+			// Reset Adapter to old config.
+			QString old_adapter = renderer.old_adapter;
+#ifdef __APPLE__
+			// A config saved before the driver split stored a tagged label
+			// ("<device> (MoltenVK)"); the list now names devices only.
+			old_adapter = QString::fromStdString(vk::driver_selection::adapter_label_name(old_adapter.toStdString()));
+#endif
+			int idx = ui->graphicsAdapterBox->findText(old_adapter);
 			if (idx < 0)
 			{
 				idx = 0;
@@ -864,6 +893,9 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 		const bool is_vulkan = (text == r_creator->Vulkan.name);
 		ui->asyncTextureStreaming->setEnabled(is_vulkan);
 		ui->vulkansched->setEnabled(is_vulkan);
+#ifdef __APPLE__
+		ui->gb_vulkanDriver->setVisible(is_vulkan);
+#endif
 	};
 
 	const auto apply_fsr_specific_options = [this]()
@@ -1471,8 +1503,32 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 	});
 
 	EnhanceCheckBox(emu_settings_type::DisableMSLFastMath, ui->disableMslFastMath, tooltips.settings.disable_msl_fast_math);
+	EnhanceCheckBox(emu_settings_type::MetalInvariance, ui->metalInvariance, tooltips.settings.metal_invariance);
+	EnhanceComboBox(emu_settings_type::MetalMathMode, ui->metalMathMode, tooltips.settings.metal_math_mode);
+
+	// Disabling fast math forces Safe at compile time, so the mode combo cannot
+	// change the generated shader while it is checked; grey it out rather than
+	// let it show a value the compiler ignores (R3-27).
+	connect(ui->disableMslFastMath, &QCheckBox::checkStateChanged, this, [this](Qt::CheckState state)
+	{
+		ui->metalMathMode->setEnabled(state == Qt::Unchecked);
+	});
+	ui->metalMathMode->setEnabled(ui->disableMslFastMath->checkState() == Qt::Unchecked);
+	EnhanceCheckBox(emu_settings_type::MetalPipelineArchive, ui->metalPipelineArchive, tooltips.settings.metal_pipeline_archive);
+	EnhanceCheckBox(emu_settings_type::MetalDiagnostics, ui->metalDiagnostics, tooltips.settings.metal_diagnostics);
+	m_emu_settings->EnhanceSpinBox(ui->metalFramesInFlight, emu_settings_type::MetalFramesInFlight);
+	SubscribeTooltip(ui->metalFramesInFlight, tooltips.settings.metal_frames_in_flight);
+	m_emu_settings->EnhanceSpinBox(ui->metalMemoryBudget, emu_settings_type::MetalMemoryBudget, {}, tr(" MB"));
+	SubscribeTooltip(ui->metalMemoryBudget, tooltips.settings.metal_memory_budget);
 #ifndef __APPLE__
 	ui->disableMslFastMath->setVisible(false);
+	ui->metalInvariance->setVisible(false);
+	ui->metalMathModeGroup->setVisible(false);
+	ui->metalPipelineGroup->setVisible(false);
+	ui->metalFramesInFlightGroup->setVisible(false);
+	ui->metalMemoryBudgetGroup->setVisible(false);
+	ui->metalDiagnosticsGroup->setVisible(false);
+	ui->metalCaptureGroup->setVisible(false);
 #endif
 
 	EnhanceCheckBox(emu_settings_type::DisableAsyncHostMM, ui->disableAsyncHostMM, tooltips.settings.disable_async_host_mm);
@@ -1847,7 +1903,7 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 		SubscribeTooltip(ui->gs_showMouseInFullscreen, tooltips.settings.show_mouse_in_fullscreen);
 		SubscribeTooltip(ui->gs_lockMouseInFullscreen, tooltips.settings.lock_mouse_in_fullscreen);
 		SubscribeTooltip(ui->gs_hideMouseOnIdle_widget, tooltips.settings.hide_mouse_on_idle);
-		
+
 		EnhanceCheckBox(emu_settings_type::StartBigPictureModeOnBoot, ui->startBigPictureModeOnBoot, tooltips.settings.start_big_picture_mode_on_boot);
 
 		ui->gs_disableMouse->setChecked(m_gui_settings->GetValue(gui::gs_disableMouse).toBool());
@@ -2370,9 +2426,9 @@ void settings_dialog::EnhanceCheckBox(emu_settings_type settings_type, QCheckBox
 	}
 }
 
-void settings_dialog::EnhanceComboBox(emu_settings_type settings_type, QComboBox* combobox, const QString& tooltip, QObject* tooltip_object, bool is_ranged, bool use_max, int max, bool sorted, bool strict)
+void settings_dialog::EnhanceComboBox(emu_settings_type settings_type, QComboBox* combobox, const QString& tooltip, QObject* tooltip_object, bool is_ranged, bool use_max, int max, bool sorted, bool strict, const QStringList& disabled_options)
 {
-	m_emu_settings->EnhanceComboBox(combobox, settings_type, is_ranged, use_max, max, sorted, strict);
+	m_emu_settings->EnhanceComboBox(combobox, settings_type, is_ranged, use_max, max, sorted, strict, disabled_options);
 
 	if (!tooltip.isEmpty())
 	{

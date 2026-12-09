@@ -1848,7 +1848,7 @@ namespace np
 		}
 
 		std::lock_guard lock(mutex_rpcn);
-		
+
 		if (!rpcn)
 		{
 			return SCE_NP_BASIC_ERROR_NOT_CONNECTED;

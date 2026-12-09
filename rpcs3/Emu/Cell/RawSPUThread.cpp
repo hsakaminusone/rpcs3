@@ -104,7 +104,7 @@ bool spu_thread::read_reg(const u32 addr, u32& value)
 
 		logger_end.log_message = std::move(log_message);
 	}
-	
+
 	switch (offset)
 	{
 	case MFC_CMDStatus_offs:

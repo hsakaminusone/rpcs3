@@ -140,10 +140,10 @@ struct ppu_module : public Type
 	std::vector<u32> applied_patches; // Patch addresses
 	std::deque<std::shared_ptr<void>> allocations; // Segment memory allocations
 	std::map<u32, u32> addr_to_seg_index; // address->segment ordered translator map
-	ppu_module* parent = nullptr; // For compilation: refers to original structure (is whole, not partitioned) 
+	ppu_module* parent = nullptr; // For compilation: refers to original structure (is whole, not partitioned)
 	std::pair<u32, u32> local_bounds{0, u32{umax}}; // Module addresses range
 	std::shared_ptr<std::pair<u32, u32>> jit_bounds; // JIT instance modules addresses range
-	std::unordered_map<u32, void*> imports; // Imports information for release upon unload (TODO: OVL implementation!) 
+	std::unordered_map<u32, void*> imports; // Imports information for release upon unload (TODO: OVL implementation!)
 	std::map<u32, std::vector<std::pair<ppua_reg_mask_t, u64>>> stub_addr_to_constant_state_of_registers; // Tells possible constant states of registers of functions
 	std::vector<u32> excluded_funcs; // Function code not be overwritten
 	bool is_relocatable = false; // Is code relocatable(?)

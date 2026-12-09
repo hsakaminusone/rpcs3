@@ -431,6 +431,18 @@ vec4 read_src(const in int index)
 
 void main()
 {
+#ifdef _METAL_INTERPRETER
+	// C-4: hardware conditional render.  The compiled vertex path tests the same
+	// word; an interpreted region has to respect it too, because declaring
+	// hardware conditional render disables the core's CPU skip.  A vertex at
+	// w = -1 is outside the frustum, so the primitive is discarded.
+	if (cr_predicate_value == 0u)
+	{
+		gl_Position = vec4(0.0, 0.0, 0.0, -1.0);
+		return;
+	}
+#endif
+
 	// Initialize output registers
 	for (int i = 0; i < 16; ++i)
 	{
@@ -443,11 +455,23 @@ void main()
 
 	d3.end = false;
 
+	// ST-2: the address bound alone does not terminate a guest branch cycle
+	// (BRA/CAL can revisit the same instructions).  4352 is 544 x 8, enough for
+	// the largest program with every branch taken; a vertex that exceeds it is
+	// clipped instead of hanging the GPU.
+	uint vp_steps = 0u;
+
 	while (current_instruction >= 0 && current_instruction < 544) // NOTE: CEX can hold upto 544 instructions
 	{
 		if (d3.end)
 		{
 			break;
+		}
+
+		if (++vp_steps > 4352u)
+		{
+			gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+			return;
 		}
 
 		instr = vp_instructions[current_instruction];

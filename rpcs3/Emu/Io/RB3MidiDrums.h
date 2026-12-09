@@ -128,7 +128,7 @@ private:
 		std::string name;
 		std::vector<u8> notes;
 		std::function<rb3drums::KitState()> create_state;
-	
+
 		Definition(std::string name, const std::string_view csv, const std::function<rb3drums::KitState()> create_state);
 	};
 

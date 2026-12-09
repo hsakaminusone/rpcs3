@@ -1764,7 +1764,7 @@ error_code sceNpMatching2ContextStop(SceNpMatching2ContextId ctxId)
 
 	if (!ctx->started.compare_and_swap_test(1, 0))
 		return SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_STARTED;
-	
+
 	if (ctx->context_callback)
 	{
 		sysutil_register_cb([=, context_callback = ctx->context_callback, context_callback_param = ctx->context_callback_param](ppu_thread& cb_ppu) -> s32

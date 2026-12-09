@@ -29,6 +29,9 @@ namespace gl
 		using image_storage_type      = gl::texture;
 		using texture_format          = gl::texture::format;
 		using viewable_image_type     = gl::viewable_image*;
+
+		static constexpr bool requires_feedback_loop_copy = false;
+		static constexpr bool requires_page_aligned_protection = false;
 	};
 
 	class cached_texture_section : public rsx::cached_texture_section<gl::cached_texture_section, gl::texture_cache_traits>
@@ -293,7 +296,7 @@ namespace gl
 					// 4 bytes/texel, D24 unorm
 					pack_type = texture::type::uint_24_8;
 				}
-				else if (type == texture::type::f32) 
+				else if (type == texture::type::f32)
 				{
 					// 2 bytes/texel, read as f16 [e5m10] which is incorrect for most values.
 					pack_type = texture::type::f16;
@@ -957,8 +960,11 @@ namespace gl
 			return false;
 		}
 
-		void on_frame_end() override
+		bool on_frame_end() override
 		{
+			const u64 before = m_storage.memory_in_use();
+			const usz cached_before = m_temporary_surfaces.size();
+
 			trim_sections();
 
 			if (m_storage.m_unreleased_texture_objects >= m_max_zombie_objects)
@@ -971,7 +977,9 @@ namespace gl
 				m_temporary_surfaces.resize(max_cached_image_pool_size / 2);
 			}
 
-			baseclass::on_frame_end();
+			const bool base = baseclass::on_frame_end();
+
+			return base || m_storage.memory_in_use() != before || m_temporary_surfaces.size() != cached_before;
 		}
 
 		bool blit(gl::command_context& cmd, const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool linear_interpolate, gl_render_targets& m_rtts)

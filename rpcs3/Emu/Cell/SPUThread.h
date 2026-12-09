@@ -202,7 +202,7 @@ public:
 	static constexpr u64 bit_wait  = 1ull << off_wait;
 	static constexpr u64 bit_occupy = 1ull << off_occupy;
 	static constexpr u64 bit_count = 1ull << off_count;
-	static constexpr u64 occupy_ored_wait = bit_wait | bit_occupy; 
+	static constexpr u64 occupy_ored_wait = bit_wait | bit_occupy;
 
 	// Returns true on success
 	bool try_push(u32 value)
@@ -855,7 +855,7 @@ public:
 
 	std::array<std::array<u8, 4>, SPU_LS_SIZE / 128> getllar_wait_time{};
 	std::array<std::array<u8, 16>, SPU_LS_SIZE / 128> eventstat_wait_time{};
- 
+
 	void push_snr(u32 number, u32 value);
 	void push_in_mbox(u32 value);
 	static void do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls);

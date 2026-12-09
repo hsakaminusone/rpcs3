@@ -1,0 +1,35 @@
+name: Metal 4 release scrub
+
+# F-5: a release cut must be possible at any commit on this branch.  `check` is
+# read-only and fails on any diagnostic token the scrubber would not remove, so a
+# residual cannot reach a release cut unnoticed.  The `apply`/`verify` pair then
+# proves the scrubbed tree is clean, in a throwaway copy so the checkout itself
+# stays untouched.
+
+on:
+  push:
+    branches: [metal4-dev]
+  pull_request:
+    branches: [metal4-dev]
+
+jobs:
+  scrub:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scrubber selftest
+        run: python3 .metal4-release-scrub.py selftest
+
+      - name: Check the development tree
+        run: python3 .metal4-release-scrub.py check
+
+      - name: Apply in a temporary copy
+        run: |
+          rm -rf "${RUNNER_TEMP}/scrub"
+          cp -a . "${RUNNER_TEMP}/scrub"
+          cd "${RUNNER_TEMP}/scrub"
+          python3 .metal4-release-scrub.py apply --force
+
+      - name: Verify the scrubbed tree
+        run: python3 .metal4-release-scrub.py verify --root "${RUNNER_TEMP}/scrub"

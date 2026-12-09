@@ -517,7 +517,7 @@ void blob_detector::find_enclosed(std::vector<u8>& mask, u32 width, u32 height)
 	}
 
 	constexpr u8 unreached = 1; // Not reached from the border yet
-	constexpr u8 barrier = 2;  
+	constexpr u8 barrier = 2;
 	constexpr u8 outside = 0;    // Reached from the border
 
 	for (u8& value : mask)

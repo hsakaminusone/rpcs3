@@ -27,7 +27,7 @@ struct cfg_recording final : cfg::node
 	struct node_audio : cfg::node
 	{
 		node_audio(cfg::node* _this) : cfg::node(_this, "Audio") {}
-		
+
 		cfg::string codec_name{this, "Audio Codec", ""};
 		cfg::uint<0x10000, 0x17000> codec_id{this, "AVCodecID", 86018}; // AVCodecID::AV_CODEC_ID_AAC
 		cfg::uint<64'000, 320'000> audio_bps{this, "Audio Bitrate", 192'000};

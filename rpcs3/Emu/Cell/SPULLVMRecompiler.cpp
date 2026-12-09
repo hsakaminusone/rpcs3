@@ -1422,7 +1422,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		// Touch memory (on the opposite side of the page)
 		m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Or, _ptr(m_memptr, m_ir->CreateXor(_eal, 4096 / 2)), m_ir->getInt8(0), llvm::MaybeAlign{16}, llvm::AtomicOrdering::SequentiallyConsistent);
 
-		const auto rptr = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), ((eal_val & 0xff80) >> 1).eval(m_ir));
+		const auto rptr = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), ((eal_val & 0xff80) >> vm::reservation_shift).eval(m_ir));
 		const auto rtime = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::rtime));
 
 		m_ir->CreateBr(_repeat_lock);
@@ -1473,7 +1473,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 
 		// Perform unlocked vm::reservation_update if no physical memory changes needed
 		m_ir->SetInsertPoint(_inc_res);
-		const auto rptr2 = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), ((eal_val & 0xff80) >> 1).eval(m_ir));
+		const auto rptr2 = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), ((eal_val & 0xff80) >> vm::reservation_shift).eval(m_ir));
 
 		llvm::Value* old_val{};
 
@@ -1583,7 +1583,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		value_t<u32> eal_val;
 		eal_val.value = _eal;
 
-		const auto rptr = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), ((eal_val & 0xff80) >> 1).eval(m_ir));
+		const auto rptr = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), ((eal_val & 0xff80) >> vm::reservation_shift).eval(m_ir));
 		const auto rval = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::rtime));
 		m_ir->CreateCondBr(
 			m_ir->CreateExtractValue(m_ir->CreateAtomicCmpXchg(rptr, rval, m_ir->CreateAdd(rval, m_ir->getInt64(128)), llvm::MaybeAlign{16}, llvm::AtomicOrdering::SequentiallyConsistent, llvm::AtomicOrdering::SequentiallyConsistent), 1)
@@ -1629,12 +1629,12 @@ public:
 			m_md_unlikely = llvm::MDTuple::get(m_context, {md_name, md_low, md_high});
 
 			const auto domain = llvm::MDNode::getDistinct(m_context, {llvm::MDString::get(m_context, "SPU_mem")});
-			const auto scope = llvm::MDNode::get(m_context, {llvm::MDString::get(m_context, "SPU_mem_scope"), domain}); 
+			const auto scope = llvm::MDNode::get(m_context, {llvm::MDString::get(m_context, "SPU_mem_scope"), domain});
 
 			m_md_spu_memory_domain = llvm::MDNode::get(m_context, scope);
 
 			const auto domain2 = llvm::MDNode::getDistinct(m_context, {llvm::MDString::get(m_context, "SPU_ctx")});
-			const auto scope2 = llvm::MDNode::get(m_context, {llvm::MDString::get(m_context, "SPU_ctx_scope"), domain2}); 
+			const auto scope2 = llvm::MDNode::get(m_context, {llvm::MDString::get(m_context, "SPU_ctx_scope"), domain2});
 
 			m_md_spu_context_domain = llvm::MDNode::get(m_context, scope2);
 
@@ -3446,7 +3446,7 @@ public:
 							}
 						}
 
-							
+
 						break;
 					}
 
@@ -4226,21 +4226,9 @@ public:
 			print_ir();
 		}
 
-#if defined(__APPLE__)
-		// Apple Silicon W^X: enter write mode for JIT memory and pair
-		// it with an RAII guard so execute mode is restored on every
-		// exit path (the early "return nullptr" below would otherwise
-		// leave the thread in write mode permanently).
-		pthread_jit_write_protect_np(false);
-
-		struct jit_write_guard
-		{
-			~jit_write_guard()
-			{
-				pthread_jit_write_protect_np(true);
-			}
-		} _jit_guard;
-#endif
+		// CPU-7: enter write mode through the shared guard, which restores execute
+		// mode on every exit path and nests under an outer compile scope.
+		jit_write_guard _jit_guard;
 
 		{
 #ifdef ARCH_ARM64
@@ -4331,9 +4319,6 @@ public:
 			fs::write_file(m_spurt->get_cache_path() + "spu-ir.log", fs::create + fs::write + fs::append, llvm_log);
 		}
 
-#if defined(__APPLE__)
-		pthread_jit_write_protect_np(true);
-#endif
 #if defined(ARCH_ARM64)
 		// Flush all cache lines after potentially writing executable code
 		asm("ISB");
@@ -6316,7 +6301,7 @@ public:
 				0x01, 0x02, 0x04, 0x08,
 				0x01, 0x02, 0x04, 0x08,
 				0x01, 0x02, 0x04, 0x08,
-				0x01, 0x02, 0x04, 0x08 
+				0x01, 0x02, 0x04, 0x08
 			)));
 			return;
 		}
@@ -6415,7 +6400,7 @@ public:
 				0x01, 0x02, 0x04, 0x08,
 				0x10, 0x20, 0x40, 0x80,
 				0x01, 0x02, 0x04, 0x08,
-				0x10, 0x20, 0x40, 0x80 
+				0x10, 0x20, 0x40, 0x80
 			));
 
 			set_vr(op.rt, addp(zeroes, bitcast<u32[4]>(extracted)));
@@ -7836,7 +7821,7 @@ public:
 		{
 			return;
 		}
-		
+
 		if (match_vr<s8[16], s16[8], s32[4], s64[2]>(op.rc, [&](auto c, auto MP)
 		{
 			using VT = typename decltype(MP)::type;
@@ -8187,7 +8172,7 @@ public:
 			// Keep OR combine due to slow blend on later Intel (AVX512 uses faster kmask method)
 			const auto gfni = gf2p8affineqb(c, build<u8[16]>(0x40, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x40, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20), 0x7f);
 			idx_consts = eval(select(noncast<s8[16]>(gfni) >= 0, splat<u8[16]>(0), gfni));
-			
+
 			// Logic assumes that the MSB is always set
 			or_combine_safe = false;
 		}
@@ -8320,7 +8305,7 @@ public:
 		else
 			set_vr(op.rt, -(a * b + c));
 	}
-	
+
 	static constexpr auto spu_zero_fp_classes = llvm::FPClassTest::fcSubnormal | llvm::FPClassTest::fcZero;
 
 	// clamping helpers
@@ -8328,7 +8313,7 @@ public:
 	{
 		constexpr auto overflow_classes = llvm::FPClassTest::fcNan | llvm::FPClassTest::fcPosInf;
 		const auto known = known_opt.value_or(get_known_fp_class<3>(v, overflow_classes));
-		
+
 		if (known.isKnownNever(overflow_classes))
 			return v;
 
@@ -8539,7 +8524,7 @@ public:
 			return eval(sext<s32[4]>(fcmp_uno(a != b)) & select_bsl((ai & bi) >= 0, ai > bi, ai < bi));
 #else
 			return eval(sext<s32[4]>(fcmp_uno(a != b) & select((ai & bi) >= 0, ai > bi, ai < bi)));
-#endif		
+#endif
 		};
 
 		set_vr(op.rt, fcgt(get_vr<f32[4]>(op.ra), get_vr<f32[4]>(op.rb)));
@@ -8990,7 +8975,7 @@ public:
 
 			const auto a_clamp = clamp_smax(a, a_known);
 			const auto b_clamp = clamp_smax(b, b_known);
-			
+
 			a_known.fneg();
 			return fma32x4(eval(-a_clamp), b_clamp, c, a_known, b_known);
 		});
@@ -9020,7 +9005,7 @@ public:
 			return;
 		}
 
-		
+
 		register_intrinsic("spu_fma", [&](llvm::CallInst* ci)
 		{
 			const auto a = value<f32[4]>(ci->getOperand(0));

@@ -31,4 +31,3 @@ namespace countries
 	};
 	currency_info get_currency_info(std::string_view ccode);
 } // namespace countries
-

@@ -1475,9 +1475,10 @@ extern thread_local std::string(*g_tls_log_prefix)();
 
 void spu_thread::cpu_task()
 {
-#ifdef __APPLE__
-	pthread_jit_write_protect_np(true);
-#endif
+	// CPU-7: start the task in execute mode regardless of what ran before, and
+	// reset the guard's nesting counter for the new task.
+	jit_write_guard::enable_execute();
+
 	start_time = 0;
 
 	// Get next PC and SPU Interrupt status
@@ -2023,7 +2024,7 @@ void spu_thread::push_snr(u32 number, u32 value)
 	});
 
 	// Check corresponding SNR register settings
-	const u32 old_spu_pc = this->pc; 
+	const u32 old_spu_pc = this->pc;
 	auto push_state = channel->push(value, bitor_bit);
 
 	if (push_state.old_count < push_state.count)
@@ -2076,7 +2077,7 @@ void spu_thread::push_in_mbox(u32 value)
 		lock.lock();
 	}
 
-	const u32 old_spu_pc = this->pc; 
+	const u32 old_spu_pc = this->pc;
 	const auto push_state = ch_in_mbox.push(value, true);
 
 	if (lock)
@@ -2134,6 +2135,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	// Keep src point to const
 	u8* dst = nullptr;
 	const u8* src = nullptr;
+
 
 	std::tie(dst, src) = [&]() -> std::pair<u8*, const u8*>
 	{
@@ -2419,7 +2421,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				auto& res = vm::reservation_acquire(eal);
 
 				// Lock each bit corresponding to a byte being written, using some free space in reservation memory
-				auto* bits = utils::bless<atomic_t<u128>>(vm::g_reservations + ((eal & 0xff80) / 2 + 16));
+				auto* bits = utils::bless<atomic_t<u128>>(vm::reservation_slot(eal) + 16);
 
 				// Get writing mask
 				const u128 wmask = (~u128{} << (eal & 127)) & (~u128{} >> (127 - ((eal + size0 - 1) & 127)));
@@ -3353,6 +3355,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 		// Avoid inlining huge transfers because it intentionally drops range lock unlock
 		else if (optimization_compatible == MFC_PUT_CMD && ((addr >> 28 == rsx::constants::local_mem_base >> 28) || (addr < RAW_SPU_BASE_ADDR && size - 1 <= 0x400 - 1 && (addr % 0x10000 + (size - 1)) < 0x10000)))
 		{
+
 			if (addr >> 28 != rsx::constants::local_mem_base >> 28)
 			{
 				rsx_lock.update_if_enabled(addr, size, range_lock);
@@ -3493,6 +3496,7 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 	// Store conditionally
 	const u32 addr = args.eal & -128;
 
+
 	if ([&]()
 	{
 		perf_meter<"PUTLLC."_u64> perf2 = perf0;
@@ -3593,7 +3597,7 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			{
 				if (diff16_pos != umax)
 				{
-					// Do it with CMPXCHG16B if possible, this allows to improve accuracy whenever "RSX Accurate Reservations" is off 
+					// Do it with CMPXCHG16B if possible, this allows to improve accuracy whenever "RSX Accurate Reservations" is off
 					if (atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), *cast_as(rdata, diff16_pos), *cast_as_const(to_write, diff16_pos)))
 					{
 						return true;
@@ -3683,7 +3687,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx)
 
 	{
 		auto& sdata = *vm::get_super_ptr<spu_rdata_t>(addr);
-		auto& res = *utils::bless<atomic_t<u128>>(vm::g_reservations + (addr & 0xff80) / 2);
+		auto& res = *utils::bless<atomic_t<u128>>(vm::reservation_slot(addr));
 
 		if (std::memcmp(static_cast<const u8*>(to_write), &sdata, 16) == 0 && std::memcmp(static_cast<const u8*>(to_write) + 64, &sdata[64], 16) == 0)
 		{
@@ -3817,6 +3821,7 @@ void spu_thread::do_putlluc(const spu_mfc_cmd& args)
 	perf_meter<"PUTLLUC"_u64> perf0;
 
 	const u32 addr = args.eal & -128;
+
 
 	if (raddr && addr == raddr && g_cfg.core.spu_accurate_reservations)
 	{
@@ -4271,7 +4276,7 @@ u32 evaluate_spin_optimization(std::span<u8> stats, u64 evaluate_time, const cfg
 	if (stats.size() == 4)
 	{
 		add_count = zero_count == 3 && total_wait >= 9 ? (total_wait - 8) * 40
-			: zero_count == 2 && total_wait >= 8 ? (total_wait - 7) * 40 
+			: zero_count == 2 && total_wait >= 8 ? (total_wait - 7) * 40
 			: zero_count == 1 && total_wait >= 7 ? (total_wait - 6) * 40
 			: zero_count == 0 && total_wait >= 4 ? (total_wait - 3) * 40
 			: 0;
@@ -4279,7 +4284,7 @@ u32 evaluate_spin_optimization(std::span<u8> stats, u64 evaluate_time, const cfg
 	else
 	{
 		add_count = zero_count >= 12 && total_wait >= 80 ? (total_wait - 80) * 30
-			: zero_count >= 7 && total_wait >= 30 ? (total_wait - 30) * 10 
+			: zero_count >= 7 && total_wait >= 30 ? (total_wait - 30) * 10
 			: zero_count >= 4 && total_wait >= 20 ? (total_wait - 20) * 10
 			: zero_count >= 0 && total_wait >= 10 ? (total_wait - 10) * 10
 			: 0;

@@ -1295,7 +1295,7 @@ static usz apply_modification(std::vector<u32>& applied, patch_engine::patch_inf
 				// Raw hexadecimal-formatted FNID (real function name cannot contain a digit at the start, derived from C/CPP which were used in PS3 development)
 				const std::string_view hex = func_name.substr(2);
 				const auto result = std::from_chars(hex.data(), hex.data() + hex.size(), id, 16);
-				
+
 				if (result.ec != std::errc() || result.ptr != hex.data() + hex.size())
 				{
 					continue;

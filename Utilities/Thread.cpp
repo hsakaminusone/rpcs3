@@ -45,6 +45,10 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
 #include <pthread_np.h>
 #define cpu_set_t cpuset_t
 #endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
 #include <errno.h>
 #include <signal.h>
 #ifndef __OpenBSD__
@@ -1435,9 +1439,9 @@ a64_mem_info_t decode_a64_mem_inst(u32 inst)
 		}
 	}
 
-	// 
+	//
 	// Literal loads:
-	// 
+	//
 	// LDR Wt, label
 	// LDR Xt, label
 	// LDRSW Xt, label
@@ -1491,7 +1495,7 @@ void put_a64_reg_value(ucontext_t* context, u32 reg_index, u32 reg_size, bool re
 
 	if (reg_index == 31)
 	{
-		// XZR "register" 
+		// XZR "register"
 		ensure(false);
 	}
 
@@ -2007,7 +2011,7 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 			{
 				ppu_register_range(addr & -0x10000, 0x10000);
 			}
-			
+
 			if (added_flag)
 			{
 				cpu->check_state();
@@ -2039,7 +2043,7 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 		{
 			cpu->check_state();
 		}
-	
+
 		return false;
 	};
 
@@ -2202,11 +2206,11 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 			constexpr bs_t<cpu_flag> remove_cpu_flags = cpu_flag::stop + cpu_flag::ret;
 
 			while (cpu->check_state())
-			{ 
+			{
 				const bool is_emu_stopped = ::is_stopped(cpu->state - cpu_flag::stop);
 
 				if (is_emu_stopped)
-				{	
+				{
 					for (u32 try_count = 0; !hack_alloc(); try_count++)
 					{
 						if (try_count == 100)
@@ -2365,7 +2369,7 @@ static LONG exception_handler(PEXCEPTION_POINTERS pExp) noexcept
 			is_exec = true;
 			addr = static_cast<u32>(seg_off * 2);
 		}
-		else 
+		else
 		{
 			std::this_thread::sleep_for(1ms);
 			return EXCEPTION_CONTINUE_SEARCH;
@@ -2491,7 +2495,7 @@ static LONG exception_filter(PEXCEPTION_POINTERS pExp) noexcept
 	}
 
 	fmt::append(msg, "RPCS3 image base: %p.\n", GetModuleHandle(NULL));
-	
+
 #if defined(ARCH_X64)
 	fmt::append(msg, "RAX: %016llX	RBX: %016llX\n", pExp->ContextRecord->Rax, pExp->ContextRecord->Rbx);
 	fmt::append(msg, "RCX: %016llX	RDX: %016llX\n", pExp->ContextRecord->Rcx, pExp->ContextRecord->Rdx);
@@ -2523,7 +2527,7 @@ static LONG exception_filter(PEXCEPTION_POINTERS pExp) noexcept
 	{
 		fmt::append(msg, "%s\n", symbol);
 	}
-	
+
 	sys_log.fatal("\n%s", msg);
 	logs::listener::sync_all();
 
@@ -2550,6 +2554,53 @@ const bool s_exception_handler_set = []() -> bool
 }();
 
 #else
+
+// Production guard for L159/B25: a release build must default to off.  The handler turns
+// a fatal fault into an abort, so a debugger and a crash reporter only see the
+// abort path.  With RPCS3_TRACE_ON_SIGNAL=1 the fault path prints the faulting
+// stack, with module and symbol, so the caller of the IOGPU fault can be read
+// without a debugger.
+static bool trace_on_signal()
+{
+	static const bool enabled = [] {
+		const char* value = std::getenv("RPCS3_TRACE_ON_SIGNAL");
+		return value && *value && *value != '0';
+	}();
+
+	return enabled;
+}
+
+static void print_signal_backtrace() noexcept
+{
+#if defined(__linux__) || defined(__APPLE__)
+	// The backtrace stays a production guard: a release build must still
+	// default to off, so this range is deliberately not an excision.
+	if (!trace_on_signal())
+	{
+		return;
+	}
+
+	void* frames[64];
+	const int count = ::backtrace(frames, static_cast<int>(sizeof(frames) / sizeof(frames[0])));
+
+	sys_log.fatal("Backtrace:");
+
+	for (int i = 0; i < count; ++i)
+	{
+		Dl_info info{};
+
+		if (::dladdr(frames[i], &info) && info.dli_sname)
+		{
+			const u64 offset = static_cast<u64>(reinterpret_cast<u8*>(frames[i]) - reinterpret_cast<u8*>(info.dli_saddr));
+			sys_log.fatal("  #%d %p %s+0x%llx (%s)", i, frames[i], info.dli_sname, offset, info.dli_fname ? info.dli_fname : "?");
+		}
+		else
+		{
+			sys_log.fatal("  #%d %p (%s)", i, frames[i], info.dli_fname ? info.dli_fname : "?");
+		}
+	}
+#endif
+}
 
 static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
 {
@@ -2665,7 +2716,11 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
 		{
 			s_tls_last_cause_is_executing = is_executing;
 			s_tls_is_attempting_recovery = true;
-			pthread_jit_write_protect_np(is_executing ? true : false);
+
+			// CPU-7: the handler cannot take a scope (it returns into the faulting
+			// instruction), so it goes through the guard's recover hook and leaves
+			// the nesting counter to the enclosing scope, if there is one.
+			jit_write_guard::recover(is_executing);
 
 			sys_log.error("\n%s", msg);
 			sys_log.notice("\n%s", dump_useful_thread_info());
@@ -2679,6 +2734,7 @@ static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
 	sys_log.fatal("\n%s", msg);
 	sys_log.notice("\n%s", dump_useful_thread_info());
 	logs::listener::sync_all();
+	print_signal_backtrace();
 
 	if (IsDebuggerPresent())
 	{
@@ -2699,6 +2755,7 @@ static void sigill_handler(int /*sig*/, siginfo_t* info, void* /*uct*/) noexcept
 	sys_log.fatal("\n%s", msg);
 	sys_log.notice("\n%s", dump_useful_thread_info());
 	logs::listener::sync_all();
+	print_signal_backtrace();
 
 	if (IsDebuggerPresent())
 	{
@@ -2792,15 +2849,14 @@ void thread_base::start()
 #elif defined(__APPLE__)
 	pthread_attr_t attrs;
 	pthread_t thread_id{};
-	struct sched_param sp;
-	memset(&sp, 0, sizeof(struct sched_param));
-	sp.sched_priority=99;
 	pthread_attr_init(&attrs);
 	pthread_attr_setstacksize(&attrs, 0x800000);
-	
+
+	// A QoS class and the scheduling parameters are mutually destructive on
+	// this host: libpthread takes the sched-param path once it is set and leaves
+	// the class at UNSPECIFIED(0).  Request exactly one, the QoS class, which is
+	// also what Apple's tuning guide recommends for work classification.
 	pthread_attr_set_qos_class_np(&attrs, QOS_CLASS_USER_INTERACTIVE, 0);
-	pthread_attr_setschedpolicy(&attrs, SCHED_RR);
-	pthread_attr_setschedparam(&attrs, &sp);
 	ensure(pthread_create(&thread_id, &attrs, entry_point, this) == 0);
 #else
 	pthread_t thread_id{};
@@ -3875,6 +3931,23 @@ void thread_ctrl::set_native_priority(int priority)
 		sig_log.error("SetThreadPriority() failed: %s", fmt::win_error{GetLastError(), nullptr});
 	}
 #else
+#ifdef __APPLE__
+	// pthread_setschedparam after a QoS class has been set clears the class, so
+	// a QoS-mode thread moves between classes instead of scheduling parameters.
+	qos_class_t qos = QOS_CLASS_USER_INITIATED;
+
+	if (priority > 0)
+		qos = QOS_CLASS_USER_INTERACTIVE;
+	else if (priority < 0)
+		qos = QOS_CLASS_UTILITY;
+
+	if (int err = pthread_set_qos_class_self_np(qos, 0))
+	{
+		sig_log.error("pthread_set_qos_class_self_np() failed: %d", err);
+	}
+
+	return;
+#else
 	int policy;
 	struct sched_param param;
 
@@ -3890,7 +3963,19 @@ void thread_ctrl::set_native_priority(int priority)
 		sig_log.error("pthread_setschedparam() failed: %d", err);
 	}
 #endif
+#endif
 }
+
+#ifdef __APPLE__
+void thread_ctrl::restore_native_priority(qos_class_t qos, int relative)
+{
+	// CPU-2: the pair saved by scoped_priority, not a class derived from zero.
+	if (int err = pthread_set_qos_class_self_np(qos, relative))
+	{
+		sig_log.error("pthread_set_qos_class_self_np() failed: %d", err);
+	}
+}
+#endif
 
 u64 thread_ctrl::get_process_affinity_mask()
 {
@@ -3927,10 +4012,11 @@ void thread_ctrl::set_thread_affinity_mask(u64 mask)
 		sig_log.error("Failed to set thread affinity 0x%x: error: %s", mask, fmt::win_error{GetLastError(), nullptr});
 	}
 #elif __APPLE__
-	// Supports only one core
-	thread_affinity_policy_data_t policy = { static_cast<integer_t>(std::countr_zero(mask)) };
-	thread_port_t mach_thread = pthread_mach_thread_np(pthread_self());
-	thread_policy_set(mach_thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy), !mask ? 0 : 1);
+	// CPU-13: XNU reads THREAD_AFFINITY_POLICY as an affinity *tag*, not a
+	// placement instruction, so this cannot move the thread onto the requested
+	// core and only adds a Mach trap to every thread start.  What the scheduler
+	// honours here is the QoS class, which thread_ctrl sets separately.
+	(void)mask;
 #elif !defined(ANDROID) && (defined(__linux__) || defined(__DragonFly__) || defined(__FreeBSD__))
 	if (!mask)
 	{

@@ -1,0 +1,443 @@
+#pragma once
+
+#include "MTLDevice.h"
+
+#include <mutex>
+
+#ifdef RSX_ENABLE_METAL4
+
+#include <array>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace mtl
+{
+	// The pool sizes follow the heap suballocator survey (01 §3.2).
+	constexpr u64 shared_block_size = 32u * 1024u * 1024u;
+	constexpr u64 private_block_size = 128u * 1024u * 1024u;
+
+	class residency_manager;
+
+	// One placement heap class and its free list (HLD-02 §2.1).  A sub-allocation is
+	// an offset into a heap.  A heap never moves, so the offset stays valid for the
+	// life of the allocation.
+	class heap_pool
+	{
+	public:
+		void init(MTL::Device* device, MTL::StorageMode storage, u64 block_size);
+		void shutdown();
+
+		// The pool publishes every heap it creates to the persistent residency set.
+		// A heap outlives all of its sub-allocations, so heap residency covers each
+		// of them for its whole life (HLD-02 §2.6 Tier 1).
+		void set_residency(residency_manager* residency);
+
+		// Return the heap that holds the span, or nullptr when the pool cannot grow.
+		// The block index names the allocations's span list, so the release does not
+		// have to search the pool for the heap (P3).
+		MTL::Heap* allocate(u64 size, u64 alignment, u64& offset, u32& block_index);
+		void free(u32 block_index, u64 offset, u64 size);
+
+		// Release the dedicated heaps that became empty.  Called at a point where
+		// the GPU can no longer reference them (L7).
+		void garbage_collect();
+
+		// M-2: the renderer's frame serial, so a pooled block empty for long enough
+		// can be released.  Called once per frame on the RSX thread.
+		void set_frame(u64 frame) { m_frame = frame; }
+
+	private:
+		struct block
+		{
+			MTL::Heap* heap = nullptr;
+			// (offset, size) spans, offset-sorted.
+			std::vector<std::pair<u64, u64>> free_spans;
+			// A dedicated heap holds exactly one span, so it can be retired as soon
+			// as that span is free; a pooled block always stays.
+			bool dedicated = false;
+			// M-3: the driver may round a dedicated heap's size.  The empty test
+			// compares against the size that was requested, not heap->size(), or a
+			// rounded heap never retires and its span joins the first-fit scan.
+			u64 requested_size = 0;
+			// PF-12: the largest free span in this block.  A request larger than
+			// this cannot fit, so the scan skips the block without walking every
+			// span.  Kept exact on free (a freed span can only grow the maximum)
+			// and recomputed after an allocation consumes part of the best span.
+			u64 largest_free = 0;
+			// M-2: the frame at which this pooled block became completely free.
+			// Zero means it is not empty.  A block empty for 120 frames is released
+			// so the heap reservation (and currentAllocatedSize) can fall.
+			u64 empty_since = 0;
+		};
+
+		MTL::Heap* create_heap(u64 size);
+
+		MTL::Device* m_device = nullptr;
+		MTL::StorageMode m_storage = MTL::StorageModeShared;
+		u64 m_block_size = 0;
+		std::vector<block> m_blocks;
+		std::vector<MTL::Heap*> m_empty_heaps;
+		residency_manager* m_residency = nullptr;
+		u64 m_frame = 0;
+	};
+
+	// Explicit residency (HLD-02 §2.6).  A Metal 4 command buffer holds no strong
+	// reference to its resources, so every reachable allocation must be resident in
+	// a set that was committed and attached to the queue before the commit.
+	//
+	// Residency here follows resource lifetime, not frame lifetime.  The backend's
+	// resources are all cache-owned and outlive the frame that creates them, and a
+	// set that drops an allocation which is still reachable leaves the GPU reading
+	// zeros in silence (HLD-02 F1).  Every heap and every direct allocation is
+	// therefore made persistent at creation and removed only when it is released.
+	class residency_manager
+	{
+	public:
+		void init(MTL::Device* device, MTL4::CommandQueue* queue);
+		void shutdown();
+
+		// N40: a second queue (the present side's) that reaches the same allocations
+		// needs the same set attached, or its commits can see evicted heaps.
+		void attach(MTL4::CommandQueue* queue);
+
+		// G-14: the present queue carries this set as well as the layer's drawable
+		// set.  Metal has no query for the sets a queue holds, so the attachment is
+		// tracked here and the renderer asserts it rather than trusting the call
+		// order (a later change that moves the attach would otherwise be silent).
+		bool attached_to(const MTL4::CommandQueue* queue) const;
+
+		// ST-3: a replaced queue inherits the set, so the heaps that were resident
+		// on the old queue stay resident on the new one.  The dead queue is detached
+		// first: it will never submit again, and a set attached to it is a leak.
+		void replace_queue(MTL4::CommandQueue* old_queue, MTL4::CommandQueue* new_queue);
+
+		void make_persistent(MTL::Allocation* allocation);
+		// Publish what make_persistent added since the last commit.  The additions
+		// are batched, and the flush runs before a command buffer is committed, so
+		// nothing the buffer references reaches the GPU unpublished (P6).
+		void flush();
+		// Drop one allocation from the set when its owner is released.  A set that
+		// keeps an allocation forever retains a heap span that a later allocation
+		// can reuse (DEVIATIONS-SYNC.md, SY5).
+		void remove(MTL::Allocation* allocation);
+		bool is_persistent(MTL::Allocation* allocation) const;
+
+	private:
+		MTL::Device* m_device = nullptr;
+		MTL4::CommandQueue* m_queue = nullptr;
+		MTL::ResidencySet* m_persistent = nullptr;
+		std::vector<MTL4::CommandQueue*> m_extra_queues;
+		std::unordered_set<MTL::Allocation*> m_published;
+		// Removals wait for the next flush so a frame's releases are one commit,
+		// not one per allocation (L7).  The set retains what it names, so the
+		// owner can be released before the removal reaches it.
+		std::vector<MTL::Allocation*> m_removals;
+		bool m_dirty = false;
+		// G-13: a set that was committed but never requested leaves its heaps out
+		// of residency until something else requests it.  Request after each commit
+		// that added allocations.
+		bool m_request_pending = false;
+	};
+
+	class resource_manager;
+
+	// R1-window bridges the guest mapping thread to the live resource layer.  The
+	// owner is set by on_init and cleared before the layer is destroyed, so a late
+	// notification cannot reach a freed manager.
+	void set_guest_mapping_owner(resource_manager* owner);
+	void note_guest_mapping_range(u32 address, u32 size);
+
+	// The resource layer (HLD-01 C5, HLD-02 §2.1).  A buffer or a texture is
+	// sub-allocated from the placement heap for its storage class.  Guest memory is
+	// never a texture source, so surfaces and textures are copies (§2.1).
+	class resource_manager
+	{
+	public:
+		// `queue` is the queue the resources are committed on.  The present side has
+		// its own (N40), so its residency set must be attached to that queue.
+		void init(const device& dev, u32 frame_count, MTL4::CommandQueue* queue = nullptr);
+		void shutdown();
+
+		// Attach this manager's residency set to another queue (N40).
+		void attach_residency(MTL4::CommandQueue* queue);
+
+		// G-14: whether the set is attached to `queue`.
+		bool residency_attached_to(const MTL4::CommandQueue* queue) const
+		{
+			return m_residency.attached_to(queue);
+		}
+
+		// ST-3: move the persistent residency set onto a replacement queue.
+		void replace_residency_queue(MTL4::CommandQueue* old_queue, MTL4::CommandQueue* new_queue)
+		{
+			m_residency.replace_queue(old_queue, new_queue);
+		}
+
+		MTL::Buffer* new_buffer(u64 length, MTL::StorageMode storage);
+		MTL::Texture* new_texture(MTL::TextureDescriptor* descriptor, MTL::StorageMode storage);
+
+		// C-23: retirements since the renderer last drained them.  The ring used to
+		// be process-global, shared by the draw and present managers; it is per
+		// manager now, because a view retired by the present side was never sampled
+		// by a draw unit.  Both ends of a ring run on their manager's thread.
+		static constexpr u32 retired_view_capacity = 64;
+		std::array<std::atomic<u64>, retired_view_capacity> retired_view_ids{};
+		std::atomic<u32> retired_view_count{0};
+		std::atomic<bool> retired_view_overflow{false};
+
+		// C-23: the id source is per manager too, so nothing about a manager's
+		// handles is shared with the other one.
+		u64 next_view_id() { return m_view_serial.fetch_add(1, std::memory_order_relaxed) + 1; }
+
+		// A transient attachment that lives only in the tile of the render pass
+		// that uses it (REVIEW VI §7.5).  Metal gives a memoryless image no heap
+		// span and no backing store, so it must be created directly rather than
+		// sub-allocated, and it cannot be read, resolved, or copied.  The caller
+		// owns the image and returns it through `defer_release`.
+		MTL::Texture* new_transient_texture(MTL::TextureDescriptor* descriptor);
+
+		// The one no-copy buffer over the guest block (HLD-02 §3.5).  A guest address
+		// is the offset into it, so a load needs no staging copy.
+		MTL::Buffer* guest_buffer() const { return m_guest; }
+
+		// R1-window.  The application-lifetime import keeps the physical page that
+		// existed when it was made, so a guest range that is mapped later (shm-backed
+		// 64 KB / 1 MB areas, mmapper shared memory) needs its own no-copy import.
+		// `note_guest_mapping` only queues the range, so it is safe on the guest's
+		// mapping thread; the import is created on the RSX thread by the next
+		// resolution.  A range no import covers resolves to the window, exactly as
+		// before, so the common path is unchanged.
+		void note_guest_mapping(u32 address, u32 size);
+
+		// The buffer backing `[address, address + length)`, with `offset` relative to
+		// it.  A block import is used only when it covers the whole range; a partial
+		// cover would read the wrong physical pages past its end.
+		MTL::Buffer* guest_buffer_for(u32 address, u64 length, u32& offset);
+
+		// A CPU pointer into the same backing for the surface decoders, or null when
+		// the range is not inside the window.
+		const u8* guest_contents_for(u32 address, u64 length);
+
+		// A label is the only GPU write into guest memory.  A no-copy import is
+		// fixed at creation, so a page the CPU maps after the application-lifetime
+		// import keeps the GPU on the old physical page (L136).  A label page gets
+		// its own import, created after the page exists and cached for the process;
+		// the RSX reports and device blocks are mapped once.  Null means the address
+		// is not inside the guest window.
+		MTL::Buffer* label_buffer(u32 address, u32& offset);
+
+		// The host sample count for a guest AA mode.  Metal's support is per device,
+		// and a count the device rejects cannot be replaced by a different one:
+		// the resolve mosaic and the native pitch are laid out from the guest
+		// samples_x/samples_y, so 2x folded up to 4x would write four samples into
+		// a two-cell mosaic (C-13).  Such a surface therefore renders at 1x and the
+		// caller reports the lost antialiasing once.
+		u8 supported_sample_count(u8 count) const;
+
+		// A DXT texture is BC on a device that supports it and expanded BGRA8 on a
+		// device that does not.  The uploader and the format table must agree, or the
+		// texture descriptor names a format the device cannot allocate.
+		bool supports_bc_texture_compression() const { return m_supports_bc; }
+
+		void make_persistent(MTL::Allocation* allocation);
+
+		// Publish the allocations whose make_persistent has not reached the set yet.
+		void flush_residency();
+
+		// The frame that is recording.  The serial is only an age for the trim
+		// policy; it is not a lifetime gate (A-3).
+		void on_frame_begin(u32 index);
+		void on_commit_complete(u64 signaled_value);
+
+		// The frame clock.  A surface is stamped with the commit values its last
+		// use can still be referenced by, so the trim age and the lifetime gate are
+		// separate quantities.
+		u64 frame_serial() const { return m_frame_serial; }
+
+		// A-3: one completion timeline per queue.  The RSX recorder owns the first
+		// event and the present recorder the second; each commit takes the next
+		// value and the queue signals it when that commit's work has run.  A
+		// surface or a deferred release stamped with a value is safe once the
+		// matching event has reached it.
+		void set_rsx_event(MTL::SharedEvent* event) { m_rsx_event = event; }
+		u64 open_commit_value() const { return m_open_commit_value; }
+		bool rsx_complete(u64 value) const;
+		bool present_complete(u64 value) const;
+		u64 present_value() const { return load_external_fence().value; }
+
+		// Deferred release (HLD-02 I7).  A Metal 4 command buffer holds no strong
+		// reference, so an object must survive until every commit that can reference
+		// it has signalled.  The release is stamped with the value of the commit
+		// that is recording and freed when the completion timeline reaches it (R2).
+		// There is no slot list and no second rule: an object retired while no
+		// commit is open cannot be named by one that was already recorded, so it is
+		// freed at once.
+		//
+		// A-3: an object another queue reads may also name that queue's event and
+		// the value its last use will signal.  The release then waits for both
+		// timelines, which is the single cross-queue lifetime mechanism.
+		void defer_release(MTL::Allocation* allocation, MTL::SharedEvent* event = nullptr, u64 event_value = 0);
+
+		// B-5: a snapshot the present queue samples must survive the present
+		// timeline as well as the RSX one.  Only these releases take the present
+		// gate; a surface, a ring block or a retired view does not.  G-8: with no
+		// composition queued, the release is stamped with the published present
+		// value and does not wait for a later presentation.
+		void defer_release_present(MTL::Allocation* allocation);
+
+		// The value the commit that is recording will signal (R2).  Zero means the
+		// recorder has not opened a frame, so nothing in flight can reference an
+		// object created now.
+		void set_open_commit_value(u64 value) { m_open_commit_value = value; }
+
+		// F-6: a second fence for objects the present queue reads.  The RSX timeline
+		// alone cannot say when the present queue has finished a composition, and a
+		// release collected by an RSX commit that does not write the object would
+		// otherwise free it under the composition.
+		//
+		// `hold_external` marks the hand-over before the request is queued, so no
+		// release slips out between the queue push and the composition's commit.
+		// `settle_external` installs the present timeline value the composition
+		// signals; collection resumes only once both that event and the RSX
+		// timeline have reached their values.  A dropped request abandons its hold
+		// without a value, because nothing reads its resources.
+		void hold_external();
+		void settle_external(MTL::SharedEvent* event, u64 value);
+		void abandon_external();
+		bool external_fence_ready() const;
+
+		// Drop the present timeline once the present recorder has drained.  The
+		// event belongs to that recorder and is released with it, so a later
+		// collect must not read it (A-3).
+		void clear_external_fence()
+		{
+			store_external_fence(nullptr, 0);
+		}
+
+		// Release every queued object whose stamp the completion timeline has
+		// reached.  Called by the recorder after a commit and at a frame begin.
+		// An entry stamped with a present value waits for that value only; one
+		// queued while a composition was outstanding waits for the shared hold.
+		void collect_releases(u64 signaled_value);
+
+		void garbage_collect();
+
+	private:
+		// F-6's external fence.  C-20: the event and its value are one tuple.  Storing
+		// them as two atomics let a reader pair the new event with the old value,
+		// which can report a fence reached before the composition has finished.  A
+		// seqlock keeps the pair consistent: the odd sequence marks a write in
+		// progress and the reader retries on a changed sequence.
+		struct external_fence
+		{
+			MTL::SharedEvent* event = nullptr;
+			u64 value = 0;
+		};
+
+		external_fence load_external_fence() const;
+		void store_external_fence(MTL::SharedEvent* event, u64 value);
+
+		std::atomic<u32> m_external_holds{0};
+		std::atomic<u32> m_external_sequence{0};
+		MTL::SharedEvent* m_external_event = nullptr;
+		u64 m_external_value = 0;
+
+		// C-23: ids are only unique within one manager.
+		std::atomic<u64> m_view_serial{0};
+
+		// The heap span of one allocation, so a release returns it to its pool.  The
+		// block index is the pool's own list entry, which outlives the allocation.
+		struct allocation_span
+		{
+			heap_pool* pool = nullptr;
+			u32 block = 0;
+			u64 offset = 0;
+			u64 size = 0;
+		};
+
+		void track(MTL::Allocation* allocation, heap_pool& pool, u32 block, u64 offset, u64 size);
+		// Return the span to its pool, drop the residency entry and release the
+		// object.  The one place a diagnostic or retired allocation leaves.
+		void retire(MTL::Allocation* allocation);
+		void check_residency(MTL::Heap* heap);
+
+		MTL::Device* m_device = nullptr;
+		MTL::Buffer* m_guest = nullptr;
+		bool m_supports_bc = true;
+		residency_manager m_residency;
+		heap_pool m_shared;
+		heap_pool m_private;
+		// One import per guest page that carries a label write (label_buffer).
+		struct label_page
+		{
+			u32 base = 0;
+			MTL::Buffer* buffer = nullptr;
+		};
+		std::vector<label_page> m_label_pages;
+
+		// R1-window: a guest range that was mapped after the window import, and the
+		// no-copy import that now backs it.  Created lazily on the RSX thread because
+		// the mapping notification runs on a guest thread and the residency set is
+		// RSX-thread state.
+		struct guest_block
+		{
+			u32 base = 0;
+			u32 size = 0;
+			MTL::Buffer* buffer = nullptr;
+			// L-29: the use stamp for the LRU eviction when the import cap is
+			// reached.  Insertion order is not use order: a long-lived mesh block
+			// can be read every frame while a one-shot block inserted later is
+			// already dead.
+			u64 last_used = 0;
+		};
+		std::mutex m_mapping_lock;
+		std::vector<std::pair<u32, u32>> m_pending_mappings;
+		std::vector<guest_block> m_guest_blocks;
+		// Page (4 KB) -> index into m_guest_blocks.  Resolution runs for every
+		// DMA buffer and every label write, and a linear scan of up to 1024
+		// imports is not a lookup.  The vector keeps ownership and the LRU
+		// stamps; this index only accelerates the common case.
+		std::unordered_map<u32, u32> m_guest_pages;
+		u64 m_guest_use_clock = 0;
+		void process_pending_mappings();
+		void rebuild_guest_pages();
+		void index_guest_block(u32 index);
+		// The import covering `address` for `length` bytes, or null.  Updates the
+		// block's LRU stamp on a hit.
+		guest_block* find_guest_block(u32 address, u64 length);
+		// (length, options) -> heapBufferSizeAndAlign, which is a driver call on the
+		// allocation path but depends only on these two values.
+		std::map<std::pair<u64, u64>, MTL::SizeAndAlign> m_buffer_size_align;
+		std::unordered_map<MTL::Allocation*, allocation_span> m_spans;
+
+		// R2: the commit-value queue.  Each entry names the completion value the
+		// object was last visible to, and, when it crosses queues, the second
+		// event/value that must also be reached.
+		struct pending_release
+		{
+			u64 value = 0;
+			MTL::Allocation* allocation = nullptr;
+			MTL::SharedEvent* event = nullptr;
+			u64 event_value = 0;
+			bool external = false;
+		};
+		std::vector<pending_release> m_pending_releases;
+		u64 m_open_commit_value = 0;
+		// The RSX completion event and the last value observed on it.  The event is
+		// the live answer; the cached value lets the contract be tested without a
+		// device and keeps a release collectable after the recorder has gone.
+		MTL::SharedEvent* m_rsx_event = nullptr;
+		u64 m_rsx_signaled = 0;
+		// One monotonic serial per recorded frame.  Only the trim age reads it.
+		u64 m_frame_serial = 0;
+	};
+
+	// A private placement heap holds GPU-only resources; a shared one holds the
+	// resources the CPU writes.
+	MTL::ResourceOptions storage_options(MTL::StorageMode storage);
+}
+
+#endif // RSX_ENABLE_METAL4

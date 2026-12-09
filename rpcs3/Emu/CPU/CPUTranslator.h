@@ -3857,7 +3857,7 @@ public:
 			return result;
 		}
 #endif
-		
+
 		const auto immediate = (llvm_const_int<u8>{c});
 		const auto imm8 = immediate.eval(m_ir);
 
@@ -3873,7 +3873,7 @@ public:
 		const auto data0 = a.eval(m_ir);
 		const auto data1 = b.eval(m_ir);
 		const auto data2 = c.eval(m_ir);
-		
+
 #ifdef ARCH_X64
 		const auto [a_is_const, a_data] = get_const_vector(data0, -1);
 		const auto [b_is_const, b_data] = get_const_vector(data1, -1);
@@ -4266,7 +4266,7 @@ template <typename T1, typename T2, typename T3>
 		const auto data0 = a.eval(m_ir);
 		const auto data1 = b.eval(m_ir);
 		const auto data2 = c.eval(m_ir);
-		
+
 #ifdef ARCH_X64
 		const auto [a_is_const, a_data] = get_const_vector(data0, -1);
 		const auto [b_is_const, b_data] = get_const_vector(data1, -1);
@@ -4279,7 +4279,7 @@ template <typename T1, typename T2, typename T3>
 			return result;
 		}
 #endif
-		
+
 		const auto immediate = (llvm_const_int<u32>{d});
 		const auto imm32 = immediate.eval(m_ir);
 		const auto immediate2 = (llvm_const_int<u8>{e});
@@ -4376,7 +4376,7 @@ template <typename T1, typename T2, typename T3>
 	{
 		return llvm::KnownBits::makeConstant(llvm::APInt(sizeof(T) * 8, u64(value)));
 	}
-	
+
 	template <unsigned depth = llvm::MaxAnalysisRecursionDepth, typename T>
 	llvm::KnownFPClass get_known_fp_class(T a, llvm::FPClassTest interested_classes)
 	{

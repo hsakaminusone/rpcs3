@@ -194,7 +194,7 @@ bool lv2_config_service_listener::notify(const shared_ptr<lv2_config_service>& s
 			return false;
 		}
 	}
-	
+
 	return true;
 }
 

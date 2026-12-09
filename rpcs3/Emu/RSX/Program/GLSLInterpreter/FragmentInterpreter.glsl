@@ -1,8 +1,14 @@
 R"(
 layout(location=0) out vec4 ocol0;
+#ifndef MTL_NO_OCOL1
 layout(location=1) out vec4 ocol1;
+#endif
+#ifndef MTL_NO_OCOL2
 layout(location=2) out vec4 ocol2;
+#endif
+#ifndef MTL_NO_OCOL3
 layout(location=3) out vec4 ocol3;
+#endif
 
 layout(location=0) in vec4 in_regs[16];
 
@@ -113,6 +119,54 @@ vec4 fogc;         // Fog coordinate register FOGC
 
 const vec4 vr_zero = vec4(0.);
 const vec4 vr_one = vec4(1.);
+
+#ifdef _METAL_INTERPRETER
+// RSX texture_control_bits::ALPHAKILL (color_utils.hpp).  A fetch whose sampled
+// alpha is zero kills the fragment.  Metal executes a discarded fragment's
+// stores, so the fetch records the kill and main discards at the end (C18).
+// N21: this is Metal-only; the other backends' interpreters keep their
+// upstream behaviour.
+#define RSX_ALPHAKILL_BIT 4
+// RSX texture_control_bits::RENORMALIZE.  Apple silicon does not do the PS3's
+// 8-bit renormalization, so the control word asks the shader for it.  This is
+// the one conversion that is a single ALU step, and the only one the
+// interpreter accepts (MTLShaderInterpreter.cpp).
+#define RSX_RENORMALIZE_BIT 5
+bool interpreter_alpha_kill = false;
+#endif
+
+#ifdef _METAL_INTERPRETER
+// Metal has no custom sampler border colour, so a non-preset border travels in
+// the clamp fields and is returned by the shader when the coordinate leaves the
+// unit square (N19).  The bits are the compiled path's T11 bits.
+#define RSX_BORDER_S_BIT 29
+#define RSX_BORDER_T_BIT 30
+#define RSX_BORDER_R_BIT 31
+
+vec4 _interpreter_border_color(const in sampler_info params)
+{
+	return vec4(params.clamp_min_x, params.clamp_min_y, params.clamp_max_x, params.clamp_max_y);
+}
+
+bool _interpreter_border_test(const in sampler_info params, const in int bit, const in float coord)
+{
+	return TEST_BIT(params.flags, bit) && (coord < 0.0 || coord > 1.0);
+}
+
+vec4 _interpreter_border(const in sampler_info params, const in vec4 coord, const in int dims, const in vec4 texel)
+{
+	bool outside = _interpreter_border_test(params, RSX_BORDER_S_BIT, coord.x);
+	if (dims > 1)
+	{
+		outside = outside || _interpreter_border_test(params, RSX_BORDER_T_BIT, coord.y);
+	}
+	if (dims > 2)
+	{
+		outside = outside || _interpreter_border_test(params, RSX_BORDER_R_BIT, coord.z);
+	}
+	return outside ? _interpreter_border_color(params) : texel;
+}
+#endif
 
 bool shader_attribute(const in uint mask)
 {
@@ -233,9 +287,13 @@ vec4 read_src(const in int index)
 	case RSX_FP_REGISTER_TYPE_CONSTANT:
 	{
 		inst_length = 2;
-		uvr0 =
-			((fp_instructions[ip + 1] << 8) & uvec4(0xFF00FF00)) |
-			((fp_instructions[ip + 1] >> 8) & uvec4(0x00FF00FF));
+		// ST-2: the literal lives at ip+1.  At the end of the block that index is
+		// out of bounds, so a malformed program reads zero instead of the next
+		// allocation.
+		uvr0 = (uint(ip) + 1u < instruction_count)
+			? (((fp_instructions[ip + 1] << 8) & uvec4(0xFF00FF00)) |
+				((fp_instructions[ip + 1] >> 8) & uvec4(0x00FF00FF)))
+			: uvec4(0u);
 		vr0 = uintBitsToFloat(uvr0);
 		break;
 	}
@@ -246,7 +304,10 @@ vec4 read_src(const in int index)
 
 	if (GET_INST_BITS(2, 19 + index * 3, 3) == RSX_FP_PRECISION_SATURATE)
 	{
-		vr0 = clamp(select(vr0, vr_zero, isnan(vr0)), 0., 1.);
+		// C-25: fast/relaxed math may fold isnan(), so the NaN test is the raw
+		// exponent comparison.  Identical semantics for every backend.
+		const bvec4 nan = greaterThan(floatBitsToUint(vr0) & 0x7fffffffu, uvec4(0x7f800000u));
+		vr0 = clamp(select(vr0, vr_zero, nan), 0., 1.);
 	}
 
 	// abs
@@ -371,25 +432,69 @@ vec4 _texture(in vec4 coord, float bias)
 	ur1 = ur0 + ur0;
 	const uint type = GET_BITS(texture_control, int(ur1), 2);
 
+	vr0 = vr_zero;
 	switch (type)
 	{
+#ifndef MTL_NO_TEX1D
 	case RSX_SAMPLE_TEXTURE_1D:
 		coord.x = _texcoord_xform(coord.x, texture_parameters[ur0 + texture_base_index]);
 		vr0 = texture(SAMPLER1D(ur0), coord.x, bias);
 		break;
+#endif
+#ifndef MTL_NO_TEX2D
 	case RSX_SAMPLE_TEXTURE_2D:
 		coord.xy = _texcoord_xform(coord.xy, texture_parameters[ur0 + texture_base_index]);
 		vr0 = texture(SAMPLER2D(ur0), coord.xy, bias);
 		break;
+#endif
+#ifndef MTL_NO_TEXCUBE
 	case RSX_SAMPLE_TEXTURE_CUBE:
 		coord.xyz = _texcoord_xform(coord.xyz, texture_parameters[ur0 + texture_base_index]);
 		vr0 = texture(SAMPLERCUBE(ur0), coord.xyz, bias);
 		break;
+#endif
+#ifndef MTL_NO_TEX3D
 	case RSX_SAMPLE_TEXTURE_3D:
 		coord.xyz = _texcoord_xform(coord.xyz, texture_parameters[ur0 + texture_base_index]);
 		vr0 = texture(SAMPLER3D(ur0), coord.xyz, bias);
 		break;
+#endif
+	default:
+		vr0 = vr_zero;
+		break;
 	}
+
+#ifdef _METAL_INTERPRETER
+	switch (type)
+	{
+	case RSX_SAMPLE_TEXTURE_1D:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 1, vr0);
+		break;
+	case RSX_SAMPLE_TEXTURE_2D:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 2, vr0);
+		break;
+	default:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 3, vr0);
+		break;
+	}
+#endif
+
+#ifdef _METAL_INTERPRETER
+	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_ALPHAKILL_BIT) &&
+		vr0.a < 0.000001)
+	{
+		interpreter_alpha_kill = true;
+	}
+#endif
+
+#ifdef _METAL_INTERPRETER
+	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_RENORMALIZE_BIT))
+	{
+		// Renormalize to the PS3's 8-bit readout accuracy.  This runs before
+		// the instruction's normal-expand, as the compiled path does.
+		vr0 = floor(vr0 * 255.) / 255.;
+	}
+#endif
 
 	if (TEST_INST_BIT(0, 21))
 	{
@@ -410,25 +515,68 @@ vec4 _textureLod(in vec4 coord, float lod)
 	ur1 = ur0 + ur0;
 	const uint type = GET_BITS(texture_control, int(ur1), 2);
 
+	vr0 = vr_zero;
 	switch (type)
 	{
+#ifndef MTL_NO_TEX1D
 	case RSX_SAMPLE_TEXTURE_1D:
 		coord.x = _texcoord_xform(coord.x, texture_parameters[ur0 + texture_base_index]);
 		vr0 = textureLod(SAMPLER1D(ur0), coord.x, lod);
 		break;
+#endif
+#ifndef MTL_NO_TEX2D
 	case RSX_SAMPLE_TEXTURE_2D:
 		coord.xy = _texcoord_xform(coord.xy, texture_parameters[ur0 + texture_base_index]);
 		vr0 = textureLod(SAMPLER2D(ur0), coord.xy, lod);
 		break;
+#endif
+#ifndef MTL_NO_TEXCUBE
 	case RSX_SAMPLE_TEXTURE_CUBE:
 		coord.xyz = _texcoord_xform(coord.xyz, texture_parameters[ur0 + texture_base_index]);
 		vr0 = textureLod(SAMPLERCUBE(ur0), coord.xyz, lod);
 		break;
+#endif
+#ifndef MTL_NO_TEX3D
 	case RSX_SAMPLE_TEXTURE_3D:
 		coord.xyz = _texcoord_xform(coord.xyz, texture_parameters[ur0 + texture_base_index]);
 		vr0 = textureLod(SAMPLER3D(ur0), coord.xyz, lod);
 		break;
+#endif
+	default:
+		vr0 = vr_zero;
+		break;
 	}
+
+#ifdef _METAL_INTERPRETER
+	switch (type)
+	{
+	case RSX_SAMPLE_TEXTURE_1D:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 1, vr0);
+		break;
+	case RSX_SAMPLE_TEXTURE_2D:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 2, vr0);
+		break;
+	default:
+		vr0 = _interpreter_border(texture_parameters[ur0 + texture_base_index], coord, 3, vr0);
+		break;
+	}
+#endif
+
+#ifdef _METAL_INTERPRETER
+	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_ALPHAKILL_BIT) &&
+		vr0.a < 0.000001)
+	{
+		interpreter_alpha_kill = true;
+	}
+#endif
+
+#ifdef _METAL_INTERPRETER
+	if (TEST_BIT(texture_parameters[ur0 + texture_base_index].flags, RSX_RENORMALIZE_BIT))
+	{
+		// Renormalize to the PS3's 8-bit readout accuracy.
+		vr0 = floor(vr0 * 255.) / 255.;
+	}
+#endif
 
 	if (TEST_INST_BIT(0, 21))
 	{
@@ -577,10 +725,37 @@ void main()
 	}
 #endif
 
+	// ST-2: an instruction-count guard alone does not bound a program.  A loop in
+	// the guest ucode can revisit the same addresses forever, and a jump can land
+	// one past the measured block.  Cap both, and discard once after the loop so
+	// a discarded fragment never writes its outputs first (the stipple path does
+	// the same).  4096 is eight passes over the 512-instruction block: long enough
+	// for a legitimate 255-iteration loop with a small body, short enough to fit
+	// the per-draw watchdog.
+#ifndef MTL_INTERPRETER_MAX_STEPS
+#define MTL_INTERPRETER_MAX_STEPS 4096u
+#endif
+
+	uint instruction_guard = 0u;
+	bool instruction_aborted = false;
+
 	while (!inst.end)
 	{
 		ip += inst_length;
 		inst_length = 1;
+
+		// The block holds the instruction count measured when the program was
+		// prefetched.  A guest that rewrites the ucode after that measurement can
+		// leave the copy without an END bit, control flow can also jump outside the
+		// block, and a guest loop can revisit the same instructions forever.  Bound
+		// the address and the iteration count, and defer the discard until after the
+		// loop.  A final instruction at index count-1 is still valid; only the
+		// literal read at ip+1 is guarded, in read_src.
+		if (uint(ip) >= instruction_count || ++instruction_guard > MTL_INTERPRETER_MAX_STEPS)
+		{
+			instruction_aborted = true;
+			break;
+		}
 
 #ifdef WITH_FLOW_CTRL
 		if (ip == test_addr)
@@ -654,6 +829,7 @@ void main()
 					if (ur0 > 0u)
 					{
 						counter = int(ur0) - 1;   // Remaining iterations after the first pass
+
 						loop_start_addr = ip + 1;
 						loop_end_addr = int(inst.words.w >> 2);
 						continue;
@@ -859,16 +1035,54 @@ void main()
 		write_dst(vrr);
 	}
 
+	// ST-2: a bounded exit (address past the block or the step budget) discards
+	// here, after the loop, so the guarded iteration did not already write an
+	// output.  `return` is the only exit and the discard is not inside the loop.
+	if (instruction_aborted)
+	{
+		discard;
+		return;
+	}
+
 #ifdef WITH_HALF_OUTPUT_REGISTER
 		ocol0 = regs16[0];
+#ifndef MTL_NO_OCOL1
 		ocol1 = regs16[4];
+#endif
+#ifndef MTL_NO_OCOL2
 		ocol2 = regs16[6];
+#endif
+#ifndef MTL_NO_OCOL3
 		ocol3 = regs16[8];
+#endif
 #else
 		ocol0 = regs32[0];
+#ifndef MTL_NO_OCOL1
 		ocol1 = regs32[2];
+#endif
+#ifndef MTL_NO_OCOL2
 		ocol2 = regs32[3];
+#endif
+#ifndef MTL_NO_OCOL3
 		ocol3 = regs32[4];
+#endif
+#endif
+
+#ifdef MTL_DEPTH_COMPARE
+	{
+		// Mirror of the compiled ROP epilogue's emulated depth compare (the depth
+		// surface is stored in a colour buffer, so the hardware cannot compare
+		// against it).  Keep the stored depth when the fragment's window depth
+		// agrees with it within one step of the surface format; otherwise this
+		// fragment's own depth is the one the hardware would keep.
+		const float mtl_depth_compare_stored = texelFetch(frag_depth, ivec2(gl_FragCoord.xy), 0).r;
+		const float mtl_depth_compare_source = gl_FragCoord.z;
+		const float mtl_depth_compare_scale = _test_bit(rop_control, FRAG_DEPTH_24_BIT)
+			? float(0xffffffu) : float(0xffffu);
+
+		gl_FragDepth = (abs(mtl_depth_compare_source - mtl_depth_compare_stored) <
+			(1.f / mtl_depth_compare_scale)) ? mtl_depth_compare_stored : mtl_depth_compare_source;
+	}
 #endif
 
 #ifdef WITH_DEPTH_EXPORT
@@ -898,9 +1112,49 @@ void main()
 #ifdef _ENABLE_ROP_CHANNEL_REMAPPING
 	const uint ROP_remap = get_ROP_channel_remap();
 	ocol0 = remap_ROP_output(ocol0, ROP_remap);
+#ifndef MTL_NO_OCOL1
 	ocol1 = remap_ROP_output(ocol1, ROP_remap);
+#endif
+#ifndef MTL_NO_OCOL2
 	ocol2 = remap_ROP_output(ocol2, ROP_remap);
+#endif
+#ifndef MTL_NO_OCOL3
 	ocol3 = remap_ROP_output(ocol3, ROP_remap);
+#endif
+#endif
+
+#ifdef MTL_RASTERISER_STATE
+	// Metal has no depth-bounds or sample-mask pipeline field, so the draw appends
+	// both beside the stipple pattern (MTLConstants.h).  Only the test this draw
+	// needs is emitted: a `discard` or a [[sample_mask]] write disables
+	// hidden-surface removal and early-Z on Apple's TBDR GPUs, so an interpreter
+	// draw with neither must not carry either.
+	{
+		uvec4 mtl_rasteriser_state = stipple_pattern[_fs_stipple_pattern_array_offset + MTL_RASTERISER_STATE_BLOCK];
+#ifdef MTL_DEPTH_BOUNDS
+		// M-12: compare the depth stored at this fragment's coordinates, not the
+		// fragment's own depth.  The draw copies the surface to the samplerless
+		// mirror this shader reads (frame.depth_input).
+		const float mtl_rasteriser_depth = texelFetch(frag_depth, ivec2(gl_FragCoord.xy), 0).r;
+		if (mtl_rasteriser_depth < uintBitsToFloat(mtl_rasteriser_state.x) ||
+			mtl_rasteriser_depth > uintBitsToFloat(mtl_rasteriser_state.y))
+		{
+			discard;
+		}
+#endif
+#ifdef MTL_SAMPLE_MASK
+		gl_SampleMask[0] = int(mtl_rasteriser_state.z);
+#endif
+	}
+#endif
+
+	// The alpha kill the texture fetch recorded, deferred so a discarded fragment
+	// does not write its outputs first (C18).
+#ifdef _METAL_INTERPRETER
+	if (interpreter_alpha_kill)
+	{
+		discard;
+	}
 #endif
 }
 

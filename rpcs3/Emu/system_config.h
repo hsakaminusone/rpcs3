@@ -181,6 +181,18 @@ struct cfg_root : cfg::node
 		cfg::_bool decr_memory_layout{ this, "DECR memory layout", false}; // Force enable increased allowed main memory range as DECR console
 		cfg::_bool host_label_synchronization{ this, "Allow Host GPU Labels", false };
 		cfg::_bool disable_msl_fast_math{ this, "Disable MSL Fast Math", false };
+		cfg::_bool metal_invariance{this, "Metal Invariance", true};
+		// Review §10.2.  The legacy Disable MSL Fast Math checkbox still forces
+		// Safe, so an existing configuration keeps its meaning (C1).
+		cfg::_enum<metal_math_mode> metal_math_mode{ this, "Metal Shader Math Mode", metal_math_mode::relaxed };
+		cfg::_bool metal_pipeline_archive{ this, "Metal Pipeline Archive", true };
+		// MR1's narrow form is the only form.  A-5 deletes the A/B switch: the
+		// producer side of every edge is named, so a missed narrow edge would be a
+		// bug the overlap set cannot express, not a mode worth shipping.
+		cfg::_bool metal_diagnostics{ this, "Metal Diagnostics Overlay", false, true };
+
+		cfg::uint<0, 65536> metal_memory_budget_mb{ this, "Metal GPU memory budget (MB)", 0, true };
+		cfg::_int<2, 3> metal_frames_in_flight{ this, "Metal Frames In Flight", 3 };
 		cfg::_bool disable_async_host_memory_manager{ this, "Disable Asynchronous Memory Manager", false, true };
 		cfg::_enum<output_scaling_mode> output_scaling{ this, "Output Scaling Mode", output_scaling_mode::bilinear, true };
 		cfg::_bool record_with_overlays{ this, "Record With Overlays", true, true };
@@ -194,6 +206,9 @@ struct cfg_root : cfg::node
 			node_vk(cfg::node* _this) : cfg::node(_this, "Vulkan") {}
 
 			cfg::string adapter{ this, "Adapter", "", true };
+#ifdef __APPLE__
+			cfg::_enum<vulkan_apple_driver> apple_driver{ this, "Vulkan Driver", vulkan_apple_driver::auto_ };
+#endif
 			cfg::_enum<vk_exclusive_fs_mode> exclusive_fullscreen_mode{ this, "Exclusive Fullscreen Mode", vk_exclusive_fs_mode::unspecified};
 			cfg::_bool asynchronous_texture_streaming{ this, "Asynchronous Texture Streaming", false };
 			cfg::_enum<vk_gpu_scheduler_mode> asynchronous_scheduler{ this, "Asynchronous Queue Scheduler", vk_gpu_scheduler_mode::safe };

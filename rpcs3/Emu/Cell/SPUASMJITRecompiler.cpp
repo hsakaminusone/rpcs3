@@ -1865,14 +1865,14 @@ void spu_recompiler::ROTH(spu_opcode_t op) //nf
 {
 	const XmmLink& va = XmmGet(op.ra, XmmType::Int);
 	const XmmLink& vb = XmmGet(op.rb, XmmType::Int);
-	
+
 	if (utils::has_avx512_icl())
 	{
 		c->vpshldvw(va, va, vb);
 		c->vmovdqa(SPU_OFF_128(gpr, op.rt), va);
 		return;
 	}
-	
+
 	if (utils::has_avx512())
 	{
 		const XmmLink& vt = XmmAlloc();
@@ -3668,7 +3668,7 @@ void spu_recompiler::FCMGT(spu_opcode_t op)
 	c->pxor(v1, v1);
 	c->cmpps(v0, va, 3 /* isNaN */);
 	c->cmpps(v1, vb, 3);
-	
+
 	c->movaps(vt, XmmConst(v128::from32p(0x7fffffff)));
 	c->andps(va, vt);
 	c->andps(vb, vt);

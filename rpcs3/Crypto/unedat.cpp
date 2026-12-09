@@ -858,7 +858,7 @@ bool EDATADecrypter::ReadHeader(bool verbose)
 			//
 		}
 		// Type 2: Use key from RAP file (RIF key). (also used for type 1 at the moment)
-		else 
+		else
 		{
 			const std::string rap_path = rpcs3::utils::get_rap_file_path(npdHeader.get_content_id());
 

@@ -26,4 +26,3 @@ namespace rsx::assembler
 		std::vector<Instruction> m_instructions;
 	};
 }
-

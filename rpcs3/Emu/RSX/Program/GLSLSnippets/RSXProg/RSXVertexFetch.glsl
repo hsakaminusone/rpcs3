@@ -69,7 +69,7 @@ vec4 sext(const in ivec4 bits)
 
 float sext(const in int bits)
 {
-	return (bits < 0x8000) ? float(bits) : float(bits - 65536); 
+	return (bits < 0x8000) ? float(bits) : float(bits - 65536);
 }
 
 vec4 fetch_attribute(const in attribute_desc desc, const in int vertex_id, usamplerBuffer input_stream)
@@ -138,7 +138,7 @@ vec4 fetch_attribute(const in attribute_desc desc, const in int vertex_id, usamp
 		ret.w = scale.x;
 	}
 
-	return ret / scale; 
+	return ret / scale;
 }
 
 attribute_desc fetch_desc(const in int location)
@@ -199,7 +199,7 @@ vec4 read_location(const in int location)
 	}
 	else
 	{
-		vertex_id = (_gl_VertexID - int(vertex_base_index)) / int(desc.frequency); 
+		vertex_id = (_gl_VertexID - int(vertex_base_index)) / int(desc.frequency);
 	}
 
 	if (desc.is_volatile)

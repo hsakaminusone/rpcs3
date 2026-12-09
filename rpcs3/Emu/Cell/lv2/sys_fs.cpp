@@ -220,7 +220,7 @@ bool has_non_directory_components(std::string_view path, bool ends_with_delim_do
 
 		edited_path = edited_path.substr(0, edited_path.find_last_not_of(fs::delim) + 1);
 
-		const auto elem = edited_path.substr(edited_path.find_last_of(fs::delim) + 1); 
+		const auto elem = edited_path.substr(edited_path.find_last_of(fs::delim) + 1);
 
 		if (elem == "." || elem == "..")
 		{

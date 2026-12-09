@@ -971,7 +971,11 @@ std::string FragmentProgramDecompiler::BuildCode()
 			precision_func +=
 			"$half4 precision_clamp(const in $half4 x, const in float _min, const in float _max)\n"
 			"{\n"
-			"	const bvec4 flush = not(greaterThan(abs(x), $half4(0.)));\n"  // Only ever true for NaNs and +-0. f16 denorms kept
+			"	// C-25: `not(greaterThan(abs(x), 0))` is a NaN comparison, which relaxed\n"
+			"	// math may fold.  The widened bits make the test exact.  An f16 denormal\n"
+			"	// widens to an f32 normal, so its exponent is non-zero and it is kept.\n"
+			"	const uvec4 m = floatBitsToUint($float4(x)) & 0x7fffffffu;\n"
+			"	const bvec4 flush = equal(m & 0x7f800000u, uvec4(0u)) | greaterThan(m, uvec4(0x7f800000u));\n"  // +-0 and NaNs; denorms kept
 			"	const $half4 v = _select(x, $half4(0.), flush);\n"            // Flush NaNs and -0 to +0
 			"	return clamp(v, $half_t(_min), $half_t(_max));\n"
 			"}\n\n";
@@ -1021,11 +1025,17 @@ std::string FragmentProgramDecompiler::BuildCode()
 		"vec4 _builtin_f16_sw_quantize(const in vec4 val)\n"
 		"{\n"
 		"	const uvec4 raw = floatBitsToUint(val);\n"
+		"	const uvec4 mag = raw & 0x7fffffffu;\n"
 		"	const vec4 normal = uintBitsToFloat(raw & 0xffffe000u);\n"
 		"	const vec4 truncated = trunc(normal * 16777216.) * (1. / 16777216.);\n"        // Truncates mantissa to 10 bits
-		"	const vec4 inf4 = val * 1e35;\n"                                               // Signed inf+nan shorthand
-		"	const bvec4 ovf = greaterThanEqual(raw & 0x7fffffffu, uvec4(0x47800000u));\n"  // Combined INF+NaN check
-		"	return _select(truncated, inf4, ovf);\n"
+		"	// C-25: the overflow value is built from the sign and exponent bits\n"
+		"	// instead of `val * 1e35`.  Under relaxed math the compiler may fold a\n"
+		"	// multiply of a NaN, so the bit form is the only one that keeps the NaN\n"
+		"	// and the signed infinity.\n"
+		"	const vec4 inf4 = uintBitsToFloat((raw & 0x80000000u) | 0x7f800000u);\n"
+		"	const vec4 sat4 = _select(inf4, val, greaterThan(mag, uvec4(0x7f800000u)));\n"
+		"	const bvec4 ovf = greaterThanEqual(mag, uvec4(0x47800000u));\n"  // Combined INF+NaN check
+		"	return _select(truncated, sat4, ovf);\n"
 		"}\n\n";
 	}
 	else
@@ -1044,10 +1054,14 @@ std::string FragmentProgramDecompiler::BuildCode()
 		"vec4 _builtin_f16_32_clamp(const in vec4 val)\n"
 		"{\n"
 		"	const uvec4 raw = floatBitsToUint(val);\n"
+		"	const uvec4 mag = raw & 0x7fffffffu;\n"
 		"	const vec4 flushed = _select(val, vec4(0.), equal(raw & 0x7f800000u, uvec4(0u)));\n" // Denormals are zero for F16_32 clamping
-		"	const bvec4 ovf = greaterThanEqual(abs(val), vec4(65536.));\n"
-		"	const vec4 inf4 = val * 1e35;\n"
-		"	return _select(flushed, inf4, ovf);\n"
+		"	// C-25: the infinity is built from the sign and exponent bits, and the\n"
+		"	// NaN test reads the raw exponent, so relaxed math cannot fold either.\n"
+		"	const vec4 inf4 = uintBitsToFloat((raw & 0x80000000u) | 0x7f800000u);\n"
+		"	const vec4 sat4 = _select(inf4, val, greaterThan(mag, uvec4(0x7f800000u)));\n"
+		"	const bvec4 ovf = greaterThanEqual(mag, uvec4(0x47800000u));\n"
+		"	return _select(flushed, sat4, ovf);\n"
 		"}\n\n";
 	}
 

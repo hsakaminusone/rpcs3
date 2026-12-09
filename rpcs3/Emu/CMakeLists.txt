@@ -49,6 +49,13 @@ if(HAS_MEMORY_BREAKPOINTS)
     target_compile_definitions(rpcs3_emu PRIVATE RPCS3_HAS_MEMORY_BREAKPOINTS)
 endif()
 
+# M-17: a clean A/B build turns the Metal 4 diagnostics off in one place.  The
+# instrumentation header maps this option onto its umbrella switch, which then
+# forces both families off.
+if(NOT RPCS3_METAL_DIAGNOSTICS)
+    target_compile_definitions(rpcs3_emu PRIVATE RPCS3_METAL_DIAGNOSTICS=0)
+endif()
+
 # For stdafx.h
 target_include_directories(rpcs3_emu
     PUBLIC
@@ -706,6 +713,60 @@ if(TARGET 3rdparty_openxr)
     )
 endif()
 
+if(TARGET 3rdparty_metal)
+    target_sources(rpcs3_emu PRIVATE
+        RSX/MTL/MTLDevice.cpp
+        RSX/MTL/MTLResourceManager.cpp
+        RSX/MTL/MTLCommandRecorder.cpp
+        RSX/MTL/MTLBarrier.cpp
+        RSX/MTL/MTLFormats.cpp
+        RSX/MTL/MTLPassScheduler.cpp
+        RSX/MTL/MTLPassGraph.cpp
+        RSX/MTL/MTLPipeline.cpp
+        RSX/MTL/MTLSurface.cpp
+        RSX/MTL/MTLSurfaceCache.cpp
+        RSX/MTL/MTLSurfaceState.cpp
+        RSX/MTL/MTLDepthStencil.cpp
+        RSX/MTL/MTLRasterState.cpp
+        RSX/MTL/MTLSamplerState.cpp
+        RSX/MTL/MTLBlendState.cpp
+        RSX/MTL/MTLDrawState.cpp
+        RSX/MTL/MTLEncoderState.cpp
+        RSX/MTL/MTLArgumentBinds.cpp
+        RSX/MTL/MTLConstants.cpp
+        RSX/MTL/MTLHandles.cpp
+        RSX/MTL/MTLTextureCache.cpp
+        RSX/MTL/MTLGSRender.cpp
+        RSX/MTL/MTLDrawPrepare.cpp
+        RSX/MTL/MTLDrawEmit.cpp
+        RSX/MTL/MTLPresentFrame.cpp
+        RSX/MTL/MTLSync.cpp
+        RSX/MTL/MTLShader.cpp
+        RSX/MTL/MTLProgramPipeline.cpp
+        RSX/MTL/MTLVertexProgram.cpp
+        RSX/MTL/MTLFragmentProgram.cpp
+        RSX/MTL/MTLShaderInterpreter.cpp
+        RSX/MTL/MTLFramebuffer.cpp
+        RSX/MTL/MTLFill.cpp
+        RSX/MTL/MTLBlit.cpp
+        RSX/MTL/MTLPresenter.cpp
+        RSX/MTL/MTLPresent.cpp
+        RSX/MTL/MTLUpscaler.cpp
+        RSX/MTL/MTLStats.cpp
+        RSX/MTL/MTLOverlays.cpp
+        RSX/MTL/MTLZCULL.cpp
+        RSX/MTL/MTLMetalLayer.mm
+    )
+
+    # SPIRV-Cross reports an unsupported or malformed module by throwing, and the
+    # project builds without exceptions (ConfigureCompiler.cmake:33).  This one
+    # file is the exception, so the throw becomes a failed pipeline instead of a
+    # process abort (REALISATION.md, "The remaining risk").  A source property is
+    # appended after the directory options, so it wins.  The Metal block is
+    # Apple-only, so no non-clang host reaches this.
+    set_source_files_properties(RSX/MTL/MTLShader.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
+endif()
+
 if(NOT WIN32)
     set(THREADS_PREFER_PTHREAD_FLAG ON)
 endif()
@@ -721,6 +782,8 @@ target_link_libraries(rpcs3_emu
         3rdparty::stblib
         3rdparty::vulkan
         3rdparty::openxr
+        3rdparty::metal
+        3rdparty::spirv_cross
         3rdparty::glew
         3rdparty::libusb
         3rdparty::hidapi

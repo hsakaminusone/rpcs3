@@ -194,7 +194,7 @@ CellError lv2_event_queue::send(lv2_event event, bool* notified_thread, lv2_even
 		if (port && ppu.prio.load().prio < ensure(cpu_thread::get_current<ppu_thread>())->prio.load().prio)
 		{
 			// Block event port disconnection for the time being of sending events
-			// PPU -> lower prio PPU is the only case that can cause thread blocking 
+			// PPU -> lower prio PPU is the only case that can cause thread blocking
 			port->is_busy++;
 			ensure(notified_thread);
 			*notified_thread = true;
@@ -283,7 +283,7 @@ error_code sys_event_queue_destroy(ppu_thread& ppu, u32 equeue_id, s32 mode)
 		return CELL_EINVAL;
 	}
 
-	struct notify_spus_t 
+	struct notify_spus_t
 	{
 		std::array<shared_ptr<named_thread<spu_thread>>, 8> spus;
 

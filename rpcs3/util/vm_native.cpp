@@ -1,6 +1,10 @@
 #include "stdafx.h"
 #include "util/vm.hpp"
 #include "util/asm.hpp"
+
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+#include "Utilities/JIT.h"
+#endif
 #ifdef _WIN32
 #include "Utilities/File.h"
 #include "util/dyn_lib.hpp"
@@ -349,13 +353,14 @@ namespace utils
 		}
 #endif
 
-		pthread_jit_write_protect_np(false);
+		// CPU-7: the reset runs inside a code-writing scope, so it must not close
+		// the window the caller opened.  The guard nests: it toggles only when
+		// this is the outermost scope, and restores execute mode on exit.
+		jit_write_guard write_guard;
 
 		ensure(::mprotect(ptr_aligned, size_aligned, PROT_READ | PROT_WRITE) != -1);
 		std::memset(ptr_aligned, 0, size_aligned);
 		ensure(::mprotect(ptr_aligned, size_aligned, PROT_NONE) != -1);
-
-		pthread_jit_write_protect_np(true);
 	}
 #endif
 

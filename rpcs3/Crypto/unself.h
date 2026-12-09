@@ -509,7 +509,7 @@ private:
 					// Create a buffer separate from data_buf to uncompress.
 					ensure(data_buf.size() > data_buf_offset);
 					const std::vector<u8> zlib_buf(data_buf.cbegin() + data_buf_offset, data_buf.cend());
-		
+
 					// Use zlib uncompress on the new buffer.
 					// decomp_buf_length changes inside the call to uncompress
 					uLongf decomp_buf_length = ::narrow<uLongf>(filesz);
@@ -561,13 +561,13 @@ private:
 				WriteShdr(e, shdr);
 			}
 		}
-		
+
 		// Write program headers at e_phoff. Do it at last step so segment data can't overwrite them
 		// This is needed for ELFs that have relocated tables (e.g. ELFs patched with SPRXPatcher)
 		if (!phdrs.empty())
 		{
 			e.seek(ehdr.e_phoff);
-			
+
 			for (const PHdr& phdr : phdrs)
 			{
 				WritePhdr(e, phdr);

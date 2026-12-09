@@ -155,7 +155,7 @@ namespace aarch64
             return {};
         }
 
-        const cpu_entry_t* lowest_part_info = nullptr; 
+        const cpu_entry_t* lowest_part_info = nullptr;
         for (const auto& [midr, count] : core_layout)
         {
             const auto implementer_id = (midr >> 24) & 0xff;

@@ -203,7 +203,7 @@ std::unique_ptr<utils::serial> tar_object::get_file(const std::string& path, std
 bool tar_object::extract(const std::string& prefix_path, bool is_vfs)
 {
 	std::vector<std::vector<u8>> filedata_buffers;
-	
+
 	auto iter = m_map.begin();
 
 	auto get_next = [&](bool is_first)

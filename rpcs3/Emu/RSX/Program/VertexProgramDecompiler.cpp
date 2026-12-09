@@ -556,8 +556,20 @@ std::string VertexProgramDecompiler::Decompile()
 		}
 
 		AddCode(fmt::format("int jump_position = %u;", jump_position));
+		if (properties.bounded_branch_loop)
+		{
+			// ST-7: the guest can branch back to the same instruction forever, and
+			// garbage ucode can do the same.  Bound the loop and clip the vertex if
+			// it is exceeded: 544 instructions x 8, the same budget the interpreter
+			// uses.
+			AddCode("uint _vp_steps = 0u;");
+		}
 		AddCode("while (true)");
 		AddCode("{");
+		if (properties.bounded_branch_loop)
+		{
+			AddCode("if (++_vp_steps > 4352u) { gl_Position = vec4(0., 0., 2., 1.); return; }");
+		}
 		m_cur_instr->open_scopes++;
 
 		AddCode("if (jump_position <= 0)");

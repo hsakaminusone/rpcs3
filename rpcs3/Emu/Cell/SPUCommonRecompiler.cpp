@@ -853,8 +853,9 @@ void spu_cache::initialize(bool build_existing_cache)
 		return;
 	}
 
-	// SPU cache file (version + block size type)
-	const std::string filename = "spu-" + fmt::to_lower(g_cfg.core.spu_block_size.to_string()) + "-v1-tane.dat";
+	// SPU cache file (version + block size type).  CPU-6 changed the reservation
+	// slot layout the compiled code inlines, so the version moves with it.
+	const std::string filename = "spu-" + fmt::to_lower(g_cfg.core.spu_block_size.to_string()) + "-v2-tane.dat";
 	const std::string loc = ppu_cache + filename;
 	const std::string loc_debug = fs::get_cache_dir() + "DEBUG/" + filename;
 
@@ -2052,9 +2053,8 @@ spu_function_t spu_runtime::make_branch_patchpoint(u16 data) const
 
 	return reinterpret_cast<spu_function_t>(raw);
 #elif defined(ARCH_ARM64)
-#if defined(__APPLE__)
-	pthread_jit_write_protect_np(false);
-#endif
+	// CPU-7: one owner for the write window, and it nests under a caller's scope.
+	jit_write_guard _jit_guard;
 
 	u8* const patch_fn = ensure(jit_runtime::alloc(36, 16));
 	u8* raw = patch_fn;
@@ -2092,10 +2092,6 @@ spu_function_t spu_runtime::make_branch_patchpoint(u16 data) const
 
 	*raw++ = static_cast<u8>(data >> 8);
 	*raw++ = static_cast<u8>(data & 0xff);
-
-#if defined(__APPLE__)
-	pthread_jit_write_protect_np(true);
-#endif
 
 	// Flush all cache lines after potentially writing executable code
 	asm("ISB");
@@ -2157,13 +2153,11 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 
 		const u64 target = reinterpret_cast<u64>(spu_runtime::tr_all);
 		std::memcpy(bytes + 8, &target, 8);
-#if defined(__APPLE__)
-		pthread_jit_write_protect_np(false);
-#endif
-		atomic_storage<u128>::release(*reinterpret_cast<u128*>(rip), result);
-#if defined(__APPLE__)
-		pthread_jit_write_protect_np(true);
-#endif
+
+		{
+			jit_write_guard _jit_guard;
+			atomic_storage<u128>::release(*reinterpret_cast<u128*>(rip), result);
+		}
 
 		// Flush all cache lines after potentially writing executable code
 		asm("ISB");
@@ -2189,15 +2183,20 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 		return;
 	}
 
-#if defined(__APPLE__)
-	pthread_jit_write_protect_np(false);
-#endif
-	auto program = spu.jit->analyse(spu._ptr<u32>(0), spu.pc);
+	spu_function_t func = nullptr;
+
+	{
+		// CPU-7: the guard restores execute mode before the compiled function is
+		// entered, and nests under any outer code-writing scope.
+		jit_write_guard _jit_guard;
+
+		auto program = spu.jit->analyse(spu._ptr<u32>(0), spu.pc);
 #ifdef ARCH_ARM64
-	const auto func = compile_spu_llvm_with_retry(spu.jit, program);
+		func = compile_spu_llvm_with_retry(spu.jit, program);
 #else
-	const auto func = spu.jit->compile(std::move(program));
+		func = spu.jit->compile(std::move(program));
 #endif
+	}
 
 	if (!func)
 	{
@@ -2215,9 +2214,6 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 			spu_log.trace("Called from 0x%x", _info._u32[2] - 4);
 		}
 	}
-#if defined(__APPLE__)
-	pthread_jit_write_protect_np(true);
-#endif
 
 #if defined(ARCH_ARM64)
 	// Flush all cache lines after potentially writing executable code
@@ -2305,13 +2301,11 @@ void spu_recompiler_base::branch(spu_thread& spu, void*, u8* rip)
 
 	const u64 target = reinterpret_cast<u64>(func);
 	std::memcpy(bytes + 8, &target, 8);
-#if defined(__APPLE__)
-	pthread_jit_write_protect_np(false);
-#endif
-	atomic_storage<u128>::release(*reinterpret_cast<u128*>(rip), result);
-#if defined(__APPLE__)
-	pthread_jit_write_protect_np(true);
-#endif
+
+	{
+		jit_write_guard _jit_guard;
+		atomic_storage<u128>::release(*reinterpret_cast<u128*>(rip), result);
+	}
 
 	// Flush all cache lines after potentially writing executable code
 	asm("ISB");
@@ -3287,7 +3281,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 								break;
 							}
 						}
-						
+
 						if (is_good_conclusion)
 						{
 							jt_rel.clear();
@@ -5336,7 +5330,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 		}
 
 		const bool is_two_block_loop = targets_count == 1;
- 
+
 		invalid = invalid || !valid;
 		valid = false;
 
@@ -5544,8 +5538,8 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 				if (cause != 24)
 				{
-					atomic16->break_cause = cause; 
-					atomic16->break_pc = pos; 
+					atomic16->break_cause = cause;
+					atomic16->break_pc = pos;
 					return;
 				}
 
@@ -5709,7 +5703,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 				std::string block_dump;
 				this->dump(result, block_dump, previous.loop_pc, previous.loop_end + 1);
-	
+
 				spu_log.notice("SPU Block Dump:\n%s", block_dump);
 			}
 		};
@@ -6331,7 +6325,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			{
 				std::swap(ra, rc);
 			}
-							
+
 			for (u32 reg : {ra, rb, rc})
 			{
 				if (reg != s_reg_max)
@@ -6705,15 +6699,15 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 					pattern_ok1 = false;
 					break;
-				}	
 				}
-	
+				}
+
 				if (!pattern_ok1)
 				{
 					break_reduced_loop_pattern(9, reduced_loop->discard());
 					break;
 				}
-	
+
 				if (reg->modified >= 2)
 				{
 					switch (reg->mod2_type)
@@ -6783,7 +6777,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 					{
 						pattern_ok1 = false;
 						break;
-					}	
+					}
 					}
 				}
 
@@ -6959,7 +6953,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 							break;
 						}
 
-						reduced_loop->cond_val_incr_before_cond = cond_val_incr_before_cond; 
+						reduced_loop->cond_val_incr_before_cond = cond_val_incr_before_cond;
 
 						u64 cmp_mask = 0;
 						compare_direction cmp_direction{};
@@ -7063,7 +7057,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 							}
 
 							const auto cmp_optype = reg->reverse1_type() == spu_itype::XSBH ? reg->reverse2_type() : reg->reverse1_type();
-							
+
 							switch (cmp_optype)
 							{
 							case spu_itype::CEQ:
@@ -7332,13 +7326,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			// Do nothing
 			break;
 		}
-		
+
 		case spu_itype::MTSPR:
 		{
 			break_all_patterns(99);
 			break;
 		}
-	
+
 		case spu_itype::WRCH:
 		{
 			break_channel_pattern(56, rchcnt_loop->discard());
@@ -9009,6 +9003,13 @@ struct spu_llvm_worker
 
 	void operator()()
 	{
+		// CPU-1: the background compiler group is created at the interactive
+		// class like every other thread, but it competes with the PPU and SPU
+		// threads for the P-cores.  Compilation is latency-tolerant, so the
+		// worker drops a class for its whole life; the guard restores the
+		// creation class when the worker exits.
+		thread_ctrl::scoped_priority low_prio(-1);
+
 		// SPU LLVM Recompiler instance
 		std::unique_ptr<spu_recompiler_base> compiler;
 

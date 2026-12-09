@@ -957,7 +957,7 @@ error_code cellFontGetEffectSlant(vm::ptr<CellFont> font, vm::ptr<f32> slantPara
 error_code cellFontGetFontIdCode(vm::ptr<CellFont> font, u32 code, vm::ptr<u32> fontId, vm::ptr<u32> fontCode)
 {
 	cellFont.todo("cellFontGetFontIdCode(font=*0x%x, code=%d, fontId=*0x%x, fontCode=*0x%x)", font, code, fontId, fontCode);
-	
+
 	if (fontId)
 	{
 		*fontId = 0;
@@ -1226,7 +1226,7 @@ error_code cellFontGlyphSetupVertexesGlyph(vm::ptr<CellFontGlyph> glyph, f32 con
 error_code cellFontGetVerticalLayout(vm::ptr<CellFont> font, vm::ptr<CellFontVerticalLayout> layout)
 {
 	cellFont.todo("cellFontGetVerticalLayout(font=*0x%x, layout=*0x%x)", font, layout);
-	
+
 	if (!layout)
 	{
 		return CELL_FONT_ERROR_INVALID_PARAMETER;

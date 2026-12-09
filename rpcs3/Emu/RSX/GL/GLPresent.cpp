@@ -416,7 +416,7 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 				m_sshot_fbo.remove();
 			}
-			
+
 			std::vector<u8> sshot_frame(buffer_height * buffer_width * 4);
 			glGetError();
 

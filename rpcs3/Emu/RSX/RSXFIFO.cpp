@@ -148,7 +148,18 @@ namespace rsx
 					 }
 				}
 
-				m_cache_size = std::min<u32>((put | 0x7f) - m_cache_addr, u32{sizeof(m_cache)} - 1) + 1;
+				// C-35: `put` can sit behind the cache base after the ring wraps.
+				// The guest publishes the jump that closes the previous lap at
+				// `put`, so the bytes between the base and that jump are still
+				// valid even though the live PUT has moved to the next lap: the
+				// subtraction would wrap to nearly 4 GiB and read far past them.
+				// A wrapped PUT therefore bounds the span by the line the puller
+				// is about to read, and the command scan below trims it again at
+				// the jump; the next lap is reached through that jump.
+				const u32 span = put >= m_cache_addr
+					? (put | 0x7f) - m_cache_addr
+					: (addr | 0x7f) - m_cache_addr;
+				m_cache_size = std::min<u32>(span, u32{sizeof(m_cache)} - 1) + 1;
 
 				if (0x100000 - (m_cache_addr & 0xfffff) < m_cache_size)
 				{
@@ -163,7 +174,7 @@ namespace rsx
 				// Make mask of cache lines to fetch
 				u8 to_fetch = static_cast<u8>((1u << (m_cache_size / 128)) - 1);
 
-				if (addr < put && put < m_cache_addr + m_cache_size)
+				if (put >= m_cache_addr && addr < put && put < m_cache_addr + m_cache_size)
 				{
 					// Adjust to knownly-prepared FIFO buffer bounds
 					m_cache_size = put - m_cache_addr;

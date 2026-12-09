@@ -74,7 +74,7 @@ vec4 anaglyph_stereo_image()
 {
 	const vec4 left = texture(fs0, tc0);
 	const vec4 right = texture(fs1, tc0);
-	
+
 	return anaglyph(left, right);
 }
 

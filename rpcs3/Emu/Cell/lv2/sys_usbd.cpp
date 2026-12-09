@@ -1234,7 +1234,7 @@ error_code sys_usbd_get_device_list(ppu_thread& ppu, u32 handle, vm::ptr<UsbInte
 	{
 		if (index == i_tocopy)
 			break;
-		
+
 		device_list[index++] = device.first;
 	}
 

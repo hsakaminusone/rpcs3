@@ -11,6 +11,7 @@
 #include <list>
 #include <unordered_set>
 
+
 namespace rsx
 {
 	enum section_bounds
@@ -477,6 +478,10 @@ namespace rsx
 		atomic_t<u32> m_unreleased_texture_objects = { 0 }; //Number of invalidated objects not yet freed from memory
 		atomic_t<u64> m_texture_memory_in_use = { 0 };
 
+		// PF-8: the frame-end paths compare this to learn whether they destroyed or
+		// replaced anything a sampler could still be bound to.
+		u64 memory_in_use() const { return m_texture_memory_in_use.load(); }
+
 		// Constructor
 		ranged_storage(texture_cache_type *tex_cache) :
 			m_tex_cache(tex_cache)
@@ -551,7 +556,28 @@ namespace rsx
 			AUDIT(m_texture_memory_in_use == 0);
 		}
 
-		void purge_unreleased_sections()
+		// Return every locked section's pages to writable without any GPU work.
+		// The device-loss teardown uses this: the old renderer will never service
+		// a flush, so the guest must be able to write the pages the new renderer
+		// does not know about.  Unlocking also releases the surface the section
+		// held, which is the matching half of the lock the fault path took.
+		void unprotect_all()
+		{
+			for (block_type* block : m_in_use)
+			{
+				for (auto& section : *block)
+				{
+					if (section.is_locked())
+					{
+						section.unprotect();
+					}
+				}
+			}
+		}
+
+		// PF-8: return whether anything was destroyed, so the caller can leave the
+		// sampler registers valid when the frame released nothing.
+		bool purge_unreleased_sections()
 		{
 			std::vector<section_storage_type*> textures_to_remove;
 
@@ -578,6 +604,7 @@ namespace rsx
 			}
 
 			AUDIT(m_unreleased_texture_objects == 0);
+			return !textures_to_remove.empty();
 		}
 
 		bool purge_unlocked_sections()
@@ -613,8 +640,12 @@ namespace rsx
 			return !textures_to_remove.empty();
 		}
 
-		void trim_sections()
+		// PF-8: return whether the trim destroyed or replaced any resources, so a
+		// flip that changed nothing need not invalidate the sampler registers.
+		bool trim_sections()
 		{
+			const u64 before = m_texture_memory_in_use.load();
+
 			for (auto it = m_in_use.begin(); it != m_in_use.end(); it++)
 			{
 				auto* block = *it;
@@ -629,6 +660,8 @@ namespace rsx
 					}
 				}
 			}
+
+			return m_texture_memory_in_use.load() != before;
 		}
 
 
@@ -898,7 +931,10 @@ namespace rsx
 		buffered_section() = default;
 		~buffered_section() = default;
 
-		void reset(const address_range32& memory_range);
+		// M-16: `requires_page_aligned_protection` is the backend trait for a host
+		// page larger than the guest's 4 KB unit.  Only such a backend has to move
+		// a sub-page section to hash protection.
+		void reset(const address_range32& memory_range, bool requires_page_aligned_protection = false);
 
 	protected:
 		void invalidate_range();
@@ -1079,6 +1115,9 @@ namespace rsx
 
 		u64 sync_timestamp = 0;
 		bool synchronized = false;
+		// A transfer that found no guest bytes to read back still completes the
+		// synchronization, but there is nothing for flush() to copy.
+		bool flush_skipped = false;
 		bool flushed = false;
 		bool speculatively_flushed = false;
 
@@ -1131,7 +1170,7 @@ namespace rsx
 			destroy();
 
 			// Superclass
-			rsx::buffered_section::reset(memory_range);
+			rsx::buffered_section::reset(memory_range, traits::requires_page_aligned_protection);
 
 			// Reset member variables to the default
 			width = 0;
@@ -1148,6 +1187,7 @@ namespace rsx
 
 			sync_timestamp = 0ull;
 			synchronized = false;
+			flush_skipped = false;
 			flushed = false;
 			speculatively_flushed = false;
 
@@ -1338,6 +1378,8 @@ namespace rsx
 			if (context == rsx::texture_upload_context::framebuffer_storage)
 			{
 				const auto surface = derived()->get_render_target();
+
+
 				return surface->has_flushable_data();
 			}
 
@@ -1436,6 +1478,7 @@ namespace rsx
 			//Reset properties and protect again
 			flushed = false;
 			synchronized = false;
+			flush_skipped = false;
 			sync_timestamp = 0ull;
 
 			protect(prot);
@@ -1452,6 +1495,7 @@ namespace rsx
 			//Reset properties and protect again
 			flushed = false;
 			synchronized = false;
+			flush_skipped = false;
 			sync_timestamp = 0ull;
 
 			protect(prot, range);
@@ -1650,6 +1694,17 @@ namespace rsx
 				flush_exclusions.clear();
 				on_flush();
 			};
+
+			// copy_texture() completed the synchronization but the confirmed range
+			// did not intersect the read-back rectangle, so there are no bytes to
+			// copy (C12).  Retire the section normally; asserting here killed the
+			// RSX thread on the first such empty flush.
+			if (flush_skipped)
+			{
+				flush_skipped = false;
+				cleanup_flush();
+				return;
+			}
 
 			// If we are fully inside the flush exclusions regions, we just mark ourselves as flushed and return
 			// We apply the same skip if there is nothing new in the surface data

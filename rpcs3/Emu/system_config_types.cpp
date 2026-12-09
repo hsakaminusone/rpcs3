@@ -27,6 +27,7 @@ void fmt_class_string<video_renderer>::format(std::string& out, u64 arg)
 		case video_renderer::null: return "Null";
 		case video_renderer::opengl: return "OpenGL";
 		case video_renderer::vulkan: return "Vulkan";
+		case video_renderer::metal: return "Metal";
 		}
 
 		return unknown;
@@ -636,6 +637,22 @@ void fmt_class_string<vk_gpu_scheduler_mode>::format(std::string& out, u64 arg)
 }
 
 template <>
+void fmt_class_string<vulkan_apple_driver>::format(std::string& out, u64 arg)
+{
+	format_enum(out, arg, [](vulkan_apple_driver value)
+	{
+		switch (value)
+		{
+		case vulkan_apple_driver::auto_: return "Auto";
+		case vulkan_apple_driver::moltenvk: return "MoltenVK";
+		case vulkan_apple_driver::kosmickrisp: return "KosmicKrisp";
+		}
+
+		return unknown;
+	});
+}
+
+template <>
 void fmt_class_string<thread_scheduler_mode>::format(std::string& out, u64 arg)
 {
 	format_enum(out, arg, [](thread_scheduler_mode value)
@@ -799,6 +816,22 @@ void fmt_class_string<vsync_mode>::format(std::string& out, u64 arg)
 		case vsync_mode::off: return "Disabled";
 		case vsync_mode::adaptive: return "Adaptive";
 		case vsync_mode::full: return "Full";
+		}
+
+		return unknown;
+	});
+}
+
+template <>
+void fmt_class_string<metal_math_mode>::format(std::string& out, u64 arg)
+{
+	format_enum(out, arg, [](metal_math_mode value)
+	{
+		switch (value)
+		{
+		case metal_math_mode::relaxed: return "Relaxed";
+		case metal_math_mode::fast: return "Fast";
+		case metal_math_mode::safe: return "Safe";
 		}
 
 		return unknown;

@@ -3,8 +3,11 @@
 #include "ProgramStateCache512.h"
 #include "Emu/system_config.h"
 #include "Emu/RSX/Core/RSXDriverState.h"
+#include "Emu/RSX/RSXThread.h"
 #include "util/sysinfo.hpp"
 
+#include <bit>
+#include <cmath>
 #include <stack>
 
 #if defined(ARCH_X64)
@@ -24,6 +27,23 @@
 #endif
 
 using namespace program_hash_util;
+
+
+usz program_hash_util::ucode_fingerprint(const void* data, u32 length)
+{
+	// FNV-1a.  The seed and prime are the 64-bit constants; RPCS3 is 64-bit only,
+	// so `usz` carries the full value.
+	const u8* bytes = static_cast<const u8*>(data);
+	usz hash = 0xcbf29ce484222325ull;
+
+	for (u32 i = 0; i < length; ++i)
+	{
+		hash ^= bytes[i];
+		hash *= 0x100000001b3ull;
+	}
+
+	return hash;
+}
 
 
 usz vertex_program_utils::get_vertex_program_ucode_hash(const RSXVertexProgram &program)
@@ -336,6 +356,10 @@ vertex_program_utils::vertex_program_metadata vertex_program_utils::analyse_vert
 	}
 
 	result.referenced_inputs_mask |= 1u; // VPOS is always enabled, else no rendering can happen
+	// The metadata carries the hash once, at analysis time, so a consumer that
+	// needs it per draw never has to re-hash the ucode.
+	result.ucode_hash = get_vertex_program_ucode_hash(dst_prog);
+	result.ucode_fingerprint = ucode_fingerprint(dst_prog.data.data(), result.ucode_length);
 	return result;
 }
 
@@ -470,6 +494,9 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 			result.program_start_offset = index * 16;
 			result.program_ucode_length = 16;
 			result.is_nop_shader = true;
+			result.ucode_hash = get_fragment_program_ucode_hash(
+				static_cast<const u8*>(instBuffer) + result.program_start_offset,
+				result.program_ucode_length);
 			return result;
 		}
 
@@ -538,23 +565,28 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 	}
 
 	result.program_ucode_length = (index - (result.program_start_offset / 16)) * 16;
+	result.ucode_hash = get_fragment_program_ucode_hash(
+		static_cast<const u8*>(instBuffer) + result.program_start_offset,
+		result.program_ucode_length);
+	result.ucode_fingerprint = ucode_fingerprint(
+		static_cast<const u8*>(instBuffer) + result.program_start_offset,
+		result.program_ucode_length);
 	return result;
 }
 
-usz fragment_program_utils::get_fragment_program_ucode_hash(const RSXFragmentProgram& program)
+usz fragment_program_utils::get_fragment_program_ucode_hash(const void* instbuffer, u32 ucode_length)
 {
 #ifdef ARCH_X64
-	if (program.ucode_length >= 128 && utils::has_avx512_icl())
+	if (ucode_length >= 128 && utils::has_avx512_icl())
 	{
-		return get_fragment_program_ucode_hash_512(program);
+		return get_fragment_program_ucode_hash_512(instbuffer, ucode_length);
 	}
 #endif
 
 	// Checksum as hash with rotated data
-	const void* instbuffer = program.get_data();
 	usz acc0 = 0;
 	usz acc1 = 0;
-	for (int instIndex = 0; instIndex < static_cast<int>(program.ucode_length / 16); instIndex++)
+	for (int instIndex = 0; instIndex < static_cast<int>(ucode_length / 16); instIndex++)
 	{
 		const auto inst = v128::loadu(instbuffer, instIndex);
 		const usz tmp0 = std::rotr(inst._u64[0], instIndex * 2);
@@ -570,6 +602,11 @@ usz fragment_program_utils::get_fragment_program_ucode_hash(const RSXFragmentPro
 		}
 	}
 	return acc0 + acc1;
+}
+
+usz fragment_program_utils::get_fragment_program_ucode_hash(const RSXFragmentProgram& program)
+{
+	return get_fragment_program_ucode_hash(program.get_data(), program.ucode_length);
 }
 
 usz fragment_program_storage_hash::operator()(const RSXFragmentProgram& program) const
@@ -628,7 +665,7 @@ bool fragment_program_compare::operator()(const RSXFragmentProgram& binary1, con
 			instIndex++;
 		}
 	}
-	
+
 	return true;
 }
 
@@ -711,6 +748,7 @@ namespace rsx
 #else
 		write_fragment_constants_to_buffer_fallback(buffer, rsx_prog, offsets_cache, sanitize);
 #endif
+
 	}
 
 	void program_cache_hint_t::invalidate(u32 flags)

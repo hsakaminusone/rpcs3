@@ -52,12 +52,12 @@ FAudioBackend::~FAudioBackend()
 	{
 		// Unregister callbacks before stopping engine
 		FAudio_UnregisterForCallbacks(m_instance, this);
-		
+
 		FAudio_StopEngine(m_instance);
 		FAudio_Release(m_instance);
 		m_instance = nullptr;
 	}
-	
+
 	FAudio_.notice("FAudio backend destroyed successfully");
 }
 
@@ -134,7 +134,7 @@ void FAudioBackend::CloseUnlocked()
 	m_last_sample.fill(0);
 	m_data_buf.clear();
 	m_data_buf.shrink_to_fit(); // Free memory
-	
+
 	FAudio_.trace("FAudio voices and resources cleaned up");
 }
 
@@ -162,8 +162,8 @@ bool FAudioBackend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSiz
 		return false;
 	}
 
-	FAudio_.notice("Opening FAudio device: dev_id='%s', freq=%u, sample_size=%u, channels=%u", 
-		dev_id.empty() ? "default" : std::string(dev_id).c_str(), 
+	FAudio_.notice("Opening FAudio device: dev_id='%s', freq=%u, sample_size=%u, channels=%u",
+		dev_id.empty() ? "default" : std::string(dev_id).c_str(),
 		static_cast<u32>(freq), static_cast<u32>(sample_size), static_cast<u32>(ch_cnt));
 
 	std::lock_guard lock(m_cb_mutex);
@@ -171,7 +171,7 @@ bool FAudioBackend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSiz
 
 	const bool use_default_dev = dev_id.empty() || dev_id == audio_device_enumerator::DEFAULT_DEV_ID;
 	u64 devid = 0;
-	
+
 	if (!use_default_dev)
 	{
 		if (!try_to_uint64(&devid, dev_id, 0, UINT32_MAX))
@@ -181,7 +181,7 @@ bool FAudioBackend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSiz
 		}
 	}
 
-	const u32 master_res = FAudio_CreateMasteringVoice(m_instance, &m_master_voice, 
+	const u32 master_res = FAudio_CreateMasteringVoice(m_instance, &m_master_voice,
 		FAUDIO_DEFAULT_CHANNELS, FAUDIO_DEFAULT_SAMPLERATE, 0, static_cast<u32>(devid), nullptr);
 	if (master_res != 0)
 	{
@@ -219,8 +219,8 @@ bool FAudioBackend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSiz
 	waveformatex.wBitsPerSample = get_sample_size() * 8;
 	waveformatex.cbSize = 0;
 
-	FAudio_.trace("Wave format: %s, %u channels, %u Hz, %u bits per sample", 
-		get_convert_to_s16() ? "PCM" : "IEEE_FLOAT", 
+	FAudio_.trace("Wave format: %s, %u channels, %u Hz, %u bits per sample",
+		get_convert_to_s16() ? "PCM" : "IEEE_FLOAT",
 		waveformatex.nChannels, waveformatex.nSamplesPerSec, waveformatex.wBitsPerSample);
 
 	// Initialize voice callbacks
@@ -232,7 +232,7 @@ bool FAudioBackend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSiz
 	OnLoopEnd = nullptr;
 	OnVoiceError = nullptr;
 
-	const u32 source_res = FAudio_CreateSourceVoice(m_instance, &m_source_voice, &waveformatex, 
+	const u32 source_res = FAudio_CreateSourceVoice(m_instance, &m_source_voice, &waveformatex,
 		0, FAUDIO_DEFAULT_FREQ_RATIO, this, nullptr, nullptr);
 	if (source_res != 0)
 	{
@@ -260,8 +260,8 @@ bool FAudioBackend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSiz
 	m_data_buf.reserve(buffer_size + 1024); // Extra safety margin
 	m_data_buf.resize(buffer_size);
 
-	FAudio_.success("FAudio device opened successfully - %u Hz, %u channels, %u-bit %s", 
-		get_sampling_rate(), get_channels(), get_sample_size() * 8, 
+	FAudio_.success("FAudio device opened successfully - %u Hz, %u channels, %u-bit %s",
+		get_sampling_rate(), get_channels(), get_sample_size() * 8,
 		get_convert_to_s16() ? "PCM" : "float");
 
 	return true;
@@ -279,7 +279,7 @@ f64 FAudioBackend::GetCallbackFrameLen()
 
 	u32 samples_per_quantum = 0;
 	u32 frequency = 0;
-	
+
 	FAudio_GetProcessingQuantum(m_instance, &samples_per_quantum, &frequency);
 
 	if (frequency == 0 || samples_per_quantum == 0)
@@ -290,8 +290,8 @@ f64 FAudioBackend::GetCallbackFrameLen()
 
 	const f64 calculated_latency = static_cast<f64>(samples_per_quantum) / frequency;
 	const f64 final_latency = std::max(calculated_latency, fallback_10ms);
-	
-	FAudio_.trace("Calculated frame length: %.3f ms (quantum: %u samples @ %u Hz)", 
+
+	FAudio_.trace("Calculated frame length: %.3f ms (quantum: %u samples @ %u Hz)",
 		final_latency * 1000.0, samples_per_quantum, frequency);
 
 	return final_latency;
@@ -305,7 +305,7 @@ void FAudioBackend::OnVoiceProcessingPassStart_func(FAudioVoiceCallback *cb_obj,
 	}
 
 	FAudioBackend *faudio = static_cast<FAudioBackend *>(cb_obj);
-	
+
 	// Validate backend state
 	if (!faudio->m_source_voice || faudio->m_reset_req.observe())
 	{
@@ -329,7 +329,7 @@ void FAudioBackend::OnVoiceProcessingPassStart_func(FAudioVoiceCallback *cb_obj,
 	if (BytesRequired > faudio->m_data_buf.size())
 	{
 		// This should never happen with proper initialization, but let's be safe
-		FAudio_.error("FAudio internal buffer is too small (%u requested, %zu available). Report to developers!", 
+		FAudio_.error("FAudio internal buffer is too small (%u requested, %zu available). Report to developers!",
 			BytesRequired, faudio->m_data_buf.size());
 		return;
 	}
@@ -355,8 +355,8 @@ void FAudioBackend::OnVoiceProcessingPassStart_func(FAudioVoiceCallback *cb_obj,
 		const usz last_sample_offset = written - sample_size;
 		if (last_sample_offset + sample_size <= faudio->m_data_buf.size())
 		{
-			std::memcpy(faudio->m_last_sample.data(), 
-				faudio->m_data_buf.data() + last_sample_offset, 
+			std::memcpy(faudio->m_last_sample.data(),
+				faudio->m_data_buf.data() + last_sample_offset,
 				std::min(sample_size, static_cast<u32>(faudio->m_last_sample.size())));
 		}
 	}
@@ -399,7 +399,7 @@ void FAudioBackend::OnCriticalError_func(FAudioEngineCallback *cb_obj, u32 Error
 	}
 
 	FAudioBackend *faudio = static_cast<FAudioBackend *>(cb_obj);
-	
+
 	// Use try_lock to avoid potential deadlock in error conditions
 	std::unique_lock lock(faudio->m_state_cb_mutex, std::try_to_lock);
 	if (!lock.owns_lock())

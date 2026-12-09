@@ -134,7 +134,7 @@ bool uncompressed_serialization_file_handler::handle_file_op(utils::serial& ar, 
 	// Adjustment to prevent overflow
 	const usz subtrahend = ar.data.empty() ? 0 : 1;
 	const usz read_past_buffer = utils::sub_saturate<usz>(pos + (size - subtrahend), ar.data_offset + (ar.data.size() - subtrahend));
-	const usz read_limit = utils::sub_saturate<usz>(ar.m_max_data, ar.data_offset); 
+	const usz read_limit = utils::sub_saturate<usz>(ar.m_max_data, ar.data_offset);
 
 	if (read_past_buffer)
 	{
@@ -429,7 +429,7 @@ bool compressed_serialization_file_handler::handle_file_op(utils::serial& ar, us
 	// Adjustment to prevent overflow
 	const usz subtrahend = ar.data.empty() ? 0 : 1;
 	const usz read_past_buffer = utils::sub_saturate<usz>(pos + (size - subtrahend), ar.data_offset + (ar.data.size() - subtrahend));
-	const usz read_limit = utils::sub_saturate<usz>(ar.m_max_data, ar.data_offset); 
+	const usz read_limit = utils::sub_saturate<usz>(ar.m_max_data, ar.data_offset);
 
 	if (read_past_buffer)
 	{
@@ -991,7 +991,7 @@ bool compressed_zstd_serialization_file_handler::handle_file_op(utils::serial& a
 	// Adjustment to prevent overflow
 	const usz subtrahend = ar.data.empty() ? 0 : 1;
 	const usz read_past_buffer = utils::sub_saturate<usz>(pos + (size - subtrahend), ar.data_offset + (ar.data.size() - subtrahend));
-	const usz read_limit = utils::sub_saturate<usz>(ar.m_max_data, ar.data_offset); 
+	const usz read_limit = utils::sub_saturate<usz>(ar.m_max_data, ar.data_offset);
 
 	if (read_past_buffer)
 	{

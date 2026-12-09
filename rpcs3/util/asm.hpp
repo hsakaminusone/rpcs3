@@ -191,7 +191,7 @@ namespace utils
 	// with hardware timers that run around 3GHz.
 	// For instance, on the snapdragon 8 gen 2, the hardware timer runs at 19.2mhz.
 	// This means that a busy wait that would have taken nanoseconds on x86 will run for
-	// many microseconds on many arm machines. 
+	// many microseconds on many arm machines.
 #ifdef ARCH_ARM64
 
 	inline u64 arm_timer_scale = 1;
@@ -200,23 +200,33 @@ namespace utils
 	{
 		u64 freq = 0;
 		asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-		
+
 		// Try to scale hardware timer to match 3GHz
 		u64 timer_scale = freq / 30000000;
 		if (timer_scale)
 			arm_timer_scale = timer_scale;
 	}
 #endif
-		
+
 	inline void busy_wait(u64 cycles = 3000)
 	{
 #ifdef ARCH_ARM64
 		const u64 stop = get_tsc() + ((cycles / 100) * arm_timer_scale);
+
+		// CPU-4: WFE is the architectural wait hint; an ISB spin keeps the core
+		// awake and repeats a barrier that changes nothing.  The timer bound keeps
+		// the loop finite even if no event arrives, and the event stream wakes it
+		// periodically.
+		do
+		{
+			__asm__ volatile("wfe" ::: "memory");
+		}
+		while (get_tsc() < stop);
 #else
 		const u64 stop = get_tsc() + cycles;
-#endif
 		do pause();
 		while (get_tsc() < stop);
+#endif
 	}
 
 #ifdef ARCH_X64

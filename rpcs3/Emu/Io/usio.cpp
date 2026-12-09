@@ -462,7 +462,7 @@ void usb_device_usio::translate_input_tekken()
 				write_gun_data(static_cast<u16>(pad->m_sticks[is_ctrl_ls ? 0 : 2].m_value * USHRT_MAX / 0xff), static_cast<u16>(pad->m_sticks[is_ctrl_ls ? 1 : 3].m_value * USHRT_MAX / 0xff));
 			}
 		}
-		
+
 		const usz mouse_index = g_cfg.io.mouse == mouse_handler::basic ? 0 : player;
 		if (mouse_index < mouse_handler.GetMice().size())
 		{

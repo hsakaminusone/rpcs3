@@ -78,7 +78,7 @@ void initialize_common_data(SceNpCommerce2CommonData* common_data, u32 data_addr
 	* On the PS3, this struct stores pointers to areas within the opaque buffer holding the response.
 	* A real response is a TLV, and each member points to a nested tag within that TLV.
 	* commonData is then carried over functions, where its pointers are used for narrower TLV processing.
-	* 
+	*
 	* This impl stores pointers to binarised structs in the opaque buffer holding the response.
 	* Each member points to a narrower struct for tailored processing - emulating TLV tags.
 	* These are then statically-cast back for type-safety and clearer usage.
@@ -89,7 +89,7 @@ void initialize_common_data(SceNpCommerce2CommonData* common_data, u32 data_addr
 	* - Subsequent function calls lack a req/ctx ID, so an np_context cannot be used.
 	* - Indicator-flag bytes before each serialised struct is more verbose/raw.
 	* - TLVs lack type-safety and clarity
-	* 
+	*
 	* buf_head		= s_category_info		| s_product_info_normal | s_product_list
 	* data			= s_product_info_normal | s_product_info_thin
 	* data2			= s_rating_info
@@ -332,7 +332,7 @@ error_code sceNpCommerce2CreateSessionAbort(u32 ctx_id)
 
 	if (!nph.is_NP_Com2_init)
 		return SCE_NP_COMMERCE2_ERROR_NOT_INITIALIZED;
-	
+
 	const auto ctx = get_commerce2_context(ctx_id);
 	if (!ctx)
 		return SCE_NP_COMMERCE2_ERROR_CTX_NOT_FOUND;
@@ -600,7 +600,7 @@ error_code sceNpCommerce2GetGameProductInfoFromContentInfo(vm::cptr<SceNpCommerc
 	gameProductInfo->imageUrl.set(product_data.ptr(&commerce2::s_product_info_thin::image_url).addr());
 
 	// Set legal desc from category_contents
-	auto category_ptr = vm::static_ptr_cast<const commerce2::s_category_contents>(contentInfo->commonData.buf_head); 
+	auto category_ptr = vm::static_ptr_cast<const commerce2::s_category_contents>(contentInfo->commonData.buf_head);
 	gameProductInfo->legalDescription.set(category_ptr.ptr(&commerce2::s_category_contents::legal_desc).addr());
 
 	return CELL_OK;
@@ -708,7 +708,7 @@ error_code sceNpCommerce2GetGameProductInfo(vm::cptr<SceNpCommerce2GetProductInf
 
 	if (!result || !gameProductInfo)
 		return SCE_NP_COMMERCE2_ERROR_INVALID_ARGUMENT;
-	
+
 	std::memset(gameProductInfo.get_ptr(), 0, sizeof(SceNpCommerce2GameProductInfo));
 	std::memcpy(&gameProductInfo->commonData, &result->commonData, sizeof(SceNpCommerce2CommonData));
 

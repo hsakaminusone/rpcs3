@@ -327,7 +327,7 @@ namespace rpcs3::utils
 	{
 		return get_commerce_dir() + serial;
 	}
-	
+
 	static std::string escape_path_component(std::string_view component)
 	{
 		if (component == ".")

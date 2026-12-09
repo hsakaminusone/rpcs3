@@ -133,7 +133,10 @@ public:
 	struct
 	{
 		// Configuration properties (in)
-		// None
+		// ST-7: bound the generated branch loop so garbage ucode or a guest branch
+		// cycle cannot hang the GPU.  Off for the backends that keep upstream's
+		// unbounded form.
+		bool bounded_branch_loop = false;
 
 		// Decoded properties (out)
 		bool has_lit_op = false;

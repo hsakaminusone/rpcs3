@@ -1,0 +1,4090 @@
+#include "MTLCommandRecorder.h"
+#include "MTLDrawSubmission.h"
+#include "MTLComputeKernels.h"
+
+#ifdef RSX_ENABLE_METAL4
+
+#include "MTLFormats.h"
+#include "MTLBarrier.h"
+#include "MTLStats.h"
+#include "MTLDepthStencil.h"
+
+#include "Emu/Memory/vm.h"
+#include "Emu/RSX/Common/TextureUtils.h"
+#include "Emu/system_config.h"
+#include "Emu/RSX/Host/MM.h"
+#include "util/asm.hpp"
+#include "util/logs.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <mach/mach_time.h>
+#include <string>
+#include <thread>
+
+namespace mtl
+{
+	// The bound on the commit-feedback wait.  Vulkan bounds the same wait with
+	// FRAME_PRESENT_TIMEOUT, ten seconds (VKPresent.cpp:250).
+	static constexpr u32 recorder_feedback_timeout = 10;
+
+	// ST-5 A/B: the upload ring doubles under a heavy frame, and a 2x growth to
+	// the measured ~390 MB costs 16-64 ms of commit CPU when the new buffer is
+	// published.  A dev run can pre-size every slot's ring instead, which
+	// separates "growth is the stall" from the rest of the upload volume.  The
+	// setting is an environment variable because it is a measurement switch, not
+	// a shipping option; zero keeps the adaptive ring.
+	static u64 upload_ring_presize()
+	{
+
+		return 0;
+	}
+
+	// ST-3: a queue fault is not one condition.  An ignored queue fails every
+	// later commit in microseconds while a fresh queue works; a hang is one bad
+	// commit; a revoked/removed device or an allocation failure is final.  The
+	// top-level error code alone cannot tell a hang from an ignored queue: both
+	// arrive as a timeout, so the underlying error is read too.
+	enum class gpu_fault : u8 { none, hang, ignored, access_revoked, removed, oom, other };
+
+	static gpu_fault classify_gpu_fault(NS::Error* error, std::string& detail)
+	{
+		if (!error)
+		{
+			return gpu_fault::none;
+		}
+
+		const auto top = static_cast<MTL4::CommandQueueError>(error->code());
+
+		if (top == MTL4::CommandQueueErrorAccessRevoked) return gpu_fault::access_revoked;
+		if (top == MTL4::CommandQueueErrorDeviceRemoved) return gpu_fault::removed;
+		if (top == MTL4::CommandQueueErrorOutOfMemory) return gpu_fault::oom;
+
+		if (NS::Dictionary* info = error->userInfo())
+		{
+			if (auto* underlying = static_cast<NS::Error*>(info->object(NS::UnderlyingErrorKey)))
+			{
+				if (auto* text = underlying->localizedDescription())
+				{
+					detail = text->utf8String() ? text->utf8String() : "";
+				}
+
+				// macOS reports an ignored queue as underlying domain code 5 with
+				// "...SubmissionsIgnored", and a hang as "...Hang".  Match the text
+				// as well as the code so the classification survives a code change.
+				if (underlying->code() == 5 || detail.find("SubmissionsIgnored") != std::string::npos)
+				{
+					return gpu_fault::ignored;
+				}
+
+				if (detail.find("Hang") != std::string::npos)
+				{
+					return gpu_fault::hang;
+				}
+			}
+		}
+
+		return top == MTL4::CommandQueueErrorTimeout ? gpu_fault::hang : gpu_fault::other;
+	}
+
+
+	bool command_recorder::init(device& dev, resource_manager& resources, MTL4::CommandQueue* queue)
+	{
+		m_device = dev.dev();
+		m_queue = queue ? queue : dev.queue();
+		m_compiler = dev.compiler();
+		m_task_options = dev.pipeline_task_options();
+		m_resources = &resources;
+		m_lost = &dev.lost_flag();
+		m_lifecycle = &dev.lifecycle();
+		m_feedback = std::make_shared<feedback_owner>();
+		m_feedback->recorder = this;
+
+		// R3-9: releases can arrive before the first begin_frame (an upload or a
+		// scaled image opened from memory).  The next commit, the first one, signals
+		// sequence 1, so stamp those releases with it instead of retiring them while
+		// the command buffer that names them is still being recorded.
+		m_resources->set_open_commit_value(1);
+
+		// N27: latch the rotation length once.  Reading the setting per commit
+		// would let a mid-session change map two frames onto one slot while the
+		// other slot's GPU work is still in flight.
+		m_frames_in_flight = active_frame_slot_count();
+
+		// One timeline for every commit.  The queue signals it after the commit's
+		// work, so the CPU can read completion without the feedback handler's lock
+		// (SY14; metal-cpp MTL4CommandQueue.hpp:142).  A device that cannot create a
+		// shared event cannot report completion at all, which is a backend fault.
+		m_completion_event = m_device->newSharedEvent();
+		if (!m_completion_event)
+		{
+			rsx_log.error("Metal 4: the completion event could not be created");
+			return false;
+		}
+
+		// A-3: the surface store and the release queue test this timeline directly.
+		resources.set_rsx_event(m_completion_event);
+
+		for (frame_slot& slot : m_slots)
+		{
+			if (!allocate_slot(slot))
+			{
+				rsx_log.error("Metal 4: the command-recorder ring could not be created");
+				return false;
+			}
+
+			// ST-5: the A/B ring.  A failed pre-size is not fatal; the ring then
+			// grows adaptively exactly as before.
+			if (const u64 presize = upload_ring_presize())
+			{
+				slot.upload_buffer = resources.new_buffer(presize, MTL::StorageModeShared);
+				if (slot.upload_buffer)
+				{
+					slot.upload_capacity = presize;
+				}
+				else
+				{
+					rsx_log.warning("Metal 4: the presized upload ring could not be created; using the adaptive ring");
+				}
+			}
+		}
+
+		m_label_staging = resources.new_buffer(static_cast<u64>(frame_slot_count) * label_staging_bytes, MTL::StorageModeShared);
+		if (!m_label_staging)
+		{
+			rsx_log.error("Metal 4: the label staging buffer could not be allocated");
+			return false;
+		}
+
+		// L32: optional.  A frame that cannot allocate the region falls back to a
+		// fresh buffer per resolve, which is correct, just slower.
+		m_resolve_params = resources.new_buffer(static_cast<u64>(frame_slot_count) * resolve_params_bytes, MTL::StorageModeShared);
+		if (!m_resolve_params)
+		{
+			rsx_log.warning("Metal 4: the resolve parameter region could not be allocated");
+		}
+
+
+		build_swap_pipelines();
+		build_convert_pipelines();
+		build_resolve_pipelines();
+
+		return true;
+	}
+
+	void command_recorder::build_swap_pipelines()
+	{
+		if (!m_compiler)
+		{
+			return;
+		}
+
+		MTL4::LibraryDescriptor* library_descriptor = MTL4::LibraryDescriptor::alloc()->init();
+		library_descriptor->setSource(NS::String::string(swap_msl, NS::UTF8StringEncoding));
+
+		// The swap kernel is pure integer arithmetic, but it shares the compiler
+		// with nothing that needs fast math, so Safe keeps it exact (N7).
+		MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
+		options->setMathMode(MTL::MathModeSafe);
+		library_descriptor->setOptions(options);
+
+		NS::Error* error = nullptr;
+		m_swap_library = m_compiler->newLibrary(library_descriptor, &error);
+		options->release();
+		library_descriptor->release();
+
+		if (!m_swap_library)
+		{
+			const char* message = (error && error->localizedDescription()) ? error->localizedDescription()->utf8String() : "unknown";
+			rsx_log.error("Metal: byte-swap library creation failed: %s", message);
+			return;
+		}
+
+		const auto make_pipeline = [this](const char* name) -> MTL::ComputePipelineState*
+		{
+			MTL4::LibraryFunctionDescriptor* function = MTL4::LibraryFunctionDescriptor::alloc()->init();
+			function->setLibrary(m_swap_library);
+			function->setName(NS::String::string(name, NS::UTF8StringEncoding));
+
+			MTL4::ComputePipelineDescriptor* descriptor = MTL4::ComputePipelineDescriptor::alloc()->init();
+			descriptor->setComputeFunctionDescriptor(function);
+
+			NS::Error* pipeline_error = nullptr;
+			MTL::ComputePipelineState* state = m_compiler->newComputePipelineState(descriptor, nullptr, &pipeline_error);
+
+			function->release();
+			descriptor->release();
+
+			if (!state)
+			{
+				const char* message = (pipeline_error && pipeline_error->localizedDescription()) ? pipeline_error->localizedDescription()->utf8String() : "unknown";
+				rsx_log.error("Metal: byte-swap pipeline creation failed for %s: %s", name, message);
+			}
+
+			return state;
+		};
+
+		m_bswap16 = make_pipeline("rsx_bswap16");
+		m_bswap32 = make_pipeline("rsx_bswap32");
+		m_swap_16 = make_pipeline("rsx_swap_16");
+		m_index_convert = make_pipeline("rsx_index_convert");
+	}
+
+	MTL::ComputePipelineState* command_recorder::shuffle_pipeline(typeless_shuffle op) const
+	{
+		switch (op)
+		{
+		case typeless_shuffle::bswap16: return m_bswap16;
+		case typeless_shuffle::bswap32: return m_bswap32;
+		case typeless_shuffle::swap_16: return m_swap_16;
+		case typeless_shuffle::none:
+		default: return nullptr;
+		}
+	}
+
+	u32 command_recorder::shuffle_element_size(typeless_shuffle op)
+	{
+		// The packed permutations and the 16-bit byte swap work on one word; the
+		// 32-bit swap and the half exchange work on one pair of words.
+		return (op == typeless_shuffle::bswap32 || op == typeless_shuffle::swap_16) ? 4u : 2u;
+	}
+
+	void command_recorder::dispatch_shuffle(MTL4::ComputeCommandEncoder* encoder, typeless_shuffle op,
+		MTL::Buffer* buffer, u64 offset, u64 size)
+	{
+		MTL::ComputePipelineState* state = shuffle_pipeline(op);
+		const u32 element_size = shuffle_element_size(op);
+		const u64 elements = size / element_size;
+
+		if (!state || !elements)
+		{
+			return;
+		}
+
+		blit_table()->setAddress(buffer->gpuAddress() + offset, 0);
+		encoder->setComputePipelineState(state);
+		encoder->setArgumentTable(blit_table());
+		encoder->dispatchThreads(MTL::Size::Make(elements, 1, 1), MTL::Size::Make(64, 1, 1));
+	}
+
+	bool command_recorder::apply_typeless_shuffle(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+		u64 offset, u64 size, typeless_shuffle first, typeless_shuffle second,
+		MTL::Stages producer, MTL::Stages consumer)
+	{
+		if (!encoder || !buffer || !size)
+		{
+			return false;
+		}
+
+		// C-28: the range is guest-derived.  A dispatch past the end of the buffer
+		// writes into whatever neighbours it in the heap, so it is clamped to the
+		// allocation here rather than trusted.
+		if (offset >= buffer->length())
+		{
+			return false;
+		}
+
+		size = std::min<u64>(size, buffer->length() - offset);
+
+		const bool has_first = first != typeless_shuffle::none;
+		const bool has_second = second != typeless_shuffle::none;
+
+		if ((has_first && !shuffle_pipeline(first)) || (has_second && !shuffle_pipeline(second)))
+		{
+			return false;
+		}
+
+		// Metal 4 tracks no hazards, so every stage edge across the passes is
+		// explicit (T2).  The edges are encoder-scope: the producer is in this
+		// encoder (a blit or a dispatch), not a closed pass.
+		if (!emit_barrier(encoder, barrier_spec{producer, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false}))
+		{
+			return false;
+		}
+
+		if (has_first)
+		{
+			dispatch_shuffle(encoder, first, buffer, offset, size);
+		}
+
+		if (has_second)
+		{
+			if (has_first &&
+				!emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false}))
+			{
+				return false;
+			}
+
+			dispatch_shuffle(encoder, second, buffer, offset, size);
+		}
+
+		return emit_barrier(encoder, barrier_spec{MTL::StageDispatch, consumer, MTL4::VisibilityOptionDevice, false});
+	}
+
+	bool command_recorder::swap_bytes_batch(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+		std::span<const swap_range> ranges)
+	{
+		if (!encoder || !buffer)
+		{
+			return false;
+		}
+
+		if (ranges.empty())
+		{
+			return true;
+		}
+
+		// C-28: every range is guest-derived, so all of them are checked before the
+		// first dispatch.  A caller that falls back to the CPU must not leave a
+		// partially swapped buffer behind.
+		for (const swap_range& range : ranges)
+		{
+			if (!range.size)
+			{
+				continue;
+			}
+
+			if ((range.element_size != 2 && range.element_size != 4) || range.offset >= buffer->length())
+			{
+				return false;
+			}
+
+			if (!shuffle_pipeline(range.element_size == 2 ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32))
+			{
+				return false;
+			}
+		}
+
+		// PF-6: adjacent ranges of the same element size are one dispatch.  The
+		// uploader carves the staging block level by level, so the common upload is
+		// one contiguous span and this turns N dispatches into one.
+		std::vector<swap_range> merged;
+		merged.reserve(ranges.size());
+
+		for (const swap_range& range : ranges)
+		{
+			if (!range.size)
+			{
+				continue;
+			}
+
+			if (!merged.empty())
+			{
+				swap_range& last = merged.back();
+
+				if (last.element_size == range.element_size && last.offset + last.size == range.offset)
+				{
+					last.size += range.size;
+					continue;
+				}
+			}
+
+			merged.push_back(range);
+		}
+
+		if (merged.empty())
+		{
+			return true;
+		}
+
+		// One pair of edges fences the whole batch: the dispatches write disjoint
+		// bytes, so they may overlap each other, and every later blit reads
+		// host-order bytes.
+		if (!emit_barrier(encoder, barrier_spec{ MTL::StageBlit, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false }))
+		{
+			return false;
+		}
+
+		for (const swap_range& range : merged)
+		{
+			const u64 size = std::min<u64>(range.size, buffer->length() - range.offset);
+			const typeless_shuffle op =
+				(range.element_size == 2) ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32;
+			dispatch_shuffle(encoder, op, buffer, range.offset, size);
+		}
+
+		// PF-6: the dispatches wrote their ranges, so the command after the batch
+		// waits on the dispatch stage alone.
+		for (const swap_range& range : merged)
+		{
+			note_copy_write(buffer, range.offset, range.size, MTL::StageDispatch);
+		}
+
+		return emit_barrier(encoder, barrier_spec{ MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false });
+	}
+
+	bool command_recorder::can_swap_bytes(u32 element_size) const
+	{
+		if (element_size != 2 && element_size != 4)
+		{
+			return false;
+		}
+
+		return shuffle_pipeline((element_size == 2) ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32) != nullptr;
+	}
+
+	bool command_recorder::swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size)
+	{
+		if (!encoder || !buffer || !size || (element_size != 2 && element_size != 4))
+		{
+			return false;
+		}
+
+		const typeless_shuffle op = (element_size == 2) ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32;
+		return apply_typeless_shuffle(encoder, buffer, offset, size, op, typeless_shuffle::none,
+			MTL::StageBlit, MTL::StageBlit);
+	}
+
+	namespace
+	{
+		// The CPU mirror of rsx_index_convert_params in swap_msl.  All fields are
+		// u32 so the Metal constant layout is exactly this struct.
+		struct index_convert_params_cpu
+		{
+			u32 count;
+			u32 src_stride;
+			u32 dst_is_wide;
+			u32 restart_enabled;
+			u32 restart_value;
+			u32 reserved0;
+			u32 reserved1;
+			u32 reserved2;
+		};
+	}
+
+	bool command_recorder::convert_indices(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* dst, const index_conversion& request)
+	{
+		if (!encoder || !dst || !m_index_convert || !request.count)
+		{
+			return false;
+		}
+
+		if ((request.src_stride != 2 && request.src_stride != 4) ||
+			(request.dst_stride != 2 && request.dst_stride != 4) ||
+			request.dst_stride < request.src_stride)
+		{
+			return false;
+		}
+
+		const u64 src_bytes = static_cast<u64>(request.count) * request.src_stride;
+		const u64 dst_bytes = static_cast<u64>(request.count) * request.dst_stride;
+
+		u32 src_offset = 0;
+		MTL::Buffer* src = m_resources->guest_buffer_for(request.address, src_bytes, src_offset);
+
+		if (!src)
+		{
+			return false;
+		}
+
+		// C-28: both ranges are guest-derived, so each is clamped to the buffer
+		// that actually backs it before the dispatch is encoded.
+		if (src_offset >= src->length() || src_bytes > src->length() - src_offset)
+		{
+			return false;
+		}
+
+		if (request.dst_offset >= dst->length() || dst_bytes > dst->length() - request.dst_offset)
+		{
+			return false;
+		}
+
+		const upload_allocation params_block = alloc_upload(sizeof(index_convert_params_cpu), 16);
+
+		if (!params_block.data)
+		{
+			return false;
+		}
+
+		auto* params = static_cast<index_convert_params_cpu*>(params_block.data);
+		params->count = request.count;
+		params->src_stride = request.src_stride;
+		params->dst_is_wide = request.dst_stride == 4 ? 1u : 0u;
+		params->restart_enabled = request.restart_enabled ? 1u : 0u;
+		params->restart_value = request.restart_index;
+		params->reserved0 = 0;
+		params->reserved1 = 0;
+		params->reserved2 = 0;
+
+		blit_table()->setAddress(src->gpuAddress() + src_offset, 0);
+		blit_table()->setAddress(dst->gpuAddress() + request.dst_offset, 1);
+		blit_table()->setAddress(params_block.buffer->gpuAddress() + params_block.offset, 2);
+		encoder->setComputePipelineState(m_index_convert);
+		encoder->setArgumentTable(blit_table());
+		encoder->dispatchThreads(MTL::Size::Make(request.count, 1, 1), MTL::Size::Make(64, 1, 1));
+
+		return true;
+	}
+
+	namespace
+	{
+		// The depth planes and the packed guest words are all buffers, so the
+		// conversion needs no texture binding and the same argument table slot
+		// layout serves both directions.  `mode` names the guest depth encoding
+		// (T6): 0 z24s8_uint, 1 z24s8_float, 2 z16_uint, 3 z16_float.
+		struct convert_params
+		{
+			u32 width;
+			u32 height;
+			u32 depth_stride;
+			u32 pack_stride;
+			u32 stencil_stride;
+			u32 mode;
+			u32 reserved0;
+			u32 reserved1;
+		};
+		static_assert(sizeof(convert_params) == 32);
+
+		constexpr const char* convert_msl = R"(#include <metal_stdlib>
+using namespace metal;
+
+struct rsx_convert_params
+{
+	uint width;
+	uint height;
+	uint depth_stride;
+	uint pack_stride;
+	uint stencil_stride;
+	uint mode;
+	uint reserved0;
+	uint reserved1;
+};
+
+kernel void rsx_depth_to_pack(device const uchar* depth [[buffer(0)]],
+	device const uchar* stencil [[buffer(1)]],
+	device uchar* packed [[buffer(2)]],
+	constant rsx_convert_params& p [[buffer(3)]],
+	uint2 gid [[thread_position_in_grid]])
+{
+	if (gid.x >= p.width || gid.y >= p.height)
+	{
+		return;
+	}
+
+	uint s = 0;
+	if (p.stencil_stride != 0)
+	{
+		s = stencil[gid.y * p.stencil_stride + gid.x];
+	}
+
+	const uint depth_offset = gid.y * p.depth_stride;
+	const uint pack_offset = gid.y * p.pack_stride;
+
+	if (p.mode <= 1)
+	{
+		const device float* d = (const device float*)(depth + depth_offset);
+		const float v = d[gid.x];
+		uint depth24;
+
+		if (p.mode == 0)
+		{
+			// Round to nearest, not with a float add: in fp32 the spacing above 2^23
+			// is 1.0, so 16777215.0f + 0.5f ties and rounds to 16777216, which the
+			// shift below turns into 0 (N7).
+			const float scaled = clamp(v, 0.0f, 1.0f) * 16777215.0f;
+			depth24 = min(uint(scaled) + uint(fract(scaled) >= 0.5f), 0x00FFFFFFu);
+		}
+		else
+		{
+			depth24 = (as_type<uint>(v) >> 7) & 0x00FFFFFFu;
+		}
+
+		((device uint*)(packed + pack_offset))[gid.x] = (depth24 << 8) | s;
+	}
+	else if (p.mode == 2)
+	{
+		const device ushort* d = (const device ushort*)(depth + depth_offset);
+		((device ushort*)(packed + pack_offset))[gid.x] = d[gid.x];
+	}
+	else
+	{
+		const device float* d = (const device float*)(depth + depth_offset);
+		const float v = d[gid.x];
+		const float scaled = clamp(v, 0.0f, as_type<float>(0x3F7FF800u)) * as_type<float>(0x08000000u);
+		const ushort raw = ushort((as_type<uint>(scaled) + 0x400u) >> 11);
+		((device ushort*)(packed + pack_offset))[gid.x] = raw;
+	}
+}
+
+kernel void rsx_pack_to_depth(device const uchar* packed [[buffer(0)]],
+	device uchar* depth [[buffer(1)]],
+	device uchar* stencil [[buffer(2)]],
+	constant rsx_convert_params& p [[buffer(3)]],
+	uint2 gid [[thread_position_in_grid]])
+{
+	if (gid.x >= p.width || gid.y >= p.height)
+	{
+		return;
+	}
+
+	const uint pack_offset = gid.y * p.pack_stride;
+	const uint depth_offset = gid.y * p.depth_stride;
+
+	if (p.mode <= 1)
+	{
+		const uint word = ((const device uint*)(packed + pack_offset))[gid.x];
+		const uint depth24 = (word >> 8) & 0x00FFFFFFu;
+		float v;
+
+		if (p.mode == 0)
+		{
+			v = float(depth24) / 16777215.0f;
+		}
+		else
+		{
+			v = as_type<float>(depth24 << 7);
+		}
+
+		((device float*)(depth + depth_offset))[gid.x] = v;
+
+		if (p.stencil_stride != 0)
+		{
+			stencil[gid.y * p.stencil_stride + gid.x] = uchar(word & 0xFFu);
+		}
+	}
+	else if (p.mode == 2)
+	{
+		((device ushort*)(depth + depth_offset))[gid.x] = ((const device ushort*)(packed + pack_offset))[gid.x];
+	}
+	else
+	{
+		const uint raw = ((const device ushort*)(packed + pack_offset))[gid.x];
+		const float v = as_type<float>((raw << 11) & 0x07FFF800u) * as_type<float>(0x77000000u);
+		((device float*)(depth + depth_offset))[gid.x] = v;
+	}
+}
+)";
+	} // namespace
+
+	void command_recorder::build_convert_pipelines()
+	{
+		if (!m_compiler)
+		{
+			return;
+		}
+
+		MTL4::LibraryDescriptor* library_descriptor = MTL4::LibraryDescriptor::alloc()->init();
+		library_descriptor->setSource(NS::String::string(convert_msl, NS::UTF8StringEncoding));
+
+		// The depth pack must round-trip the far plane exactly; a fast-math rewrite
+		// of the divide in the reverse kernel can fail that (N7).
+		MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
+		options->setMathMode(MTL::MathModeSafe);
+		library_descriptor->setOptions(options);
+
+		NS::Error* error = nullptr;
+		m_convert_library = m_compiler->newLibrary(library_descriptor, &error);
+		options->release();
+		library_descriptor->release();
+
+		if (!m_convert_library)
+		{
+			const char* message = (error && error->localizedDescription()) ? error->localizedDescription()->utf8String() : "unknown";
+			rsx_log.error("Metal: depth conversion library creation failed: %s", message);
+			return;
+		}
+
+		const auto make_pipeline = [this](const char* name) -> MTL::ComputePipelineState*
+		{
+			MTL4::LibraryFunctionDescriptor* function = MTL4::LibraryFunctionDescriptor::alloc()->init();
+			function->setLibrary(m_convert_library);
+			function->setName(NS::String::string(name, NS::UTF8StringEncoding));
+
+			MTL4::ComputePipelineDescriptor* descriptor = MTL4::ComputePipelineDescriptor::alloc()->init();
+			descriptor->setComputeFunctionDescriptor(function);
+
+			NS::Error* pipeline_error = nullptr;
+			MTL::ComputePipelineState* state = m_compiler->newComputePipelineState(descriptor, nullptr, &pipeline_error);
+
+			function->release();
+			descriptor->release();
+
+			if (!state)
+			{
+				const char* message = (pipeline_error && pipeline_error->localizedDescription()) ? pipeline_error->localizedDescription()->utf8String() : "unknown";
+				rsx_log.error("Metal: depth conversion pipeline creation failed for %s: %s", name, message);
+			}
+
+			return state;
+		};
+
+		m_depth_to_pack = make_pipeline("rsx_depth_to_pack");
+		m_pack_to_depth = make_pipeline("rsx_pack_to_depth");
+	}
+
+	namespace
+	{
+		// The RSX sample mosaic (T3).  A colour resolve scatters the multisampled
+		// image into the guest sample grid with a compute kernel; a depth/stencil
+		// resolve is a render pass because a depth attachment is the only way to
+		// write depth.  The reverse direction is always a per-sample render pass:
+		// a multisample texture is read-only in a kernel.  The grid travels in a
+		// constant buffer for the passes; the kernels derive it from the texture
+		// extents.
+		constexpr const char* resolve_msl = R"(#include <metal_stdlib>
+using namespace metal;
+
+struct rsx_resolve_params
+{
+    uint grid_x;
+    uint grid_y;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void rsx_resolve_color(
+    texture2d_ms<float, access::read> multisampled [[texture(0)]],
+    texture2d<float, access::write> resolve [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint2 resolve_size = uint2(resolve.get_width(), resolve.get_height());
+
+    if (any(gid >= resolve_size))
+    {
+        return;
+    }
+
+    const uint2 aa_size = uint2(multisampled.get_width(), multisampled.get_height());
+    const uint2 grid = max(resolve_size / aa_size, uint2(1));
+    const uint2 aa_coord = gid / grid;
+    const uint2 sample_loc = gid % grid;
+    const uint sample_index = sample_loc.x + sample_loc.y * grid.x;
+
+    resolve.write(multisampled.read(aa_coord, sample_index), gid);
+}
+
+kernel void rsx_present_average(
+    texture2d<float, access::read> mosaic [[texture(0)]],
+    texture2d<float, access::write> output [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint2 output_size = uint2(output.get_width(), output.get_height());
+
+    if (any(gid >= output_size))
+    {
+        return;
+    }
+
+    const uint2 mosaic_size = uint2(mosaic.get_width(), mosaic.get_height());
+    const uint2 grid = max(mosaic_size / output_size, uint2(1));
+    float4 sum = float4(0.0);
+
+    for (uint y = 0; y < grid.y; ++y)
+    {
+        for (uint x = 0; x < grid.x; ++x)
+        {
+            sum += mosaic.read(gid * grid + uint2(x, y));
+        }
+    }
+
+    output.write(sum / float(grid.x * grid.y), gid);
+}
+
+vertex float4 rsx_resolve_vertex(uint vertex_id [[vertex_id]])
+{
+    const float2 corner = float2((vertex_id << 1) & 2, vertex_id & 2);
+    return float4(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+
+struct rsx_unresolve_color_output
+{
+    float4 color [[color(0)]];
+};
+
+fragment rsx_unresolve_color_output rsx_unresolve_color(
+    texture2d<float, access::read> resolve [[texture(0)]],
+    constant rsx_resolve_params& params [[buffer(0)]],
+    uint sample_id [[sample_id]],
+    float4 position [[position]])
+{
+    const uint2 pixel = uint2(position.xy);
+    const uint grid_total = params.grid_x * params.grid_y;
+    const uint slot = sample_id % grid_total;
+    const uint2 coord = pixel * uint2(params.grid_x, params.grid_y) + uint2(slot % params.grid_x, slot / params.grid_x);
+
+    rsx_unresolve_color_output out;
+    out.color = resolve.read(coord);
+    return out;
+}
+
+struct rsx_resolve_color_output
+{
+    float4 color [[color(0)]];
+};
+
+// N16: the packed 16-bit colour formats are not writeable textures, so the
+// per-sample resolve into their mosaic cannot be a compute kernel.  This is the
+// same mapping as rsx_resolve_color, expressed as a colour render pass.
+fragment rsx_resolve_color_output rsx_resolve_color_render(
+    texture2d_ms<float, access::read> multisampled [[texture(0)]],
+    constant rsx_resolve_params& params [[buffer(0)]],
+    float4 position [[position]])
+{
+    const uint2 out_coord = uint2(position.xy);
+    const uint2 aa_coord = out_coord / uint2(params.grid_x, params.grid_y);
+    const uint2 sample_loc = out_coord % uint2(params.grid_x, params.grid_y);
+    const uint sample_index = sample_loc.x + sample_loc.y * params.grid_x;
+
+    rsx_resolve_color_output out;
+    out.color = multisampled.read(aa_coord, sample_index);
+    return out;
+}
+
+struct rsx_resolve_depth_output
+{
+    float depth [[depth(any)]];
+};
+
+fragment rsx_resolve_depth_output rsx_resolve_depth(
+    depth2d_ms<float, access::read> multisampled [[texture(0)]],
+    constant rsx_resolve_params& params [[buffer(0)]],
+    float4 position [[position]])
+{
+    const uint2 out_coord = uint2(position.xy);
+    const uint2 aa_coord = out_coord / uint2(params.grid_x, params.grid_y);
+    const uint2 sample_loc = out_coord % uint2(params.grid_x, params.grid_y);
+    const uint sample_index = sample_loc.x + sample_loc.y * params.grid_x;
+
+    rsx_resolve_depth_output out;
+    out.depth = multisampled.read(aa_coord, sample_index);
+    return out;
+}
+
+struct rsx_resolve_depth_stencil_output
+{
+    float depth [[depth(any)]];
+    uint stencil [[stencil]];
+};
+
+fragment rsx_resolve_depth_stencil_output rsx_resolve_depth_stencil(
+    depth2d_ms<float, access::read> multisampled [[texture(0)]],
+    texture2d_ms<uint, access::read> stencil [[texture(1)]],
+    constant rsx_resolve_params& params [[buffer(0)]],
+    float4 position [[position]])
+{
+    const uint2 out_coord = uint2(position.xy);
+    const uint2 aa_coord = out_coord / uint2(params.grid_x, params.grid_y);
+    const uint2 sample_loc = out_coord % uint2(params.grid_x, params.grid_y);
+    const uint sample_index = sample_loc.x + sample_loc.y * params.grid_x;
+
+    rsx_resolve_depth_stencil_output out;
+    out.depth = multisampled.read(aa_coord, sample_index);
+    out.stencil = stencil.read(aa_coord, sample_index).r;
+    return out;
+}
+
+struct rsx_unresolve_depth_output
+{
+    float depth [[depth(any)]];
+};
+
+fragment rsx_unresolve_depth_output rsx_unresolve_depth(
+    depth2d<float, access::read> resolve [[texture(0)]],
+    constant rsx_resolve_params& params [[buffer(0)]],
+    uint sample_id [[sample_id]],
+    float4 position [[position]])
+{
+    const uint2 pixel = uint2(position.xy);
+    const uint grid_total = params.grid_x * params.grid_y;
+    const uint slot = sample_id % grid_total;
+    const uint2 coord = pixel * uint2(params.grid_x, params.grid_y) + uint2(slot % params.grid_x, slot / params.grid_x);
+
+    rsx_unresolve_depth_output out;
+    out.depth = resolve.read(coord);
+    return out;
+}
+
+struct rsx_unresolve_depth_stencil_output
+{
+    float depth [[depth(any)]];
+    uint stencil [[stencil]];
+};
+
+fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
+    depth2d<float, access::read> resolve [[texture(0)]],
+    texture2d<uint, access::read> stencil [[texture(1)]],
+    constant rsx_resolve_params& params [[buffer(0)]],
+    uint sample_id [[sample_id]],
+    float4 position [[position]])
+{
+    const uint2 pixel = uint2(position.xy);
+    const uint grid_total = params.grid_x * params.grid_y;
+    const uint slot = sample_id % grid_total;
+    const uint2 coord = pixel * uint2(params.grid_x, params.grid_y) + uint2(slot % params.grid_x, slot / params.grid_x);
+
+    rsx_unresolve_depth_stencil_output out;
+    out.depth = resolve.read(coord);
+    out.stencil = stencil.read(coord).r;
+    return out;
+}
+)";
+	} // namespace
+
+	void command_recorder::build_resolve_pipelines()
+	{
+		if (!m_compiler)
+		{
+			return;
+		}
+
+		MTL4::LibraryDescriptor* library_descriptor = MTL4::LibraryDescriptor::alloc()->init();
+		library_descriptor->setSource(NS::String::string(resolve_msl, NS::UTF8StringEncoding));
+
+		NS::Error* error = nullptr;
+		m_resolve_library = m_compiler->newLibrary(library_descriptor, &error);
+		library_descriptor->release();
+
+		if (!m_resolve_library)
+		{
+			const char* message = (error && error->localizedDescription()) ? error->localizedDescription()->utf8String() : "unknown";
+			rsx_log.error("Metal: MSAA resolve library creation failed: %s", message);
+			return;
+		}
+
+		const auto make_compute = [this](const char* name) -> MTL::ComputePipelineState*
+		{
+			MTL4::LibraryFunctionDescriptor* function = MTL4::LibraryFunctionDescriptor::alloc()->init();
+			function->setLibrary(m_resolve_library);
+			function->setName(NS::String::string(name, NS::UTF8StringEncoding));
+
+			MTL4::ComputePipelineDescriptor* descriptor = MTL4::ComputePipelineDescriptor::alloc()->init();
+			descriptor->setComputeFunctionDescriptor(function);
+
+			NS::Error* pipeline_error = nullptr;
+			MTL::ComputePipelineState* state = m_compiler->newComputePipelineState(descriptor, nullptr, &pipeline_error);
+
+			function->release();
+			descriptor->release();
+
+			if (!state)
+			{
+				const char* message = (pipeline_error && pipeline_error->localizedDescription()) ? pipeline_error->localizedDescription()->utf8String() : "unknown";
+				rsx_log.error("Metal: MSAA resolve pipeline creation failed for %s: %s", name, message);
+			}
+
+			return state;
+		};
+
+		m_resolve_color_state = make_compute("rsx_resolve_color");
+		m_present_average_state = make_compute("rsx_present_average");
+
+		// The resolve pass writes depth unconditionally and stencil with a replace,
+		// so the shader's [[stencil]] value is the reference the replace stores.
+		depth_stencil_state state;
+		state.depth_compare = rsx::comparison_function::always;
+		state.depth_write = true;
+		state.front = {rsx::comparison_function::always, rsx::stencil_op::keep, rsx::stencil_op::keep,
+			rsx::stencil_op::replace, 0xff, 0xff};
+		state.back = state.front;
+		m_resolve_depth_state = create_depth_stencil_state(m_device, state);
+
+		if (!m_resolve_depth_state)
+		{
+			rsx_log.error("Metal: MSAA resolve depth-stencil state creation failed");
+		}
+
+		// N18: the resolve pipelines used to compile lazily on the RSX thread at
+		// the first draw that needed one.  The formats a title resolves with are
+		// known here, so build them during init instead.
+		const MTL::PixelFormat colour_formats[] = {
+			MTL::PixelFormat::PixelFormatBGRA8Unorm,
+			MTL::PixelFormat::PixelFormatRGBA16Float,
+		};
+		const MTL::PixelFormat depth_formats[] = {
+			MTL::PixelFormat::PixelFormatDepth32Float,
+		};
+
+		for (const u8 samples : { u8(2), u8(4) })
+		{
+			for (const MTL::PixelFormat format : colour_formats)
+			{
+				resolve_render_pipeline(resolve_kind::unresolve_color, format, samples);
+			}
+
+			resolve_render_pipeline(resolve_kind::resolve_depth,
+				MTL::PixelFormat::PixelFormatDepth32Float_Stencil8, 1);
+			resolve_render_pipeline(resolve_kind::resolve_depth_stencil,
+				MTL::PixelFormat::PixelFormatDepth32Float_Stencil8, 1);
+			resolve_render_pipeline(resolve_kind::unresolve_depth,
+				MTL::PixelFormat::PixelFormatDepth32Float_Stencil8, samples);
+			resolve_render_pipeline(resolve_kind::unresolve_depth_stencil,
+				MTL::PixelFormat::PixelFormatDepth32Float_Stencil8, samples);
+		}
+
+		for (const MTL::PixelFormat format : depth_formats)
+		{
+			resolve_render_pipeline(resolve_kind::resolve_depth, format, 1);
+			resolve_render_pipeline(resolve_kind::unresolve_depth, format, 2);
+			resolve_render_pipeline(resolve_kind::unresolve_depth, format, 4);
+		}
+
+		// N16: the packed colour formats resolve through a render pass, because a
+		// packed texture is not shader-writable.  Prebuild their pipelines with the
+		// rest, so the first such resolve does not compile on the RSX thread.
+		const MTL::PixelFormat packed_formats[] = {
+			MTL::PixelFormat::PixelFormatB5G6R5Unorm,
+			MTL::PixelFormat::PixelFormatBGR5A1Unorm,
+			MTL::PixelFormat::PixelFormatA1BGR5Unorm,
+			MTL::PixelFormat::PixelFormatABGR4Unorm,
+		};
+
+		for (const MTL::PixelFormat format : packed_formats)
+		{
+			resolve_render_pipeline(resolve_kind::resolve_color_render, format, 1);
+		}
+	}
+
+	MTL::ComputePipelineState* command_recorder::resolve_compute_pipeline(resolve_kind kind)
+	{
+		switch (kind)
+		{
+		case resolve_kind::resolve_color:
+			return m_resolve_color_state;
+		case resolve_kind::present_average:
+			return m_present_average_state;
+		default:
+			return nullptr;
+		}
+	}
+
+	MTL::RenderPipelineState* command_recorder::resolve_render_pipeline(resolve_kind kind, MTL::PixelFormat format, u8 samples)
+	{
+		const u64 key = (static_cast<u64>(kind) << 48) | (static_cast<u64>(format) << 8) | samples;
+
+		if (const auto it = m_resolve_pipelines.find(key); it != m_resolve_pipelines.end())
+		{
+			return it->second;
+		}
+
+		const char* fragment_name = nullptr;
+
+		switch (kind)
+		{
+		case resolve_kind::resolve_color_render:
+			fragment_name = "rsx_resolve_color_render";
+			break;
+		case resolve_kind::unresolve_color:
+			fragment_name = "rsx_unresolve_color";
+			break;
+		case resolve_kind::resolve_depth:
+			fragment_name = "rsx_resolve_depth";
+			break;
+		case resolve_kind::resolve_depth_stencil:
+			fragment_name = "rsx_resolve_depth_stencil";
+			break;
+		case resolve_kind::unresolve_depth:
+			fragment_name = "rsx_unresolve_depth";
+			break;
+		case resolve_kind::unresolve_depth_stencil:
+			fragment_name = "rsx_unresolve_depth_stencil";
+			break;
+		default:
+			return nullptr;
+		}
+
+		MTL4::LibraryFunctionDescriptor* vertex_function = MTL4::LibraryFunctionDescriptor::alloc()->init();
+		vertex_function->setLibrary(m_resolve_library);
+		vertex_function->setName(NS::String::string("rsx_resolve_vertex", NS::UTF8StringEncoding));
+
+		MTL4::LibraryFunctionDescriptor* fragment_function = MTL4::LibraryFunctionDescriptor::alloc()->init();
+		fragment_function->setLibrary(m_resolve_library);
+		fragment_function->setName(NS::String::string(fragment_name, NS::UTF8StringEncoding));
+
+		MTL4::RenderPipelineDescriptor* descriptor = MTL4::RenderPipelineDescriptor::alloc()->init();
+		descriptor->setVertexFunctionDescriptor(vertex_function);
+		descriptor->setFragmentFunctionDescriptor(fragment_function);
+		descriptor->setRasterSampleCount(samples);
+
+		if (kind == resolve_kind::unresolve_color || kind == resolve_kind::resolve_color_render)
+		{
+			descriptor->colorAttachments()->object(0)->setPixelFormat(format);
+		}
+
+		NS::Error* error = nullptr;
+		MTL::RenderPipelineState* state = m_compiler->newRenderPipelineState(descriptor, m_task_options, &error);
+
+		vertex_function->release();
+		fragment_function->release();
+		descriptor->release();
+
+		if (!state)
+		{
+			const char* message = (error && error->localizedDescription()) ? error->localizedDescription()->utf8String() : "unknown";
+			rsx_log.error("Metal: MSAA resolve pipeline creation failed for %s: %s", fragment_name, message);
+			return nullptr;
+		}
+
+		m_resolve_pipelines.emplace(key, state);
+		return state;
+	}
+
+	command_recorder::resolve_params_block command_recorder::alloc_resolve_params()
+	{
+		resolve_params_block block;
+		frame_slot& slot = m_slots[m_slot];
+		const u64 size = utils::align<u64>(sizeof(resolve_params), 16);
+
+		if (m_resolve_params && static_cast<u64>(slot.resolve_params_offset) + size <= resolve_params_bytes)
+		{
+			// The slot has completed every commit that read its region, so the next
+			// 16 bytes are free to write.  The GPU reads the block at execution
+			// time, which is why the region is per slot and reset with it.
+			const u64 offset = static_cast<u64>(m_slot) * resolve_params_bytes + slot.resolve_params_offset;
+			slot.resolve_params_offset += static_cast<u32>(size);
+			block.buffer = m_resolve_params;
+			block.contents = static_cast<u8*>(m_resolve_params->contents()) + offset;
+			block.address = m_resolve_params->gpuAddress() + offset;
+			return block;
+		}
+
+		// The region is spent (or was never allocated).  MR2: the overflow block
+		// comes from the slot's upload ring, so it lives exactly as long as the
+		// commit that reads it and costs no separate allocation.
+		const upload_allocation overflow = alloc_upload(size, 16);
+		if (overflow.data)
+		{
+			block.buffer = overflow.buffer;
+			block.contents = overflow.data;
+			block.address = overflow.buffer->gpuAddress() + overflow.offset;
+		}
+
+		return block;
+	}
+
+	bool command_recorder::resolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic)
+	{
+		if (!multisampled || !mosaic)
+		{
+			return false;
+		}
+
+		// N16: a packed 16-bit colour texture is a render target (confirmed on this
+		// device under API validation) but not a shader-writeable texture, so the
+		// compute resolve below cannot write its mosaic.  The render pass writes the
+		// same per-sample mapping through the colour attachment.
+		if (get_packed_word_layout(mosaic->pixelFormat()) != packed_word_layout::none)
+		{
+			MTL::RenderPipelineState* state = resolve_render_pipeline(
+				resolve_kind::resolve_color_render, mosaic->pixelFormat(), 1);
+
+			if (!state)
+			{
+				return false;
+			}
+
+			const resolve_params_block block = alloc_resolve_params();
+			if (!block.buffer)
+			{
+				rsx_log.error("Metal 4: the MSAA packed colour resolve constant buffer could not be created");
+				return false;
+			}
+
+			auto* params = static_cast<resolve_params*>(block.contents);
+			params->grid_x = std::max<u32>(static_cast<u32>(mosaic->width() / multisampled->width()), 1);
+			params->grid_y = std::max<u32>(static_cast<u32>(mosaic->height() / multisampled->height()), 1);
+			params->pad0 = 0;
+			params->pad1 = 0;
+
+			MTL4::RenderPassDescriptor* descriptor = MTL4::RenderPassDescriptor::alloc()->init();
+			descriptor->setRenderTargetWidth(mosaic->width());
+			descriptor->setRenderTargetHeight(mosaic->height());
+
+			MTL::RenderPassColorAttachmentDescriptor* color = descriptor->colorAttachments()->object(0);
+			color->setTexture(mosaic);
+			color->setLoadAction(MTL::LoadActionDontCare);
+			// B-4: the store action is chosen at the close, when the next pass is
+			// known.  Metal forbids changing a known action after encoder creation.
+			color->setStoreAction(MTL::StoreActionUnknown);
+
+			MTL4::RenderCommandEncoder* encoder = open_pass(descriptor);
+			descriptor->release();
+
+			if (!encoder)
+			{
+				return false;
+			}
+
+			blit_table()->setTexture(multisampled->gpuResourceID(), 0);
+			blit_table()->setAddress(block.address, 0);
+			encoder->setRenderPipelineState(state);
+			encoder->setArgumentTable(blit_table(), MTL::RenderStageFragment);
+			encoder->setCullMode(MTL::CullModeNone);
+			encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
+			encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
+
+			return true;
+		}
+
+		if (!m_resolve_color_state)
+		{
+			return false;
+		}
+
+		MTL4::ComputeCommandEncoder* encoder = open_compute();
+		if (!encoder)
+		{
+			return false;
+		}
+
+		// The multisampled image was written by an earlier encoder, so the dispatch
+		// reads it through the encoder boundary the open closed.  The dispatch's own
+		// write is fenced for a copy that follows in this encoder.
+		emit_barrier(encoder, barrier_spec{all_write_stages, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true});
+
+		blit_table()->setTexture(multisampled->gpuResourceID(), 0);
+		blit_table()->setTexture(mosaic->gpuResourceID(), 1);
+		encoder->setComputePipelineState(m_resolve_color_state);
+		encoder->setArgumentTable(blit_table());
+		encoder->dispatchThreads(
+			MTL::Size::Make(static_cast<NS::UInteger>(mosaic->width()), static_cast<NS::UInteger>(mosaic->height()), 1),
+			MTL::Size::Make(8, 8, 1));
+
+		emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
+
+		return true;
+	}
+
+	void command_recorder::average_mosaic(MTL::Texture* mosaic, MTL::Texture* output)
+	{
+		if (!mosaic || !output || !m_present_average_state)
+		{
+			return;
+		}
+
+		MTL4::ComputeCommandEncoder* encoder = open_compute();
+		if (!encoder)
+		{
+			return;
+		}
+
+		emit_barrier(encoder, barrier_spec{all_write_stages, MTL::StageDispatch, MTL4::VisibilityOptionDevice, true});
+
+		blit_table()->setTexture(mosaic->gpuResourceID(), 0);
+		blit_table()->setTexture(output->gpuResourceID(), 1);
+		encoder->setComputePipelineState(m_present_average_state);
+		encoder->setArgumentTable(blit_table());
+		encoder->dispatchThreads(
+			MTL::Size::Make(static_cast<NS::UInteger>(output->width()), static_cast<NS::UInteger>(output->height()), 1),
+			MTL::Size::Make(8, 8, 1));
+
+		emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
+	}
+
+	bool command_recorder::resolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
+		MTL::Texture* multisampled_stencil, u8 grid_x, u8 grid_y, bool combined)
+	{
+		if (!multisampled || !mosaic || (combined && !multisampled_stencil))
+		{
+			return false;
+		}
+
+		const resolve_kind kind = combined ? resolve_kind::resolve_depth_stencil : resolve_kind::resolve_depth;
+		MTL::RenderPipelineState* state = resolve_render_pipeline(kind, mosaic->pixelFormat(), 1);
+
+		if (!state || !m_resolve_depth_state)
+		{
+			return false;
+		}
+
+		const resolve_params_block block = alloc_resolve_params();
+		if (!block.buffer)
+		{
+			rsx_log.error("Metal 4: the MSAA depth resolve constant buffer could not be created");
+			return false;
+		}
+
+		auto* params = static_cast<resolve_params*>(block.contents);
+		params->grid_x = grid_x;
+		params->grid_y = grid_y;
+		params->pad0 = 0;
+		params->pad1 = 0;
+
+		MTL4::RenderPassDescriptor* descriptor = MTL4::RenderPassDescriptor::alloc()->init();
+		descriptor->setRenderTargetWidth(mosaic->width());
+		descriptor->setRenderTargetHeight(mosaic->height());
+
+		MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
+		depth->setTexture(mosaic);
+		depth->setLoadAction(MTL::LoadActionDontCare);
+		// B-4: chosen at the close; depth and stencil stay both Unknown until then.
+		depth->setStoreAction(MTL::StoreActionUnknown);
+
+		if (combined)
+		{
+			MTL::RenderPassStencilAttachmentDescriptor* stencil = descriptor->stencilAttachment();
+			stencil->setTexture(mosaic);
+			stencil->setLoadAction(MTL::LoadActionDontCare);
+			stencil->setStoreAction(MTL::StoreActionUnknown);
+		}
+
+		MTL4::RenderCommandEncoder* encoder = open_pass(descriptor);
+		descriptor->release();
+
+		if (!encoder)
+		{
+			return false;
+		}
+
+		{
+			blit_table()->setTexture(multisampled->gpuResourceID(), 0);
+
+			if (combined)
+			{
+				blit_table()->setTexture(multisampled_stencil->gpuResourceID(), 1);
+			}
+
+			blit_table()->setAddress(block.address, 0);
+			encoder->setRenderPipelineState(state);
+			encoder->setArgumentTable(blit_table(), MTL::RenderStageFragment);
+			encoder->setDepthStencilState(m_resolve_depth_state);
+			encoder->setCullMode(MTL::CullModeNone);
+			encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
+			encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
+		}
+
+
+		return true;
+	}
+
+	bool command_recorder::unresolve_color(MTL::Texture* multisampled, MTL::Texture* mosaic,
+		u8 host_samples, u8 grid_x, u8 grid_y)
+	{
+		if (!multisampled || !mosaic)
+		{
+			return false;
+		}
+
+		MTL::RenderPipelineState* state = resolve_render_pipeline(resolve_kind::unresolve_color, multisampled->pixelFormat(), host_samples);
+
+		if (!state)
+		{
+			return false;
+		}
+
+		const resolve_params_block block = alloc_resolve_params();
+		if (!block.buffer)
+		{
+			rsx_log.error("Metal 4: the MSAA colour unresolve constant buffer could not be created");
+			return false;
+		}
+
+		auto* params = static_cast<resolve_params*>(block.contents);
+		params->grid_x = grid_x;
+		params->grid_y = grid_y;
+		params->pad0 = 0;
+		params->pad1 = 0;
+
+		MTL4::RenderPassDescriptor* descriptor = MTL4::RenderPassDescriptor::alloc()->init();
+		descriptor->setRenderTargetWidth(multisampled->width());
+		descriptor->setRenderTargetHeight(multisampled->height());
+
+		MTL::RenderPassColorAttachmentDescriptor* color = descriptor->colorAttachments()->object(0);
+		color->setTexture(multisampled);
+		color->setLoadAction(MTL::LoadActionDontCare);
+		// B-4: the recorder chooses the action at the pass close.
+		color->setStoreAction(MTL::StoreActionUnknown);
+
+		MTL4::RenderCommandEncoder* encoder = open_pass(descriptor);
+		descriptor->release();
+
+		if (!encoder)
+		{
+			return false;
+		}
+
+		{
+			blit_table()->setTexture(mosaic->gpuResourceID(), 0);
+			blit_table()->setAddress(block.address, 0);
+			encoder->setRenderPipelineState(state);
+			encoder->setArgumentTable(blit_table(), MTL::RenderStageFragment);
+			encoder->setCullMode(MTL::CullModeNone);
+			encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
+			encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
+		}
+
+
+		return true;
+	}
+
+	bool command_recorder::unresolve_depth_stencil(MTL::Texture* multisampled, MTL::Texture* mosaic,
+		MTL::Texture* mosaic_stencil, u8 host_samples, u8 grid_x, u8 grid_y, bool combined)
+	{
+		if (!multisampled || !mosaic || (combined && !mosaic_stencil))
+		{
+			return false;
+		}
+
+		const resolve_kind kind = combined ? resolve_kind::unresolve_depth_stencil : resolve_kind::unresolve_depth;
+		MTL::RenderPipelineState* state = resolve_render_pipeline(kind, multisampled->pixelFormat(), host_samples);
+
+		if (!state || !m_resolve_depth_state)
+		{
+			return false;
+		}
+
+		const resolve_params_block block = alloc_resolve_params();
+		if (!block.buffer)
+		{
+			rsx_log.error("Metal 4: the MSAA depth unresolve constant buffer could not be created");
+			return false;
+		}
+
+		auto* params = static_cast<resolve_params*>(block.contents);
+		params->grid_x = grid_x;
+		params->grid_y = grid_y;
+		params->pad0 = 0;
+		params->pad1 = 0;
+
+		MTL4::RenderPassDescriptor* descriptor = MTL4::RenderPassDescriptor::alloc()->init();
+		descriptor->setRenderTargetWidth(multisampled->width());
+		descriptor->setRenderTargetHeight(multisampled->height());
+
+		MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
+		depth->setTexture(multisampled);
+		depth->setLoadAction(MTL::LoadActionDontCare);
+		// B-4: chosen at the close; depth and stencil stay both Unknown until then.
+		depth->setStoreAction(MTL::StoreActionUnknown);
+
+		if (combined)
+		{
+			MTL::RenderPassStencilAttachmentDescriptor* stencil = descriptor->stencilAttachment();
+			stencil->setTexture(multisampled);
+			stencil->setLoadAction(MTL::LoadActionDontCare);
+			stencil->setStoreAction(MTL::StoreActionUnknown);
+		}
+
+		MTL4::RenderCommandEncoder* encoder = open_pass(descriptor);
+		descriptor->release();
+
+		if (!encoder)
+		{
+			return false;
+		}
+
+		{
+			blit_table()->setTexture(mosaic->gpuResourceID(), 0);
+
+			if (combined)
+			{
+				blit_table()->setTexture(mosaic_stencil->gpuResourceID(), 1);
+			}
+
+			blit_table()->setAddress(block.address, 0);
+			encoder->setRenderPipelineState(state);
+			encoder->setArgumentTable(blit_table(), MTL::RenderStageFragment);
+			encoder->setDepthStencilState(m_resolve_depth_state);
+			encoder->setCullMode(MTL::CullModeNone);
+			encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
+			encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 3);
+		}
+
+
+		return true;
+	}
+
+	namespace
+	{
+		// N7/N8: the kernel mode of a guest depth pack, and the Metal plane the
+		// pack occupies.  Zero is "no conversion".
+		u32 depth_conversion_mode(rsx::surface_depth_format2 format)
+		{
+			switch (format)
+			{
+			case rsx::surface_depth_format2::z24s8_uint: return 0;
+			case rsx::surface_depth_format2::z24s8_float: return 1;
+			case rsx::surface_depth_format2::z16_uint: return 2;
+			case rsx::surface_depth_format2::z16_float: return 3;
+			default: return UINT32_MAX;
+			}
+		}
+	}
+
+	bool command_recorder::can_copy_typeless(const typeless_region& src, const typeless_region& dst) const
+	{
+		if (!src.image || !dst.image)
+		{
+			return false;
+		}
+
+		const s32 src_w = src.rect.x2 - src.rect.x1;
+		const s32 src_h = src.rect.y2 - src.rect.y1;
+		const s32 dst_w = dst.rect.x2 - dst.rect.x1;
+		const s32 dst_h = dst.rect.y2 - dst.rect.y1;
+
+		if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
+		{
+			return false;
+		}
+
+		const MTL::PixelFormat src_format = src.image->pixelFormat();
+		const MTL::PixelFormat dst_format = dst.image->pixelFormat();
+
+		if (src_format == dst_format)
+		{
+			// An unequal rectangle is a scale, which the scaled inheritance route
+			// handles, not this one (N5).
+			return src_w == dst_w && src_h == dst_h;
+		}
+
+		const bool src_is_depth = is_depth_format(src_format);
+		const bool dst_is_depth = is_depth_format(dst_format);
+
+		if (!src_is_depth && !dst_is_depth)
+		{
+			const u32 src_texel = get_texel_size(src_format);
+			const u32 dst_texel = get_texel_size(dst_format);
+			// N6: the two sides must name the same guest bytes per row, not the same
+			// texel width.  A 4-byte source viewed as a 2-byte texture is half as
+			// wide, which is still a copy.
+			if (!src_texel || !dst_texel || src_h != dst_h ||
+				static_cast<u64>(static_cast<u32>(src_w)) * src_texel !=
+					static_cast<u64>(static_cast<u32>(dst_w)) * dst_texel)
+			{
+				return false;
+			}
+
+			// N10: the host formats may store the guest bits in different orders.
+			// A pair with no defined shuffle must not be raw-copied.
+			typeless_shuffle first = typeless_shuffle::none;
+			typeless_shuffle second = typeless_shuffle::none;
+			return plan_typeless_shuffle(src_format, dst_format, first, second);
+		}
+
+		if (src_is_depth && dst_is_depth)
+		{
+			// A depth format change needs the pack kernel through a temporary, which
+			// the scaled inheritance route owns (N5).
+			return false;
+		}
+
+		const typeless_region& depth_side = src_is_depth ? src : dst;
+		const typeless_region& colour_side = src_is_depth ? dst : src;
+		const u32 mode = depth_conversion_mode(depth_side.depth_format);
+
+		if (mode == UINT32_MAX)
+		{
+			return false;
+		}
+
+		const u32 guest_texel = mode <= 1 ? 4u : 2u;
+		const u32 colour_texel = get_texel_size(colour_side.image->pixelFormat());
+
+		// The two sides must name the same guest bytes per row, not the same texel
+		// count: modes 0 and 1 write one 32-bit word per depth texel, which a
+		// two-byte colour format reads as two texels (M-5).
+		const s32 depth_w = depth_side.rect.x2 - depth_side.rect.x1;
+		const s32 depth_h = depth_side.rect.y2 - depth_side.rect.y1;
+		const s32 colour_w = colour_side.rect.x2 - colour_side.rect.x1;
+		const s32 colour_h = colour_side.rect.y2 - colour_side.rect.y1;
+
+		if (!colour_texel || depth_w <= 0 || depth_h <= 0 || colour_w <= 0 || colour_h <= 0 ||
+			depth_h != colour_h ||
+			static_cast<u64>(colour_w) * colour_texel != static_cast<u64>(depth_w) * guest_texel)
+		{
+			return false;
+		}
+
+		// N8: the conversion reads the depth plane in the layout its mode names.
+		const MTL::PixelFormat depth_pixel = depth_side.image->pixelFormat();
+
+		if (mode <= 1 && depth_pixel != MTL::PixelFormat::PixelFormatDepth32Float_Stencil8)
+		{
+			return false;
+		}
+
+		if (mode == 2 && depth_pixel != MTL::PixelFormat::PixelFormatDepth16Unorm)
+		{
+			return false;
+		}
+
+		if (mode == 3 && depth_pixel != MTL::PixelFormat::PixelFormatDepth32Float)
+		{
+			return false;
+		}
+
+		// N10/M-5: the colour side may be a packed 16-bit format, a plain format
+		// that carries the word unchanged, or a two-byte format that splits it.
+		typeless_shuffle word_shuffle = typeless_shuffle::none;
+		return plan_depth_word_shuffle(colour_side.image->pixelFormat(), mode, true, word_shuffle);
+	}
+
+	bool command_recorder::copy_typeless(command_recorder& cmd, const typeless_region& src, const typeless_region& dst)
+	{
+		if (!can_copy_typeless(src, dst))
+		{
+			// One line per (source, destination, reason) keeps a broken scene's log
+			// readable where a per-copy line would flood it (N5).
+			const u64 key = (static_cast<u64>(src.image ? src.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid) << 32) |
+				static_cast<u32>(dst.image ? dst.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid);
+			if (m_typeless_refusals.insert(key).second)
+			{
+				rsx_log.error("Metal 4: typeless copy between formats %u and %u has no bit-preserving route",
+					static_cast<u32>(src.image ? src.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid),
+					static_cast<u32>(dst.image ? dst.image->pixelFormat() : MTL::PixelFormat::PixelFormatInvalid));
+			}
+			return false;
+		}
+
+		const s32 src_w = src.rect.x2 - src.rect.x1;
+		const s32 src_h = src.rect.y2 - src.rect.y1;
+		const s32 dst_w = dst.rect.x2 - dst.rect.x1;
+		const s32 dst_h = dst.rect.y2 - dst.rect.y1;
+
+		// MR1: the conversion writes `dst` and reads `src`.  The read keeps the
+		// edge when an earlier command in this encoder wrote `src` (a resolve
+		// chain), so a same-encoder copy never runs ahead of the write it needs.
+		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(root_texture_resource(dst.image), 0, ~0ull,
+			root_texture_resource(src.image));
+		if (!encoder)
+		{
+			return false;
+		}
+
+		const MTL::PixelFormat src_format = src.image->pixelFormat();
+		const MTL::PixelFormat dst_format = dst.image->pixelFormat();
+		const MTL::Origin src_origin = MTL::Origin::Make(src.rect.x1, src.rect.y1, src.z);
+		const MTL::Origin dst_origin = MTL::Origin::Make(dst.rect.x1, dst.rect.y1, dst.z);
+		const MTL::Size extent = MTL::Size::Make(src_w, src_h, 1);
+
+		if (src_format == dst_format)
+		{
+			encoder->copyFromTexture(src.image, src.slice, src.level, src_origin, extent,
+				dst.image, dst.slice, dst.level, dst_origin);
+			return true;
+		}
+
+		const bool src_is_depth = is_depth_format(src_format);
+		const bool dst_is_depth = is_depth_format(dst_format);
+
+		if (!src_is_depth && !dst_is_depth)
+		{
+			const u32 src_texel = get_texel_size(src_format);
+
+			typeless_shuffle first = typeless_shuffle::none;
+			typeless_shuffle second = typeless_shuffle::none;
+
+			if (!plan_typeless_shuffle(src_format, dst_format, first, second))
+			{
+				// can_copy_typeless already proved this, so a change here is a bug.
+				rsx_log.error("Metal 4: a typeless colour copy reached the encoder without a shuffle plan");
+				return false;
+			}
+
+			const u32 row_bytes = utils::align(static_cast<u32>(src_w) * src_texel, 256u);
+			const u64 image_bytes = static_cast<u64>(row_bytes) * src_h;
+			const upload_allocation staging = cmd.alloc_upload(image_bytes, 256);
+
+			if (!staging.data)
+			{
+				rsx_log.error("Metal 4: a typeless colour copy staging allocation failed");
+				return false;
+			}
+
+			encoder->copyFromTexture(src.image, src.slice, src.level, src_origin, extent,
+				staging.buffer, staging.offset, row_bytes, image_bytes);
+
+			// N10: the staging row is in the source host layout; convert it to the
+			// destination host layout before the second copy.
+			if (!apply_typeless_shuffle(encoder, staging.buffer, staging.offset, image_bytes, first, second,
+				MTL::StageBlit, MTL::StageBlit))
+			{
+				rsx_log.error("Metal 4: a typeless colour copy shuffle was refused");
+				return false;
+			}
+
+			// N6: the row holds the same guest byte count on both sides, so the
+			// destination extent reads its own texel width out of it at this pitch.
+			encoder->copyFromBuffer(staging.buffer, staging.offset, row_bytes, image_bytes,
+				MTL::Size::Make(dst_w, dst_h, 1),
+				dst.image, dst.slice, dst.level, dst_origin);
+
+			return true;
+		}
+
+		const typeless_region& depth_side = src_is_depth ? src : dst;
+		const typeless_region& colour_side = src_is_depth ? dst : src;
+
+		const u32 mode = depth_conversion_mode(depth_side.depth_format);
+		const u32 guest_texel = mode <= 1 ? 4u : 2u;
+
+		MTL::ComputePipelineState* pipeline = src_is_depth ? m_depth_to_pack : m_pack_to_depth;
+
+		if (!pipeline)
+		{
+			rsx_log.error("Metal 4: the depth conversion pipeline is unavailable");
+			return false;
+		}
+
+		// The kernel runs over the depth grid.  The colour side may have twice as
+		// many texels of half the width, so its extent is separate (M-5).
+		const u32 width = static_cast<u32>(depth_side.rect.x2 - depth_side.rect.x1);
+		const u32 height = static_cast<u32>(depth_side.rect.y2 - depth_side.rect.y1);
+		const u32 colour_width = static_cast<u32>(colour_side.rect.x2 - colour_side.rect.x1);
+		const MTL::Size depth_extent = MTL::Size::Make(width, height, 1);
+		const MTL::Size colour_extent = MTL::Size::Make(colour_width, height, 1);
+		const u32 depth_row = utils::align(width * depth_plane_texel_size(depth_side.image->pixelFormat()), 256u);
+		const u32 pack_row = utils::align(width * guest_texel, 256u);
+		const bool stencil = rsx::is_depth_stencil_format(depth_side.depth_format) &&
+			depth_side.image->pixelFormat() == MTL::PixelFormat::PixelFormatDepth32Float_Stencil8;
+		const u32 stencil_row = utils::align(width, 256u);
+
+		const u64 depth_bytes = static_cast<u64>(depth_row) * height;
+		const u64 pack_bytes = static_cast<u64>(pack_row) * height;
+		const u64 stencil_bytes = stencil ? static_cast<u64>(stencil_row) * height : 0;
+
+		// MR2: the conversion's working set comes from the slot's upload ring.
+		const upload_allocation depth_block = cmd.alloc_upload(depth_bytes, 256);
+		const upload_allocation pack_block = cmd.alloc_upload(pack_bytes, 256);
+		const upload_allocation stencil_block = stencil ? cmd.alloc_upload(stencil_bytes, 256) : upload_allocation{};
+		const upload_allocation params_block = cmd.alloc_upload(sizeof(convert_params), 16);
+
+		if (!depth_block.data || !pack_block.data || !params_block.data || (stencil && !stencil_block.data))
+		{
+			rsx_log.error("Metal 4: a depth conversion staging allocation failed");
+			return false;
+		}
+
+		auto* params = static_cast<convert_params*>(params_block.data);
+		params->width = width;
+		params->height = height;
+		params->depth_stride = depth_row;
+		params->pack_stride = pack_row;
+		params->stencil_stride = stencil ? stencil_row : 0;
+		params->mode = mode;
+		params->reserved0 = 0;
+		params->reserved1 = 0;
+
+		// N10/M-5: the depth kernel reads and writes guest words.  A packed or
+		// narrower colour format stores a permuted or split word on the host side,
+		// so convert it as it crosses the pack buffer.
+		typeless_shuffle packed_to_host = typeless_shuffle::none;
+		typeless_shuffle packed_to_guest = typeless_shuffle::none;
+
+		if (!plan_depth_word_shuffle(colour_side.image->pixelFormat(), mode, true, packed_to_host) ||
+			!plan_depth_word_shuffle(colour_side.image->pixelFormat(), mode, false, packed_to_guest))
+		{
+			rsx_log.error("Metal 4: a depth conversion reached the encoder without a word plan");
+			return false;
+		}
+
+		const MTL::BlitOption depth_option = get_depth_plane_option(depth_side.image->pixelFormat(), false);
+		const MTL::BlitOption stencil_option = get_depth_plane_option(depth_side.image->pixelFormat(), true);
+		const MTL::Size dispatch_size = MTL::Size::Make(width, height, 1);
+
+		if (src_is_depth)
+		{
+			encoder->copyFromTexture(depth_side.image, depth_side.slice, depth_side.level, src_origin, depth_extent,
+				depth_block.buffer, depth_block.offset, depth_row, depth_bytes, depth_option);
+
+			if (stencil)
+			{
+				if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
+				{
+					rsx_log.error("Metal 4: a depth conversion barrier was refused");
+					return false;
+				}
+
+				encoder->copyFromTexture(depth_side.image, depth_side.slice, depth_side.level, src_origin, depth_extent,
+					stencil_block.buffer, stencil_block.offset, stencil_row, stencil_bytes, stencil_option);
+			}
+
+			emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false});
+
+			blit_table()->setAddress(depth_block.buffer->gpuAddress() + depth_block.offset, 0);
+			blit_table()->setAddress(stencil_block.buffer ? stencil_block.buffer->gpuAddress() + stencil_block.offset : depth_block.buffer->gpuAddress() + depth_block.offset, 1);
+			blit_table()->setAddress(pack_block.buffer->gpuAddress() + pack_block.offset, 2);
+			blit_table()->setAddress(params_block.buffer->gpuAddress() + params_block.offset, 3);
+			encoder->setComputePipelineState(pipeline);
+			encoder->setArgumentTable(blit_table());
+			encoder->dispatchThreads(dispatch_size, MTL::Size::Make(16, 16, 1));
+
+			// N10: the pack kernel wrote guest words; the colour texture wants the
+			// host packed word.
+			if (!apply_typeless_shuffle(encoder, pack_block.buffer, pack_block.offset, pack_bytes, packed_to_host,
+				typeless_shuffle::none, MTL::StageDispatch, MTL::StageBlit))
+			{
+				rsx_log.error("Metal 4: a depth conversion packed-word shuffle was refused");
+				return false;
+			}
+
+			encoder->copyFromBuffer(pack_block.buffer, pack_block.offset, pack_row, pack_bytes, colour_extent,
+				dst.image, dst.slice, dst.level, dst_origin);
+		}
+		else
+		{
+			encoder->copyFromTexture(colour_side.image, colour_side.slice, colour_side.level, src_origin, colour_extent,
+				pack_block.buffer, pack_block.offset, pack_row, pack_bytes);
+
+			// N10: the colour texture gave the host packed word; the pack kernel
+			// wants the guest word.
+			if (!apply_typeless_shuffle(encoder, pack_block.buffer, pack_block.offset, pack_bytes, packed_to_guest,
+				typeless_shuffle::none, MTL::StageBlit, MTL::StageDispatch))
+			{
+				rsx_log.error("Metal 4: a depth conversion packed-word shuffle was refused");
+				return false;
+			}
+
+			blit_table()->setAddress(pack_block.buffer->gpuAddress() + pack_block.offset, 0);
+			blit_table()->setAddress(depth_block.buffer->gpuAddress() + depth_block.offset, 1);
+			blit_table()->setAddress(stencil_block.buffer ? stencil_block.buffer->gpuAddress() + stencil_block.offset : depth_block.buffer->gpuAddress() + depth_block.offset, 2);
+			blit_table()->setAddress(params_block.buffer->gpuAddress() + params_block.offset, 3);
+			encoder->setComputePipelineState(pipeline);
+			encoder->setArgumentTable(blit_table());
+			encoder->dispatchThreads(dispatch_size, MTL::Size::Make(16, 16, 1));
+
+			emit_barrier(encoder, barrier_spec{MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false});
+
+			encoder->copyFromBuffer(depth_block.buffer, depth_block.offset, depth_row, depth_bytes, depth_extent,
+				dst.image, dst.slice, dst.level, dst_origin, depth_option);
+
+			if (stencil)
+			{
+				if (!emit_barrier(encoder, barrier_spec{MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, false}))
+				{
+					rsx_log.error("Metal 4: a depth conversion barrier was refused");
+					return false;
+				}
+
+				encoder->copyFromBuffer(stencil_block.buffer, stencil_block.offset, stencil_row, stencil_bytes, depth_extent,
+					dst.image, dst.slice, dst.level, dst_origin, stencil_option);
+			}
+		}
+
+		return true;
+	}
+
+
+	// Drop the Metal objects of one slot.  A committed command buffer and its
+	// allocator are retained by the queue until their work completes, so releasing
+	// this reference is safe even when the commit never reported back; resetting
+	// the allocator is not (DEVIATIONS-SYNC.md, SY3).
+	void command_recorder::release_slot(frame_slot& slot)
+	{
+		if (slot.upload_buffer)
+		{
+			m_resources->defer_release(slot.upload_buffer);
+			slot.upload_buffer = nullptr;
+			slot.upload_capacity = 0;
+			slot.upload_offset = 0;
+			slot.frame_upload_bytes = 0;
+		}
+
+		// M-1: a slot abandoned with live spill or transient chunks must not leak
+		// them; every one is retired on the timeline like the ring.
+		for (MTL::Buffer* transient : slot.transient_uploads)
+		{
+			m_resources->defer_release(transient);
+		}
+
+		slot.transient_uploads.clear();
+
+		if (slot.spill_buffer)
+		{
+			m_resources->defer_release(slot.spill_buffer);
+			slot.spill_buffer = nullptr;
+			slot.spill_capacity = 0;
+			slot.spill_offset = 0;
+		}
+
+
+		// The slot is being abandoned or rebuilt, so its label addresses no longer
+		// describe anything the GPU can still write.
+		slot.labels.clear();
+
+		if (slot.interpreter_fragment_table)
+		{
+			slot.interpreter_fragment_table->release();
+			slot.interpreter_fragment_table = nullptr;
+		}
+
+		if (slot.blit_table)
+		{
+			slot.blit_table->release();
+			slot.blit_table = nullptr;
+		}
+
+		if (slot.interpreter_vertex_table)
+		{
+			slot.interpreter_vertex_table->release();
+			slot.interpreter_vertex_table = nullptr;
+		}
+
+		if (slot.fragment_table)
+		{
+			slot.fragment_table->release();
+			slot.fragment_table = nullptr;
+		}
+
+		if (slot.vertex_table)
+		{
+			slot.vertex_table->release();
+			slot.vertex_table = nullptr;
+		}
+
+		for (MTL4::CommandBuffer*& buffer : slot.buffers)
+		{
+			if (buffer)
+			{
+				buffer->release();
+				buffer = nullptr;
+			}
+		}
+
+		slot.buffer_index = 0;
+		slot.buffer_open = false;
+		slot.committed_label_count = 0;
+
+		if (slot.allocator)
+		{
+			slot.allocator->release();
+			slot.allocator = nullptr;
+		}
+	}
+
+	// Build the Metal objects of one slot.  The slots are built here and rebuilt
+	// when a commit never reports its feedback (HLD-04 §3.1).
+	bool command_recorder::allocate_slot(frame_slot& slot)
+	{
+		release_slot(slot);
+
+		// The slot now holds fresh table objects, so every writer that caches what
+		// it wrote must start over (see table_generation()).
+		++m_table_generation;
+
+		MTL4::ArgumentTableDescriptor* descriptor = MTL4::ArgumentTableDescriptor::alloc()->init();
+		descriptor->setMaxBufferBindCount(argument_buffer_count);
+		descriptor->setMaxTextureBindCount(argument_texture_count);
+		descriptor->setMaxSamplerStateBindCount(argument_sampler_count);
+		// An unbound slot reads a deterministic null (HLD-05 §4.10).
+		descriptor->setInitializeBindings(true);
+
+		slot.allocator = m_device->newCommandAllocator();
+		slot.vertex_table = m_device->newArgumentTable(descriptor, nullptr);
+		slot.fragment_table = m_device->newArgumentTable(descriptor, nullptr);
+		slot.interpreter_vertex_table = m_device->newArgumentTable(descriptor, nullptr);
+		slot.interpreter_fragment_table = m_device->newArgumentTable(descriptor, nullptr);
+		slot.blit_table = m_device->newArgumentTable(descriptor, nullptr);
+
+		descriptor->release();
+
+		if (!slot.allocator || !slot.vertex_table || !slot.fragment_table ||
+			!slot.interpreter_vertex_table || !slot.interpreter_fragment_table || !slot.blit_table)
+		{
+			// Hand the partial slot back so on_shutdown releases exactly what was
+			// created.  The caller turns this into a failed init (N52).
+			release_slot(slot);
+			return false;
+		}
+
+		return true;
+	}
+
+	bool command_recorder::slot_idle(const frame_slot& slot) const
+	{
+		return !slot.completion_value || !m_completion_event ||
+			slot.completion_value <= m_completion_event->signaledValue();
+	}
+
+	bool command_recorder::await_value(u64 value, const char* what, u32 timeout_seconds, u32 max_timeouts)
+	{
+		if (!value || !m_completion_event || m_completion_event->signaledValue() >= value)
+		{
+			return true;
+		}
+
+		// R1: a lost device will never signal again, so the wait reports the
+		// failure at once instead of spending the timeout on a value the timeline
+		// cannot reach.  The caller already reports the loss.
+		if (device_lost())
+		{
+			return false;
+		}
+
+		// The wait is bounded per slice, because a signal that never arrives must
+		// not stop the RSX thread.  The policy -- loss check, deadline, and the
+		// sliced event wait -- is the shared timeline's, so there is one place to
+		// reason about it and the same rules serve every caller.
+		// R7: the only place the RSX thread waits on the GPU, so the wait count and
+		// the time spent here are the submission cost a profile should show.
+		stats& counters = stats::get();
+		counters.gpu_waits.fetch_add(1, std::memory_order_relaxed);
+		const auto wait_start = std::chrono::steady_clock::now();
+
+		const wait_backend backend
+		{
+			[this] { return static_cast<u64>(m_completion_event->signaledValue()); },
+			[this](u64 target, u64 timeout_ms) { m_completion_event->waitUntilSignaledValue(target, timeout_ms); },
+			[this] { return m_lost && m_lost->load(std::memory_order_acquire); },
+			[] { return std::chrono::steady_clock::now(); },
+			// C-21: a fault that arrives while this thread waits is processed here,
+			// between the two-millisecond slices, so the loss it latches ends the
+			// wait instead of the timeout doing it.
+			[this] { drain_feedback(); },
+		};
+
+		// G-1: a timeout is a late commit, not a dead device.  Keep waiting, report
+		// it as a long wait, and escalate the warning at 10, 30 and 60 seconds.
+		// Only the lost status ends the wait.
+		constexpr u32 escalation_seconds[] = { 10, 30, 60 };
+		u32 escalations = 0;
+		u32 timeouts = 0;
+
+		for (;;)
+		{
+			switch (wait_for_value(backend, value, timeout_seconds))
+			{
+			case wait_status::signaled:
+				break;
+			case wait_status::lost:
+			{
+				// The present queue or the driver can declare the loss while this
+				// recorder is the one holding the scene work.  A dead timeline will
+				// never signal, so stop the doomed wait.  This is production behaviour,
+				// not diagnostics: a release build must not wait the full timeout for a
+				// value that can never arrive.
+				rsx_log.error("Metal 4: %s wait stopped at value %llu (event %llu): the device is lost",
+					what, static_cast<unsigned long long>(value),
+					static_cast<unsigned long long>(m_completion_event->signaledValue()));
+				return false;
+			}
+			case wait_status::timeout:
+			{
+				counters.long_waits.fetch_add(1, std::memory_order_relaxed);
+				++timeouts;
+
+				const f64 elapsed = std::chrono::duration<f64>(std::chrono::steady_clock::now() - wait_start).count();
+				const u32 limit = static_cast<u32>(std::min<f64>(elapsed, 3600.0));
+
+				while (escalations < std::size(escalation_seconds) && limit >= escalation_seconds[escalations])
+				{
+					rsx_log.warning("Metal 4: %s has waited %u s for completion value %llu (event %llu); still waiting",
+						what, escalation_seconds[escalations], static_cast<unsigned long long>(value),
+						static_cast<unsigned long long>(m_completion_event->signaledValue()));
+					++escalations;
+				}
+
+				if (max_timeouts && timeouts >= max_timeouts)
+				{
+					rsx_log.error("Metal 4: %s waited %u s for completion value %llu, the event is at %llu",
+						what, std::max<u32>(timeout_seconds, 1u) * timeouts, value, m_completion_event->signaledValue());
+					return false;
+				}
+
+				continue;
+			}
+			}
+
+			break;
+		}
+
+		counters.wait_microseconds.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - wait_start).count()), std::memory_order_relaxed);
+		return true;
+	}
+
+	bool command_recorder::await_slot(const frame_slot& slot, const char* what)
+	{
+		return await_value(slot.completion_value, what);
+	}
+
+	bool command_recorder::wait_idle()
+	{
+
+		u64 target = 0;
+
+		for (const frame_slot& slot : m_slots)
+		{
+			target = std::max(target, slot.completion_value);
+		}
+
+		return await_value(target, "wait idle");
+	}
+
+	command_recorder::~command_recorder()
+	{
+		// G-3: the loss branch of shutdown skips command_recorder::shutdown(), and a
+		// present feedback block can arrive seconds later.  Null the recorder under
+		// the same lock the handler takes, so a late block skips it instead of
+		// dereferencing freed memory.  A handler that is already running holds the
+		// lock, so this waits for it to finish, which is bounded by one callback.
+		if (m_feedback)
+		{
+			std::lock_guard lock(m_feedback->lock);
+			m_feedback->recorder = nullptr;
+			m_feedback.reset();
+		}
+
+	}
+
+	bool command_recorder::shutdown(u32 timeout_seconds)
+	{
+
+		// Drain the ring before the objects go away (HLD-04 §2.4).  The wait is
+		// bounded: a commit whose signal never arrives must not hold the shutdown
+		// for ever, because the window close that owns this call would never return.
+		// G-1: unlike a renderer wait, this one may give up after the deadline.
+		u64 target = 0;
+
+		for (const frame_slot& slot : m_slots)
+		{
+			target = std::max(target, slot.completion_value);
+		}
+
+		const bool idle = await_value(target, "shutdown", std::max<u32>(timeout_seconds, 1), 1);
+
+		if (!idle)
+		{
+			u32 in_flight = 0;
+
+			for (const frame_slot& slot : m_slots)
+			{
+				in_flight += slot_idle(slot) ? 0u : 1u;
+			}
+
+			rsx_log.error("Metal 4: the frame ring did not drain in %u s, %u slot(s) still in flight; their objects are leaked rather than released",
+				recorder_feedback_timeout, in_flight);
+		}
+
+		// Releasing a slot whose GPU work is unfinished frees memory the queue may
+		// still read (DEVIATIONS-SYNC.md, SY3).  The process is closing, so leaking
+		// the objects is the safe choice.
+		if (idle)
+		{
+			for (frame_slot& slot : m_slots)
+			{
+				release_slot(slot);
+			}
+
+			// The staging buffer is read by the GPU, so it goes with the slots.
+			if (m_label_staging)
+			{
+				m_resources->defer_release(m_label_staging);
+				m_label_staging = nullptr;
+			}
+
+			if (m_resolve_params)
+			{
+				m_resources->defer_release(m_resolve_params);
+				m_resolve_params = nullptr;
+			}
+
+			// The queue would signal a released event on a late commit.
+			if (m_completion_event)
+			{
+				// A-3: the surface store and the release queue must stop reading the
+				// timeline before the event is released.
+				m_resources->set_rsx_event(nullptr);
+				m_completion_event->release();
+				m_completion_event = nullptr;
+			}
+		}
+
+		if (m_bswap16)
+		{
+			m_bswap16->release();
+			m_bswap16 = nullptr;
+		}
+
+		if (m_bswap32)
+		{
+			m_bswap32->release();
+			m_bswap32 = nullptr;
+		}
+
+		for (MTL::ComputePipelineState** state : { &m_swap_16, &m_index_convert })
+		{
+			if (*state)
+			{
+				(*state)->release();
+				*state = nullptr;
+			}
+		}
+
+		if (m_swap_library)
+		{
+			m_swap_library->release();
+			m_swap_library = nullptr;
+		}
+
+		if (m_depth_to_pack)
+		{
+			m_depth_to_pack->release();
+			m_depth_to_pack = nullptr;
+		}
+
+		if (m_pack_to_depth)
+		{
+			m_pack_to_depth->release();
+			m_pack_to_depth = nullptr;
+		}
+
+		if (m_convert_library)
+		{
+			m_convert_library->release();
+			m_convert_library = nullptr;
+		}
+
+		for (auto& [key, state] : m_resolve_pipelines)
+		{
+			if (state)
+			{
+				state->release();
+			}
+		}
+
+		m_resolve_pipelines.clear();
+
+		if (m_resolve_color_state)
+		{
+			m_resolve_color_state->release();
+			m_resolve_color_state = nullptr;
+		}
+
+		if (m_present_average_state)
+		{
+			m_present_average_state->release();
+			m_present_average_state = nullptr;
+		}
+
+		if (m_resolve_depth_state)
+		{
+			m_resolve_depth_state->release();
+			m_resolve_depth_state = nullptr;
+		}
+
+		if (m_resolve_library)
+		{
+			m_resolve_library->release();
+			m_resolve_library = nullptr;
+		}
+
+		// Feedback blocks can arrive after this point.  Wait for the ones already
+		// running, then null the recorder so a late block skips it instead of
+		// dereferencing freed state (L3).
+		if (m_feedback)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(recorder_feedback_timeout);
+			u32 spins = 0;
+
+			while (m_feedback->in_flight.load(std::memory_order_acquire))
+			{
+				if (++spins < 256)
+				{
+					utils::pause();
+					continue;
+				}
+
+				if (std::chrono::steady_clock::now() >= deadline)
+				{
+					rsx_log.error("Metal 4: commit feedback blocks did not drain; the recorder stays reachable");
+					break;
+				}
+
+				std::this_thread::sleep_for(std::chrono::microseconds(50));
+			}
+
+			std::lock_guard lock(m_feedback->lock);
+			m_feedback->recorder = nullptr;
+			m_feedback.reset();
+		}
+
+		m_device = nullptr;
+		m_queue = nullptr;
+		m_compiler = nullptr;
+		m_resources = nullptr;
+		m_lost = nullptr;
+		m_lifecycle = nullptr;
+		return idle;
+	}
+
+	bool command_recorder::begin_frame()
+	{
+		// C-21: act on any feedback that arrived since the last drain before the
+		// slot test, so a failed commit is classed as such here and the frame ring
+		// stops on the thread that owns it.
+		drain_feedback();
+		frame_slot& slot = m_slots[m_slot];
+
+		// The slot returns only after its last commit (HLD-04 §3.2).  The wait is
+		// bounded, because a feedback that never arrives must not stop the RSX
+		// thread (VKPresent.cpp:250 bounds the same wait with
+		// FRAME_PRESENT_TIMEOUT).
+		bool reported = true;
+		{
+
+			if (!slot_idle(slot))
+			{
+				reported = await_slot(slot, "begin frame");
+			}
+		}
+
+		if (!reported)
+		{
+			// L1: a slot whose commit never reported is not recycled.  Its
+			// allocator, the command buffers it handed out and every ring they read
+			// may still be in use, so resetting or freeing them is undefined.  The
+			// only safe action is to stop recording and report the loss; the core
+			// then stops issuing draws.
+			mark_device_lost("a frame slot did not complete", 0, loss_source::cpu_timeout);
+			return false;
+		}
+
+		// The frame clock must observe the completion before it is advanced to the
+		// new frame: the surface reuse test needs the value the GPU has reached,
+		// not the one the slot is about to record (A-3).
+		const u64 signaled = m_completion_event ? m_completion_event->signaledValue() : 0;
+		// A-5: a frame boundary retires every resource, so the segment's store
+		// elisions do not carry across it.
+		m_pass_graph.begin_segment();
+		m_resources->on_commit_complete(signaled);
+		m_resources->on_frame_begin(m_slot);
+
+		// R2: retire what the timeline has already passed, and stamp later releases
+		// with the value this frame's next commit will signal.
+		m_resources->collect_releases(signaled);
+
+
+		m_resources->set_open_commit_value(m_completion_sequence + 1);
+
+		// M-7: every heap in the empty list got there through a release that the
+		// timeline already passed (or through a release recorded before the first
+		// commit), so it is safe to reclaim now.  Waiting for the whole ring to go
+		// idle left the list uncollected for most of a session.
+		{
+
+			m_resources->garbage_collect();
+		}
+
+		{
+
+			// Every command buffer of the slot has completed, so the allocator can
+			// be reset and its buffers reused.  A slot is recycled once per frame;
+			// a mid-frame commit reuses the allocator without this reset (A1/R1).
+			if (!recycle_slot("begin frame"))
+			{
+				return false;
+			}
+
+			if (!next_buffer())
+			{
+				return false;
+			}
+
+			m_pending_count = 0;
+			m_encoder = nullptr;
+			++m_encoder_generation;
+			m_compute_encoder = nullptr;
+		}
+
+
+		return true;
+	}
+
+	void command_recorder::wait_for_event(MTL::Event* event, u64 value)
+	{
+		if (!m_queue || !event || !value)
+		{
+			return;
+		}
+
+		m_queue->wait(event, value);
+	}
+
+	void command_recorder::retain_pipeline(NS::Object* pipeline)
+	{
+		if (!pipeline)
+		{
+			return;
+		}
+
+		frame_slot& slot = m_slots[m_slot];
+
+		if (slot.last_retained == pipeline)
+		{
+			return;
+		}
+
+		pipeline->retain();
+		slot.retained_pipelines.push_back(pipeline);
+		slot.last_retained = pipeline;
+	}
+
+	void command_recorder::advance_completion(u64 value)
+	{
+		if (!m_completion_event || !value)
+		{
+			return;
+		}
+
+		// The event is monotone and shared with the present queue's waits, so only
+		// a forward step is legal and only a dropped commit needs one.
+		if (m_completion_event->signaledValue() < value)
+		{
+			m_completion_event->setSignaledValue(value);
+		}
+	}
+
+	void command_recorder::adopt_queue(MTL4::CommandQueue* queue)
+	{
+		if (!queue || queue == m_queue)
+		{
+			return;
+		}
+
+		m_queue = queue;
+
+		// Every encoder and command buffer of this frame belongs to the old queue,
+		// which will never run them.  They are dropped rather than closed: a
+		// close would emit barriers and store plans into a submission that cannot
+		// happen.  The slot's command buffers stay allocated; the next begin_frame
+		// resets the allocator that owns them.
+		m_encoder = nullptr;
+		m_compute_encoder = nullptr;
+		m_pass_encoder = nullptr;
+		m_pending_next_pass = nullptr;
+		m_encoder_writes = MTL::StageAll;
+		m_encoder_used = 0;
+		m_carried_producers = 0;
+		m_copy_write_count = 0;
+		m_copy_read_count = 0;
+		m_copy_writes_overflow = false;
+		m_copy_reads_overflow = false;
+		m_debug_group_open = false;
+		m_pending_count = 0;
+		m_pass_graph.begin_segment();
+
+		for (frame_slot& slot : m_slots)
+		{
+			// The failed commit never ran and every older one is on the dead queue.
+			// Nothing in flight can still be referencing the slot's rings.
+			slot.completion_value = 0;
+			slot.buffer_index = 0;
+			slot.upload_offset = 0;
+			slot.upload_idle_frames = 0;
+			slot.labels.clear();
+		}
+
+		m_last_hang_ns.store(0, std::memory_order_relaxed);
+	}
+
+	void command_recorder::mark_device_lost(const char* why, u64 waited_value, loss_source source)
+	{
+		// G-1: a CPU wait that times out is a late commit, not a lost device.  A
+		// stuck drawable, a closed lid or a thermally throttled frame makes the
+		// present queue late; await_value() keeps waiting and reports the long
+		// wait.  Only Metal signals -- GPU feedback or the removal notification --
+		// may latch the loss.  ST-3's GPU feedback is authoritative and is still
+		// never deferred.
+		if (classify_loss(source, true, 0) == loss_action::wait)
+		{
+			rsx_log.warning("Metal 4: %s is late, not lost; the wait continues", why);
+			return;
+		}
+
+		// G-9: report through the device's lifecycle, which is the only owner of
+		// the loss state.  The edge trigger lives there, so the fatal log is still
+		// written exactly once even when several subsystems see the same loss.
+		if (!m_lifecycle || m_lifecycle->note_loss())
+		{
+			if (m_lost)
+			{
+				m_lost->store(true, std::memory_order_release);
+			}
+
+			rsx_log.fatal("Metal 4: %s; the device is treated as lost", why);
+
+			// The submits that were in flight, oldest first.  A GPU hang has no
+			// identity of its own, so this is what tells the last few submissions
+			// apart: the hung one is the newest that never reported back, and the
+			// pass and ring counts beside it say whether it was busy or idle.
+			// Every field is atomic, so a reader on the feedback thread races no
+			// writer; `value` is published last with release ordering, so an entry
+			// that reads as live has its fields settled.
+			// The cursor names the next slot to write, so it is also the oldest
+			// entry: walking from it yields the ring in submission order.
+			const u32 cursor = m_recent_submit_cursor.load(std::memory_order_acquire);
+			const u64 signaled_now = m_completion_event ? m_completion_event->signaledValue() : 0;
+			const u64 now_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+
+
+			for (u32 i = 0; i < recent_submit_count; ++i)
+			{
+				const recent_submit& recent = m_recent_submits[(cursor + i) % recent_submit_count];
+				const u64 value = recent.value.load(std::memory_order_acquire);
+
+				if (!value)
+				{
+					continue;
+				}
+
+				const char* const what = recent.what.load(std::memory_order_relaxed);
+				const u64 submitted = recent.submitted_ns.load(std::memory_order_relaxed);
+				const f64 age_ms = (submitted && now_ns >= submitted) ? static_cast<f64>(now_ns - submitted) * 1e-6 : 0.0;
+
+				rsx_log.error("Metal 4: submit %llu (%s) %s age %.1f ms, slot %u, buffer %u, stamps %u, labels %u, upload %llu of %llu",
+					static_cast<unsigned long long>(value), what ? what : "?",
+					value <= signaled_now ? "done" : "PENDING", age_ms,
+					recent.index.load(std::memory_order_relaxed),
+					recent.buffer.load(std::memory_order_relaxed),
+					recent.stamps.load(std::memory_order_relaxed),
+					recent.labels.load(std::memory_order_relaxed),
+					static_cast<unsigned long long>(recent.upload.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(recent.capacity.load(std::memory_order_relaxed)));
+			}
+		}
+
+
+		if (m_lost)
+		{
+			m_lost->store(true, std::memory_order_release);
+		}
+
+		// 7.3: record the same loss in the device's lifecycle.  The state machine
+		// is edge-triggered, so the first reporter owns the single transition and
+		// later reporters (the present queue, a peer recorder) are no-ops.
+		if (m_lifecycle)
+		{
+			m_lifecycle->note_loss();
+		}
+	}
+
+
+	bool command_recorder::next_buffer()
+	{
+		frame_slot& slot = m_slots[m_slot];
+
+		if (device_lost())
+		{
+			return false;
+		}
+
+		if (slot.buffer_open)
+		{
+			return true;
+		}
+
+		// A1/N26: the pool is bounded.  A slot that has committed every pooled
+		// buffer awaits its own completion, resets the allocator and starts over at
+		// the first buffer.  The wait is safe here: `buffer_open` is false, so every
+		// pooled buffer is committed and the completion value covers all of them.
+		// The label staging region is not reset: the caller may be in the middle of
+		// flushing a staged batch, and the region is recycled only by the frame
+		// boundary or a read-back.
+		if (slot.buffer_index >= max_slot_command_buffers)
+		{
+			// PF-1: this is a full slot drain, so it is a counter, not a hidden
+			// cost.  The cap is high enough that reaching it means the frame really
+			// did commit 64 times.
+			stats::get().pool_waits.fetch_add(1, std::memory_order_relaxed);
+
+			if (!await_value(slot.completion_value, "command buffer pool"))
+			{
+				mark_device_lost("a command-buffer pool reset did not complete", 0, loss_source::cpu_timeout);
+				return false;
+			}
+
+			slot.allocator->reset();
+			slot.buffer_index = 0;
+		}
+
+		const u32 index = slot.buffer_index;
+
+		if (index >= slot.buffers.size())
+		{
+			slot.buffers.push_back(nullptr);
+		}
+
+		if (!slot.buffers[index])
+		{
+			slot.buffers[index] = m_device->newCommandBuffer();
+
+			if (!slot.buffers[index])
+			{
+				// L-15: a missing command buffer is an allocation failure the caller
+				// already handles as device loss; throwing here killed the process
+				// before the core could report it.
+				rsx_log.error("Metal 4: command buffer allocation failed");
+				return false;
+			}
+		}
+
+		slot.buffers[index]->beginCommandBuffer(slot.allocator);
+		++slot.buffer_index;
+		slot.buffer_open = true;
+		return true;
+	}
+
+	bool command_recorder::recycle_slot(const char* what)
+	{
+		frame_slot& slot = m_slots[m_slot];
+
+		if (!slot_idle(slot) && !await_slot(slot, what))
+		{
+			mark_device_lost("a frame slot did not complete", 0, loss_source::cpu_timeout);
+			return false;
+		}
+
+		slot.allocator->reset();
+		slot.buffer_index = 0;
+		slot.buffer_open = false;
+		slot.label_staging_offset = 0;
+		slot.resolve_params_offset = 0;
+
+		// P-11: shrink the ring to the high-water mark of the last few frames.
+		// The slot is idle, so the old buffer can be released on the timeline.
+		// M-1: the frame total, not the live offset, is what a mid-frame growth
+		// would otherwise undercount.
+		slot.upload_high_water = std::max(slot.upload_high_water, slot.frame_upload_bytes);
+		slot.frame_upload_bytes = 0;
+
+		if (++slot.upload_idle_frames >= 4 && slot.upload_buffer && !upload_ring_presize())
+		{
+			constexpr u64 initial_capacity = 1u << 20;
+			const u64 target = utils::align<u64>(std::max<u64>(initial_capacity, slot.upload_high_water * 2), 0x1000);
+
+			if (slot.upload_capacity > target * 2)
+			{
+				if (MTL::Buffer* shrunk = m_resources->new_buffer(target, MTL::StorageModeShared))
+				{
+					m_resources->defer_release(slot.upload_buffer);
+					slot.upload_buffer = shrunk;
+					slot.upload_capacity = target;
+				}
+			}
+
+			slot.upload_idle_frames = 0;
+			slot.upload_high_water = 0;
+		}
+
+		for (MTL::Buffer* transient : slot.transient_uploads)
+		{
+			m_resources->defer_release(transient);
+		}
+
+		slot.transient_uploads.clear();
+
+		// M-1: the spill chunk is retired with the slot that referenced it.
+		if (slot.spill_buffer)
+		{
+			m_resources->defer_release(slot.spill_buffer);
+			slot.spill_buffer = nullptr;
+			slot.spill_capacity = 0;
+			slot.spill_offset = 0;
+		}
+
+		slot.upload_offset = 0;
+
+		// C-27: the slot's last commit has completed, so no command buffer it
+		// handed out can still name a retained pipeline.
+		for (NS::Object* pipeline : slot.retained_pipelines)
+		{
+			pipeline->release();
+		}
+
+		slot.retained_pipelines.clear();
+		slot.last_retained = nullptr;
+		slot.labels.clear();
+		slot.committed_label_count = 0;
+		return true;
+	}
+
+	u64 command_recorder::commit_open_buffer(const char* what)
+	{
+
+		if (device_lost())
+		{
+			return 0;
+		}
+
+		frame_slot& slot = m_slots[m_slot];
+
+		// Whatever the caller deferred is carried by this commit.
+		m_label_dependencies.clear();
+
+		// A label recorded after the last pass belongs to this commit, and a copy
+		// opened for it must be closed before the buffer ends.
+		flush_label_writes();
+		close_encoder();
+
+		if (!slot.buffer_open)
+		{
+			return 0;
+		}
+
+		// The GPU is about to read guest memory that the CPU may still have a
+		// deferred mprotect for, so apply the queue before the commit.  It is a
+		// no-op when the queue is empty, and Vulkan does the same before it submits
+		// (VKGSRender.cpp:2536; C25).
+		rsx::mm_flush();
+		publish_residency();
+
+		{
+			slot.buffers[slot.buffer_index - 1]->endCommandBuffer();
+			slot.buffer_open = false;
+		}
+
+		const u64 value = commit_slot(slot, m_slot, slot.buffers[slot.buffer_index - 1], what);
+
+		// Every label staged so far is carried by this commit, so a later acquire
+		// on one of them needs this value rather than the open buffer.
+		slot.committed_label_count = static_cast<u32>(slot.labels.size());
+
+		return value;
+	}
+
+	u64 command_recorder::commit_readback_copy()
+	{
+		// P-3: the copy is the boundary.  `commit_open_buffer` closes the compute
+		// encoder the copy used and ends the buffer, so the value names a unit
+		// that contains the copy and nothing this frame encodes afterwards.  The
+		// map then waits for that value instead of a later, larger commit.
+		const u64 value = commit_open_buffer("readback");
+
+		if (value)
+		{
+			stats::get().readback_commits.fetch_add(1, std::memory_order_relaxed);
+			// A read materialised the attachments that the copy reads, so a store
+			// elision from the segment that just ended cannot apply to the next
+			// one (A-5).  `flush_for_readback` applies the same rule after its
+			// blocking wait; here the map performs the wait.
+			m_pass_graph.begin_segment();
+		}
+
+		return value;
+	}
+
+	void command_recorder::submit()
+	{
+
+		const u32 index = m_slot;
+		frame_slot& slot = m_slots[index];
+
+		// A label recorded after the last pass belongs to this commit, and the
+		// commit's value covers every chunk committed earlier in the frame.
+		const u64 submitted = commit_open_buffer("submit");
+
+
+		// The drawable is signalled only after the commit that fills it, so the
+		// present is ordered behind the frame (C7, HLD-03 §4.9).
+		if (m_drawable)
+		{
+			m_queue->signalDrawable(m_drawable);
+			m_drawable = nullptr;
+		}
+
+		// The rotation length was latched at init (N27); the per-slot rings stay
+		// sized to the maximum.
+		m_slot = (m_slot + 1) % m_frames_in_flight;
+
+	}
+
+	void command_recorder::flush_for_readback()
+	{
+
+		// A readback must observe the copy it encoded.  The commit ends the open
+		// buffer and returns the value the queue will signal; earlier chunks of
+		// the slot are ordered before it.  When nothing is open (a local task
+		// outside a frame) the last commit is the one to await.
+		const u64 value = commit_open_buffer("readback");
+		frame_slot& slot = m_slots[m_slot];
+		const u64 target = value ? value : slot.completion_value;
+
+
+		if (!await_value(target, "read-back"))
+		{
+			mark_device_lost("a read-back commit did not complete", 0, loss_source::cpu_timeout);
+			return;
+		}
+
+		// A-5: the readback materialised the attachments, so the elisions of the
+		// segment that just ended cannot apply to the next one.
+		m_pass_graph.begin_segment();
+
+		// The completion proves every commit that referenced the slot's label
+		// staging region done, so the region can be reused and its addresses
+		// retired (A1/R1).
+		slot.label_staging_offset = 0;
+		slot.labels.clear();
+		slot.committed_label_count = 0;
+
+
+		// The next encoder begins the slot's next buffer lazily; a readback does
+		// not reset the allocator or reopen one eagerly (A1/R1).
+		m_encoder = nullptr;
+		++m_encoder_generation;
+		m_compute_encoder = nullptr;
+	}
+
+	void command_recorder::request_commit(std::chrono::steady_clock::time_point due)
+	{
+		// The commit must not split the pass that is open: the draw's attachment
+		// state would name a closed encoder, and every hint would pay a tile store
+		// and a reload.  Deferring to the next pass boundary reuses the path a
+		// label commit already takes there, and a read that no pass intervenes in
+		// commits on its own, so the result is unchanged.  Registering the same
+		// request again only tightens its deadline.
+		m_label_dependencies.request_commit(open_commit_value(), due);
+	}
+
+	void command_recorder::set_present_drawable(MTL::Drawable* drawable)
+	{
+
+		// The wait must precede the encoding, because the drawable's texture is the
+		// copy destination.
+		if (drawable)
+		{
+			{
+				m_queue->wait(drawable);
+			}
+		}
+
+		m_drawable = drawable;
+	}
+
+
+	pass_graph::pass_use command_recorder::describe_pass(const MTL4::RenderPassDescriptor* descriptor)
+	{
+		pass_graph::pass_use use{};
+
+		if (!descriptor)
+		{
+			return use;
+		}
+
+		// The render area is what a store writes and what a later clear covers.
+		// The texture may be larger, so the key carries the area, not the image.
+		const u32 width = static_cast<u32>(std::max<NS::UInteger>(descriptor->renderTargetWidth(), 1));
+		const u32 height = static_cast<u32>(std::max<NS::UInteger>(descriptor->renderTargetHeight(), 1));
+
+		MTL::RenderPassColorAttachmentDescriptorArray* colors = descriptor->colorAttachments();
+
+		for (u32 index = 0; colors && index < pass_graph::color_capacity; ++index)
+		{
+			MTL::RenderPassColorAttachmentDescriptor* attachment = colors->object(index);
+			MTL::Texture* texture = attachment ? attachment->texture() : nullptr;
+
+			if (!texture)
+			{
+				continue;
+			}
+
+			pass_graph::attachment_use& entry = use.color[use.color_count++];
+			entry.index = index;
+			entry.key.image = reinterpret_cast<u64>(texture);
+			entry.key.level = static_cast<u32>(attachment->level());
+			entry.key.slice = static_cast<u32>(attachment->slice());
+			entry.key.depth_plane = static_cast<u32>(attachment->depthPlane());
+			entry.key.width = width;
+			entry.key.height = height;
+			entry.loads = attachment->loadAction() == MTL::LoadActionLoad;
+			entry.stores = attachment->storeAction() != MTL::StoreActionDontCare;
+			entry.resolves = attachment->resolveTexture() != nullptr;
+			entry.transient = texture->storageMode() == MTL::StorageModeMemoryless;
+			entry.bytes = static_cast<u64>(width) * height *
+				static_cast<u64>(std::max<NS::UInteger>(texture->sampleCount(), 1)) *
+				pass_graph::texel_size(static_cast<u64>(texture->pixelFormat()));
+		}
+
+		MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
+		MTL::Texture* depth_texture = depth ? depth->texture() : nullptr;
+
+		if (depth_texture)
+		{
+			use.has_depth = true;
+			use.depth.key.image = reinterpret_cast<u64>(depth_texture);
+			use.depth.key.level = static_cast<u32>(depth->level());
+			use.depth.key.slice = static_cast<u32>(depth->slice());
+			use.depth.key.depth_plane = static_cast<u32>(depth->depthPlane());
+			use.depth.key.width = width;
+			use.depth.key.height = height;
+			use.depth.loads = depth->loadAction() == MTL::LoadActionLoad;
+			use.depth.stores = depth->storeAction() != MTL::StoreActionDontCare;
+			use.depth.resolves = depth->resolveTexture() != nullptr;
+			use.depth.transient = depth_texture->storageMode() == MTL::StorageModeMemoryless;
+			use.depth.bytes = static_cast<u64>(width) * height *
+				static_cast<u64>(std::max<NS::UInteger>(depth_texture->sampleCount(), 1)) *
+				pass_graph::texel_size(static_cast<u64>(depth_texture->pixelFormat()));
+		}
+
+		MTL::RenderPassStencilAttachmentDescriptor* stencil = descriptor->stencilAttachment();
+		MTL::Texture* stencil_texture = stencil ? stencil->texture() : nullptr;
+
+		if (stencil_texture)
+		{
+			use.has_stencil = true;
+			use.stencil.key.image = reinterpret_cast<u64>(stencil_texture);
+			use.stencil.key.level = static_cast<u32>(stencil->level());
+			use.stencil.key.slice = static_cast<u32>(stencil->slice());
+			use.stencil.key.depth_plane = static_cast<u32>(stencil->depthPlane());
+			use.stencil.key.width = width;
+			use.stencil.key.height = height;
+			use.stencil.loads = stencil->loadAction() == MTL::LoadActionLoad;
+			use.stencil.stores = stencil->storeAction() != MTL::StoreActionDontCare;
+			use.stencil.resolves = stencil->resolveTexture() != nullptr;
+			use.stencil.transient = stencil_texture->storageMode() == MTL::StorageModeMemoryless;
+			use.stencil.bytes = static_cast<u64>(width) * height *
+				static_cast<u64>(std::max<NS::UInteger>(stencil_texture->sampleCount(), 1));
+		}
+
+		return use;
+	}
+
+	MTL4::RenderCommandEncoder* command_recorder::open_pass(const MTL4::RenderPassDescriptor* descriptor, MTL4::RenderEncoderOptions options)
+	{
+
+		// The pass boundary is the natural place for a label batch: no open pass is
+		// split, and the writes are ordered before the pass's load actions.
+		// P-8: labels are batched into the commit, not flushed at every pass
+		// boundary.  A label's queue barrier already orders it behind all prior
+		// work, so encoding it later preserves the release and saves the copy
+		// encoder (and the pass split it caused).  The commit path still flushes.
+
+		// A-5: describe the pass that is about to open.  The pass that closes at
+		// this boundary learns whether its attachments are overwritten without a
+		// read, so its store can be elided.  Reading the descriptor here, rather
+		// than accepting a caller-built set, is what makes internal resolve and
+		// conversion passes part of the same graph.
+		const pass_graph::pass_use next = describe_pass(descriptor);
+		m_pending_next_pass = &next;
+		close_encoder();
+		m_pending_next_pass = nullptr;
+
+		// A back-end release asked for its label at the next boundary instead of
+		// splitting the pass it arrived in (A2).  The pass is closed now, so this
+		// commit costs nothing extra.
+		if (m_label_dependencies.pending())
+		{
+			commit_open_buffer("label boundary");
+		}
+
+		if (!next_buffer())
+		{
+			return nullptr;
+		}
+
+		MTL4::RenderCommandEncoder* encoder = m_slots[m_slot].buffers[m_slots[m_slot].buffer_index - 1]->renderCommandEncoder(descriptor, options);
+		m_encoder = encoder;
+		++m_encoder_generation;
+		++m_pass_serial;
+		m_pass_encoder = encoder;
+		stats::get().render_encoders.fetch_add(1, std::memory_order_relaxed);
+		// A-5: this pass is now the one the next boundary plans for.  A pass with
+		// no attachment (a resolve with a DontCare target, or a conversion) is
+		// still recorded, so the next boundary sees the exact command order.
+		if (encoder)
+		{
+			m_pass_graph.begin_pass(next);
+		}
+
+		if (g_cfg.video.metal_diagnostics)
+		{
+			// A constant CFString, so this needs no autorelease pool on the RSX
+			// thread and owns nothing to release.
+			encoder->pushDebugGroup(MTLSTR("RSX pass"));
+			m_debug_group_open = true;
+		}
+		// A pass writes its attachments through the fragment/tile stages, and a
+		// vertex-stage image write is still a pass write (R3).
+		m_encoder_writes = MTL::StageVertex | MTL::StageFragment | MTL::StageTile;
+		m_encoder_used = 0;
+		return encoder;
+	}
+
+	MTL4::ComputeCommandEncoder* command_recorder::open_compute()
+	{
+
+		// Labels stay batched for the commit (P-8); this encoder is the caller's
+		// copy and does not need to carry them.
+		return open_copy_encoder(nullptr, 0, 0);
+	}
+
+	MTL4::ComputeCommandEncoder* command_recorder::open_compute(const void* target, u64 offset, u64 size,
+		const void* read)
+	{
+
+		// Labels stay batched for the commit (P-8).
+		return open_copy_encoder(target, offset, size, read);
+	}
+
+	bool command_recorder::copy_writes_overlap(const void* resource, u64 offset, u64 size) const
+	{
+		if (!resource || m_copy_writes_overflow)
+		{
+			return true;
+		}
+
+		const bool whole = (size == ~0ull);
+		const u64 end = whole ? ~0ull : offset + size;
+
+		if (end < offset)
+		{
+			return true;
+		}
+
+		for (usz index = 0; index < m_copy_write_count; ++index)
+		{
+			const copy_write& write = m_copy_writes[index];
+
+			if (write.resource != resource)
+			{
+				continue;
+			}
+
+			const bool write_whole = (write.size == ~0ull);
+			const u64 write_end = write_whole ? ~0ull : write.offset + write.size;
+
+			if (write_end < write.offset || (offset < write_end && write.offset < end))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	void command_recorder::note_copy_write(const void* resource, u64 offset, u64 size, MTL::Stages stages)
+	{
+		if (!resource)
+		{
+			// An unnamed write cannot be compared with a later one, so the set is
+			// unusable from here on and every reuse keeps its barrier.
+			m_copy_writes_overflow = true;
+			return;
+		}
+
+		// PF-6: the same range can be written more than once in an encoder (an
+		// open then a dispatch over the same buffer).  Its producers are the union,
+		// so the later edge waits for everything that wrote it.
+		for (usz index = 0; index < m_copy_write_count; ++index)
+		{
+			copy_write& write = m_copy_writes[index];
+
+			if (write.resource == resource && write.offset == offset && write.size == size)
+			{
+				write.stages |= stages;
+				return;
+			}
+		}
+
+		if (m_copy_write_count >= copy_write_capacity)
+		{
+			m_copy_writes_overflow = true;
+			return;
+		}
+
+		m_copy_writes[m_copy_write_count++] = { resource, offset, size, stages };
+	}
+
+	MTL::Stages command_recorder::copy_write_stages(const void* resource, u64 offset, u64 size) const
+	{
+		if (!resource || m_copy_writes_overflow)
+		{
+			return MTL::StageBlit | MTL::StageDispatch;
+		}
+
+		const bool whole = (size == ~0ull);
+		const u64 end = whole ? ~0ull : offset + size;
+
+		if (end < offset)
+		{
+			return MTL::StageBlit | MTL::StageDispatch;
+		}
+
+		MTL::Stages stages = static_cast<MTL::Stages>(0);
+
+		for (usz index = 0; index < m_copy_write_count; ++index)
+		{
+			const copy_write& write = m_copy_writes[index];
+
+			if (write.resource != resource)
+			{
+				continue;
+			}
+
+			const bool write_whole = (write.size == ~0ull);
+			const u64 write_end = write_whole ? ~0ull : write.offset + write.size;
+
+			if (write_end < write.offset || (offset < write_end && write.offset < end) || write_whole)
+			{
+				stages |= write.stages;
+			}
+		}
+
+		return stages ? stages : (MTL::StageBlit | MTL::StageDispatch);
+	}
+
+	bool command_recorder::copy_reads_overlap(const void* resource, u64 offset, u64 size) const
+	{
+		if (!resource || m_copy_reads_overflow)
+		{
+			return true;
+		}
+
+		const bool whole = (size == ~0ull);
+		const u64 end = whole ? ~0ull : offset + size;
+
+		if (end < offset)
+		{
+			return true;
+		}
+
+		for (usz index = 0; index < m_copy_read_count; ++index)
+		{
+			const copy_write& read = m_copy_reads[index];
+
+			if (read.resource != resource)
+			{
+				continue;
+			}
+
+			const bool read_whole = (read.size == ~0ull);
+			const u64 read_end = read_whole ? ~0ull : read.offset + read.size;
+
+			if (read_end < read.offset || (offset < read_end && read.offset < end))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	void command_recorder::note_copy_read(const void* resource, u64 offset, u64 size)
+	{
+		if (!resource)
+		{
+			m_copy_reads_overflow = true;
+			return;
+		}
+
+		if (m_copy_read_count >= copy_write_capacity)
+		{
+			m_copy_reads_overflow = true;
+			return;
+		}
+
+		m_copy_reads[m_copy_read_count++] = { resource, offset, size };
+	}
+
+	MTL4::ComputeCommandEncoder* command_recorder::open_copy_encoder(const void* target, u64 offset, u64 size,
+		const void* read)
+	{
+		// A compute encoder is reused for consecutive copies, so a texture upload
+		// of N units costs one encoder rather than N (HLD-04 §3.1).
+		if (m_compute_encoder)
+		{
+			// Metal 4 rule: commands inside one compute encoder may run
+			// concurrently.  barrierAfterQueueStages only waits for earlier
+			// encoders, and barrierAfterStages only blocks later ones, so neither
+			// orders two copies that share this encoder.  A clear followed by an
+			// upload would otherwise race and publish a partially written image
+			// that changes from frame to frame (S1).
+			//
+			// MR1: when the caller names the resource this command writes, the edge
+			// is only needed if that write overlaps one already issued in this
+			// encoder.  Uploads of different textures are disjoint, which is the
+			// common batch.  A command that also reads a resource keeps the edge
+			// when an earlier command wrote that resource, because a read must never
+			// be reordered ahead of the write it depends on (a resolve chain that
+			// copies A->B then B->C).
+			const bool write_hit = !target || copy_writes_overlap(target, offset, size) ||
+				copy_reads_overlap(target, offset, size);
+			const bool read_hit = read && copy_writes_overlap(read, 0, ~0ull);
+
+			if (write_hit || read_hit)
+			{
+				// PF-6: the earlier writes name their own producer stages, so an
+				// encoder that only blitted does not wait for a dispatch stage its
+				// write never used, and vice versa.
+				MTL::Stages producers = static_cast<MTL::Stages>(0);
+
+				if (write_hit)
+				{
+					producers |= copy_write_stages(target, offset, size);
+				}
+
+				if (read_hit)
+				{
+					producers |= copy_write_stages(read, 0, ~0ull);
+				}
+
+				if (!producers)
+				{
+					producers = MTL::StageBlit | MTL::StageDispatch;
+				}
+
+				m_compute_encoder->barrierAfterEncoderStages(
+					producers,
+					MTL::StageBlit | MTL::StageDispatch,
+					MTL4::VisibilityOptionDevice);
+
+				// The edge orders every earlier access, so both sets restart at this
+				// command.
+				m_copy_write_count = 0;
+				m_copy_writes_overflow = false;
+				m_copy_read_count = 0;
+				m_copy_reads_overflow = false;
+			}
+
+			note_copy_write(target, offset, size);
+
+			if (read)
+			{
+				note_copy_read(read, 0, ~0ull);
+			}
+			// A-5: a copy is a segment command the graph accounts for, so the
+			// overlay can compare the copy traffic with the attachment traffic.
+			m_pass_graph.note_copy(size == ~0ull ? 0 : size);
+			return m_compute_encoder;
+		}
+
+		if (!next_buffer())
+		{
+			return nullptr;
+		}
+
+		close_encoder();
+
+		MTL4::ComputeCommandEncoder* encoder = m_slots[m_slot].buffers[m_slots[m_slot].buffer_index - 1]->computeCommandEncoder();
+		m_encoder = encoder;
+		++m_encoder_generation;
+		m_compute_encoder = encoder;
+		stats::get().compute_encoders.fetch_add(1, std::memory_order_relaxed);
+		m_encoder_writes = MTL::StageBlit | MTL::StageDispatch;
+		// A compute encoder is opened to carry a copy or a dispatch, so its work is
+		// always present; this also means a carried producer reaches a real
+		// consumer instead of being dropped on it.
+		m_encoder_used = MTL::StageBlit | MTL::StageDispatch;
+
+		// A fresh encoder carries no reads or writes.
+		m_copy_write_count = 0;
+		m_copy_read_count = 0;
+		m_copy_writes_overflow = false;
+		m_copy_reads_overflow = false;
+		note_copy_write(target, offset, size);
+
+		if (read)
+		{
+			note_copy_read(read, 0, ~0ull);
+		}
+		// A-5: account the copy in the open segment.
+		m_pass_graph.note_copy(size == ~0ull ? 0 : size);
+
+		return encoder;
+	}
+
+	command_recorder::upload_allocation command_recorder::alloc_upload(u64 size, u64 alignment)
+	{
+		upload_allocation result{};
+
+		if (!size || device_lost())
+		{
+			return result;
+		}
+
+		// The ring starts small and doubles; a frame that uploads more grows once
+		// rather than paying a heap search per upload.
+		static constexpr u64 initial_capacity = 1u << 20;
+		static constexpr u64 max_capacity = 64u << 20;
+		static constexpr u64 spill_chunk = 16u << 20;
+
+		frame_slot& slot = m_slots[m_slot];
+		const u64 align = std::max<u64>(alignment ? alignment : 1u, 1u);
+		u64 offset = utils::align<u64>(slot.upload_offset, align);
+
+		// M-1: bump out of a spill chunk.  The chunk is reused until full and then
+		// retired to the slot's transient list, so a frame that uploads more than
+		// the ring cap pays one bounded allocation per 16 MB instead of one per
+		// upload and never grows the per-slot ring past the cap.
+		const auto spill_alloc = [&](u64 needed) -> upload_allocation
+		{
+			upload_allocation spilled{};
+			u64 spill_offset = utils::align<u64>(slot.spill_offset, align);
+
+			if (!slot.spill_buffer || spill_offset + needed < spill_offset ||
+				spill_offset + needed > slot.spill_capacity)
+			{
+				const u64 capacity = utils::align<u64>(std::max<u64>(spill_chunk, needed), 0x1000);
+				MTL::Buffer* buffer = m_resources->new_buffer(capacity, MTL::StorageModeShared);
+
+				if (!buffer)
+				{
+					rsx_log.error("Metal 4: the %llu byte upload spill buffer could not be created",
+						static_cast<unsigned long long>(capacity));
+					return spilled;
+				}
+
+				// The previous chunk may still be read by this slot's command
+				// buffers, so it joins the transient list released at recycle.
+				if (slot.spill_buffer)
+				{
+					slot.transient_uploads.push_back(slot.spill_buffer);
+				}
+
+				slot.spill_buffer = buffer;
+				slot.spill_capacity = capacity;
+				slot.spill_offset = 0;
+				spill_offset = 0;
+			}
+
+			slot.spill_offset = spill_offset + needed;
+			slot.frame_upload_bytes += needed;
+			spilled.buffer = slot.spill_buffer;
+			spilled.offset = spill_offset;
+			spilled.data = static_cast<u8*>(slot.spill_buffer->contents()) + spill_offset;
+
+			return spilled;
+		};
+
+		// P-11: a one-off upload larger than the cap gets its own buffer instead
+		// of growing all three slots to that spike's size.
+		if (size + align > max_capacity)
+		{
+			return spill_alloc(size);
+		}
+
+		if (!slot.upload_buffer || offset + size < offset || offset + size > slot.upload_capacity)
+		{
+			// The ring is capped.  When the remaining space cannot hold this
+			// upload, use the spill chunk rather than doubling the ring.
+			if (slot.upload_buffer && slot.upload_offset && offset + size > max_capacity)
+			{
+				return spill_alloc(size);
+			}
+
+			u64 capacity = std::max<u64>({ size + align, initial_capacity, slot.upload_capacity * 2 });
+			capacity = utils::align<u64>(std::min<u64>(capacity, max_capacity), 0x1000);
+
+			MTL::Buffer* buffer = m_resources->new_buffer(capacity, MTL::StorageModeShared);
+
+			if (!buffer)
+			{
+				rsx_log.error("Metal 4: the %llu byte upload ring could not be created",
+					static_cast<unsigned long long>(capacity));
+				return result;
+			}
+
+			// The old buffer may still be referenced by this slot's command
+			// buffers; the release waits for the next commit, which covers them.
+			if (slot.upload_buffer)
+			{
+				m_resources->defer_release(slot.upload_buffer);
+			}
+
+			slot.upload_buffer = buffer;
+			slot.upload_capacity = capacity;
+			slot.upload_offset = 0;
+			offset = 0;
+		}
+
+		void* data = static_cast<u8*>(slot.upload_buffer->contents()) + offset;
+
+		if (!data)
+		{
+			return result;
+		}
+
+		slot.upload_offset = offset + size;
+		slot.frame_upload_bytes += size;
+		result.buffer = slot.upload_buffer;
+		result.offset = offset;
+		result.data = data;
+		return result;
+	}
+
+	bool command_recorder::write_label(u32 address, u32 value)
+	{
+		MTL::Buffer* guest = m_resources->guest_buffer();
+
+		// The guest window is one buffer and a guest address is its offset
+		// (HLD-02 §3.5).  A misaligned or out-of-window label cannot be written by
+		// the GPU, so the caller stores it on the CPU instead.
+		if (!guest || (address & 3) || address > guest->length() || guest->length() - address < sizeof(u32))
+		{
+			return false;
+		}
+
+		if (!next_buffer())
+		{
+			return false;
+		}
+
+		frame_slot& slot = m_slots[m_slot];
+
+		if (slot.label_staging_offset + sizeof(u32) > label_staging_bytes)
+		{
+			// The region is rewritten only once every commit that reads it has
+			// completed, so the slot commits and waits once.  The read-back resets
+			// the staging offset and the label list.
+
+			flush_for_readback();
+
+			if (device_lost())
+			{
+				return false;
+			}
+		}
+
+		const u32 offset = m_slot * label_staging_bytes + slot.label_staging_offset;
+		std::memcpy(static_cast<u8*>(m_label_staging->contents()) + offset, &value, sizeof(u32));
+		m_pending_labels[m_pending_count++] = address;
+		slot.labels.push_back(address);
+		slot.label_staging_offset += sizeof(u32);
+
+
+		return true;
+	}
+
+	void command_recorder::commit_pending_labels()
+	{
+
+		// The GPU writes the labels when it runs this commit.  The guest is the one
+		// waiting, so the RSX thread does not: the next encoder begins a fresh
+		// buffer from the same allocator, and `sync_label` awaits the value this
+		// commit returns (A1/R1).
+		commit_open_buffer("label commit");
+	}
+
+	bool command_recorder::sync_label(u32 address)
+	{
+		bool waited = false;
+
+		for (u32 index = 0; index < frame_slot_count; ++index)
+		{
+			frame_slot& slot = m_slots[index];
+
+			bool has_address = false;
+			bool uncommitted = false;
+
+			for (u32 i = 0; i < slot.labels.size(); ++i)
+			{
+				if (slot.labels[i] != address)
+				{
+					continue;
+				}
+
+				has_address = true;
+				uncommitted |= (i >= slot.committed_label_count);
+			}
+
+			if (!has_address)
+			{
+				continue;
+			}
+
+			if (index == m_slot && uncommitted)
+			{
+				// The label is in the open buffer: still staged, or flushed at a
+				// pass boundary.  It has not reached the GPU, so commit the buffer
+				// and await the value this commit returns.
+
+				const u64 value = commit_open_buffer("label wait");
+				const u64 target = value ? value : slot.completion_value;
+
+				if (!await_value(target, "label wait"))
+				{
+					mark_device_lost("a label commit did not complete", 0, loss_source::cpu_timeout);
+				}
+				else
+				{
+					waited = true;
+				}
+			}
+			else if (!slot_idle(slot))
+			{
+				// The label is in a committed buffer of this slot (or an earlier
+				// slot).  A later commit of the slot proves it visible.
+
+				if (!await_slot(slot, "label wait"))
+				{
+					mark_device_lost("a label commit did not complete", 0, loss_source::cpu_timeout);
+				}
+				else
+				{
+					waited = true;
+				}
+			}
+
+			// Every committed label of the slot is now visible: the wait above was
+			// for the slot's last commit, which the serialized queue orders after
+			// them all.  A label staged in the current slot's open buffer has not
+			// been committed yet, so that slot keeps it (R3-31).
+			if (index == m_slot)
+			{
+				const u32 committed = std::min<u32>(slot.committed_label_count,
+					static_cast<u32>(slot.labels.size()));
+				slot.labels.erase(slot.labels.begin(), slot.labels.begin() + committed);
+			}
+			else
+			{
+				slot.labels.clear();
+			}
+
+			slot.committed_label_count = 0;
+		}
+
+		return waited;
+	}
+
+	void command_recorder::publish_residency()
+	{
+		// A buffer that names an allocation the set has not published reads zeros in
+		// silence (HLD-02 F1), so the set is committed before the buffer is.
+		if (m_resources)
+		{
+			m_resources->flush_residency();
+		}
+	}
+
+	void command_recorder::flush_label_writes()
+	{
+		if (!m_pending_count)
+		{
+			return;
+		}
+
+
+		// The encoder opens first: opening it can begin a new command buffer, and
+		// the batch that survives that is the one this copy must encode.
+		// The label batch writes guest memory, whose resource this side does not
+		// name, so the barrier stays unconditional (MR1).
+		MTL4::ComputeCommandEncoder* encoder = open_copy_encoder(nullptr, 0, 0);
+
+		if (!encoder)
+		{
+			// The device is lost; no label can reach the guest from here.
+			m_pending_count = 0;
+			return;
+		}
+
+		frame_slot& slot = m_slots[m_slot];
+		const u32 first = slot.label_staging_offset - m_pending_count * sizeof(u32);
+
+
+		// A label is a release, so the write must not run before the work encoded
+		// ahead of it.  One queue-scope barrier covers the whole batch (HLD-03 §2.1).
+		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
+
+		for (u32 i = 0; i < m_pending_count; ++i)
+		{
+			// A label page has its own import, made after the CPU mapped the page,
+			// because the application-lifetime window keeps the GPU on the physical
+			// page that existed when it was created (L136).  An address outside the
+			// window falls back to the window itself.
+			u32 dst_offset = 0;
+			MTL::Buffer* dst = m_resources->label_buffer(m_pending_labels[i], dst_offset);
+
+			if (!dst)
+			{
+				dst = m_resources->guest_buffer();
+				dst_offset = m_pending_labels[i];
+			}
+
+			encoder->copyFromBuffer(m_label_staging, m_slot * label_staging_bytes + first + i * sizeof(u32),
+				dst, dst_offset, sizeof(u32));
+		}
+
+
+		m_pending_count = 0;
+	}
+
+	// A-5: apply the store plan the graph chose for the pass that is closing.  A
+	// false entry is a demonstrated overwrite, so its tile never has to be
+	// written; every true entry keeps the descriptor's Store (and any resolve it
+	// carries).  Called before endEncoding(), the last point Metal 4 accepts a
+	// store action.
+	void command_recorder::apply_store_plan(MTL4::RenderCommandEncoder* encoder, const pass_graph::store_plan& plan,
+		const pass_graph::pass_use& pass)
+	{
+		if (!encoder)
+		{
+			return;
+		}
+
+		// B-4: every pass opens with StoreActionUnknown, so the action must be set
+		// here for every attachment, not only for the elided ones.  A false plan
+		// entry is a demonstrated overwrite (DontCare); a true entry restores the
+		// store the descriptor intended, and a resolve keeps its resolve action.
+		// A transient (memoryless) attachment always compiles to DontCare: it has
+		// no memory to store, and the empty plan of a stale-graph close must not
+		// turn it into a store either (REVIEW VI §7.5).
+		auto action_for = [](bool keep, bool resolves)
+		{
+			if (!keep)
+			{
+				return MTL::StoreActionDontCare;
+			}
+
+			return resolves ? MTL::StoreActionStoreAndMultisampleResolve : MTL::StoreActionStore;
+		};
+
+		for (u32 index = 0; index < pass.color_count; ++index)
+		{
+			const pass_graph::attachment_use& use = pass.color[index];
+
+			// A descriptor that already declares DontCare cannot be changed: Metal
+			// treats a non-Unknown store action as final (B-4).
+			if (!use.stores)
+			{
+				continue;
+			}
+
+			encoder->setColorStoreAction(action_for(plan.color_store[index] && !use.transient, use.resolves), use.index);
+		}
+
+		if (pass.has_depth && pass.depth.stores)
+		{
+			encoder->setDepthStoreAction(action_for(plan.depth_store && !pass.depth.transient, pass.depth.resolves));
+		}
+
+		if (pass.has_stencil && pass.stencil.stores)
+		{
+			encoder->setStencilStoreAction(action_for(plan.stencil_store && !pass.stencil.transient, pass.stencil.resolves));
+		}
+	}
+
+	void command_recorder::close_encoder()
+	{
+		if (m_encoder)
+		{
+			// A-5: the pass about to end chooses its store actions here, while the
+			// encoder is still open.  `m_pending_next_pass` is the pass that asked
+			// for this boundary; null (a copy, readback, submit or frame end) keeps
+			// every store.  The graph only elides a store it can prove the next pass
+			// overwrites without reading.  The encoder is checked against the one
+			// the graph recorded, so a stale graph can never retarget a compute
+			// encoder.
+			if (m_pass_graph.pass_open())
+			{
+				if (m_encoder == static_cast<MTL4::CommandEncoder*>(m_pass_encoder))
+				{
+					const pass_graph::store_plan plan = m_pass_graph.plan_boundary(m_pending_next_pass);
+					apply_store_plan(m_pass_encoder, plan, m_pass_graph.open_pass_use());
+				}
+				else if (m_pass_encoder)
+				{
+					// B-4: the pass opened Unknown, so it must still be told to store
+					// everything even when the graph cannot prove an overwrite.
+					apply_store_plan(m_pass_encoder, pass_graph::store_plan{}, m_pass_graph.open_pass_use());
+				}
+
+				m_pass_graph.end_pass();
+			}
+
+			m_pass_encoder = nullptr;
+			const bool next_is_render_pass = m_pending_next_pass != nullptr;
+			m_pending_next_pass = nullptr;
+
+
+			// The encoder boundary is the backstop the rest of the backend relies on:
+			// Metal 4 tracks no hazards, so once this encoder ends, nothing else in the
+			// backend is obliged to reconstruct what it wrote.  StageAll includes the
+			// tile stage, so a stored attachment is ordered even when the producer was
+			// a render pass's tile flush (L202 question (a); KK does the same in
+			// end_encoder, kk_cmd_buffer.c:266).  A-5 names the producer: only the
+			// stages this encoder actually wrote.
+			//
+			// C-1: the consumer can only be narrowed when the successor is known.
+			// A submit, readback, label commit or compute open sets no pending pass,
+			// and the render pass in the next command buffer or frame would then have
+			// no edge at all.  Unknown therefore takes the full backstop; a known
+			// render pass takes vertex, fragment and the tile load/store stage.
+			const MTL::Stages consumer_stages = next_is_render_pass
+				? (MTL::StageVertex | MTL::StageFragment | MTL::StageTile)
+				: MTL::StageAll;
+			// C-5: Metal drops a barrier for a consumer stage with no work.  If this
+			// encoder recorded no draw or copy, carry its producer set (and anything
+			// already carried) to the next boundary.  The next consumer then sees an
+			// edge even when this encoder was an empty pass between two dispatches.
+			const MTL::Stages producers = m_encoder_writes | m_carried_producers;
+			emit_producer_barrier(m_encoder,
+				barrier_spec{ producers, consumer_stages, MTL4::VisibilityOptionDevice, true });
+
+			// A known render pass may be empty, so keep the set for its close.  A
+			// consumer with work, or an unknown successor (already covered by the
+			// full StageAll backstop), ends the carry.
+			m_carried_producers = (next_is_render_pass && !m_encoder_used) ? producers : 0;
+			m_encoder_used = 0;
+
+			if (m_debug_group_open)
+			{
+				m_encoder->popDebugGroup();
+				m_debug_group_open = false;
+			}
+
+			m_encoder->endEncoding();
+			m_encoder = nullptr;
+			++m_encoder_generation;
+		}
+
+		m_compute_encoder = nullptr;
+		m_copy_write_count = 0;
+		m_copy_writes_overflow = false;
+		m_copy_read_count = 0;
+		m_copy_reads_overflow = false;
+		m_pending_next_pass = nullptr;
+		m_pass_encoder = nullptr;
+	}
+
+	u64 command_recorder::commit_slot(frame_slot& slot, u32 index, MTL4::CommandBuffer* buffer, const char* what)
+	{
+		stats::get().commits.fetch_add(1, std::memory_order_relaxed);
+		// C-21: the feedback ring is drained on this thread, so a commit does not
+		// run ahead of a failure the previous one already reported.
+		drain_feedback();
+		// A commit takes its own options, and Metal keeps them until the feedback is
+		// delivered, so one instance serves one commit (Apple, MTL4CommitOptions and
+		// MTL4CommandQueue::commit; KK builds one per submit in kk_queue_commit).  A
+		// reused instance delivers feedback for its first commit alone, which leaves
+		// the slot in flight and stops the frame ring (REVIEW-FINDINGS.md, F17).
+		//
+		// The submit record is published before the commit, not after it.  Metal can
+		// deliver a failed commit's feedback from inside m_queue->commit(), while
+		// the completion counter still holds the previous value and the old code had
+		// not written the record yet.  That is why a failed present commit appeared
+		// as "0 pending" and its wait target's work was never dumped.
+		const u64 completion = m_completion_sequence + 1;
+
+		{
+			const u32 cursor = m_recent_submit_cursor.load(std::memory_order_relaxed);
+			recent_submit& recent = m_recent_submits[cursor];
+
+			recent.upload.store(slot.upload_offset, std::memory_order_relaxed);
+			recent.capacity.store(slot.upload_capacity, std::memory_order_relaxed);
+			recent.submitted_ns.store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
+			recent.index.store(index, std::memory_order_relaxed);
+			recent.buffer.store(slot.buffer_index, std::memory_order_relaxed);
+			recent.labels.store(static_cast<u32>(slot.labels.size()), std::memory_order_relaxed);
+			recent.gpu_start.store(0.0, std::memory_order_relaxed);
+			recent.gpu_end.store(0.0, std::memory_order_relaxed);
+			recent.failed.store(0, std::memory_order_relaxed);
+			recent.what.store(what, std::memory_order_relaxed);
+			recent.value.store(completion, std::memory_order_release);
+
+			m_recent_submit_cursor.store((cursor + 1u) % recent_submit_count, std::memory_order_release);
+		}
+
+		MTL4::CommitOptions* options = nullptr;
+
+		{
+			options = MTL4::CommitOptions::alloc()->init();
+
+			// The block captures the owner, not the recorder, so it can outlive
+			// shutdown without dereferencing freed state (L3).
+			std::shared_ptr<feedback_owner> owner = m_feedback;
+
+			if (owner)
+			{
+				owner->in_flight.fetch_add(1, std::memory_order_acq_rel);
+				options->addFeedbackHandler([owner, index, what, completion](MTL4::CommitFeedback* feedback)
+					{
+						{
+							std::lock_guard lock(owner->lock);
+
+							if (owner->recorder)
+							{
+								owner->recorder->post_feedback(index, feedback, what, completion);
+							}
+						}
+
+						owner->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+					});
+			}
+		}
+
+		const MTL4::CommandBuffer* buffers[] = {buffer};
+
+		{
+			m_queue->commit(buffers, 1, options);
+		}
+
+		options->release();
+
+		// The queue signals the event after this commit's work, so one monotone
+		// value per commit tells the CPU when the slot has run.  This is the only
+		// completion point the waits use; the feedback handler stays for the
+		// commit-diagnostic counters and the query gate (SY14).
+		++m_completion_sequence;
+		slot.completion_value = completion;
+		m_queue->signalEvent(m_completion_event, completion);
+
+
+		// R2: a new commit becomes the open one, and anything the timeline has
+		// already passed is retired here rather than at the next frame begin.
+		m_resources->set_open_commit_value(m_completion_sequence + 1);
+		m_resources->collect_releases(m_completion_event->signaledValue());
+
+		return completion;
+	}
+
+	command_recorder::recent_submit* command_recorder::find_recent_submit(u64 value)
+	{
+		for (recent_submit& recent : m_recent_submits)
+		{
+			if (recent.value.load(std::memory_order_acquire) == value)
+			{
+				return &recent;
+			}
+		}
+
+		return nullptr;
+	}
+
+	// C-21: the producer half.  Metal's dispatch thread may not touch RSX state
+	// (the submit ring, the witness rings, the queue latch, the log), so it copies
+	// the feedback into the lock-free ring and returns.  The error classification
+	// and its underlying text are read here, while the error object is still
+	// valid; everything else happens on the thread that drains the ring.
+	void command_recorder::post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion)
+	{
+
+		const u32 head = m_feedback_head.load(std::memory_order_relaxed);
+		const u32 next = (head + 1) % feedback_record_count;
+
+		if (next == m_feedback_tail.load(std::memory_order_acquire))
+		{
+			// The RSX thread has not drained a whole ring.  A dropped record costs a
+			// diagnostic line, not a result, and the frame ring is already stopped;
+			// one line says why the witness is incomplete.
+			rsx_log.error("Metal 4: %s recorder feedback ring overflowed; one commit feedback was dropped", m_debug_name);
+			return;
+		}
+
+		feedback_record& record = m_feedback_records[head];
+		record.index = index;
+		record.value = completion;
+		record.what = what;
+		record.gpu_start = feedback->GPUStartTime();
+		record.gpu_end = feedback->GPUEndTime();
+		record.fault = 0;
+		record.code = 0;
+		record.message[0] = '\0';
+		record.underlying[0] = '\0';
+
+		if (NS::Error* const error = feedback->error())
+		{
+			std::string detail;
+			record.fault = static_cast<u32>(classify_gpu_fault(error, detail));
+			record.code = error->code();
+
+			if (NS::String* const description = error->localizedDescription())
+			{
+				std::snprintf(record.message, sizeof(record.message), "%s",
+					description->utf8String() ? description->utf8String() : "no description");
+			}
+			else
+			{
+				std::snprintf(record.message, sizeof(record.message), "no description");
+			}
+
+			std::snprintf(record.underlying, sizeof(record.underlying), "%s", detail.c_str());
+		}
+
+		m_feedback_head.store(next, std::memory_order_release);
+	}
+
+	void command_recorder::drain_feedback()
+	{
+		u32 tail = m_feedback_tail.load(std::memory_order_relaxed);
+		u32 head = m_feedback_head.load(std::memory_order_acquire);
+
+		while (tail != head)
+		{
+			process_feedback(m_feedback_records[tail]);
+			tail = (tail + 1) % feedback_record_count;
+			m_feedback_tail.store(tail, std::memory_order_release);
+			head = m_feedback_head.load(std::memory_order_acquire);
+		}
+	}
+
+	void command_recorder::process_feedback(const feedback_record& record)
+	{
+
+		const u32 index = record.index;
+		const char* const what = record.what;
+		const u64 completion = record.value;
+		const f64 gpu_start = record.gpu_start;
+		const f64 gpu_end = record.gpu_end;
+
+		// The record is published before the commit, so this also resolves a
+		// feedback delivered synchronously from inside m_queue->commit().  The GPU
+		// timing is stored on it either way: a start of zero means the commit never
+		// began, which separates a wait that was never satisfied from work of its
+		// own that ran too long.
+		recent_submit* const recent = find_recent_submit(completion);
+
+		if (recent)
+		{
+			recent->gpu_start.store(gpu_start, std::memory_order_relaxed);
+			recent->gpu_end.store(gpu_end, std::memory_order_relaxed);
+
+			// C-26: the system abandons a cross-queue wait after about four
+			// seconds.  The dependent commit then starts with the waited timeline
+			// still behind it and runs on incomplete data, with no error.  Detect
+			// it from the feedback and flag the commit, so its outputs are treated
+			// as dirty instead of silently wrong.
+			const u64 wait = recent->wait_value.load(std::memory_order_relaxed);
+			MTL::SharedEvent* const event = recent->wait_event.load(std::memory_order_relaxed);
+			const u64 submitted_ns = recent->submitted_ns.load(std::memory_order_relaxed);
+			const f64 start = gpu_start;
+
+			if (wait && event && submitted_ns && start > 0.0)
+			{
+				const f64 submitted = static_cast<f64>(submitted_ns) * 1e-9;
+
+				if (start - submitted >= 3.9 && event->signaledValue() < wait)
+				{
+					recent->unsynchronised.store(1, std::memory_order_relaxed);
+					const u32 count = m_unsynchronised_commits.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+					// One line per run: this is a driver/OS escalation, not a
+					// per-commit event.
+					if (count == 1)
+					{
+						rsx_log.error("Metal 4: a cross-queue wait was abandoned after %.1f s (waiting for %llu, event at %llu); the dependent commit ran unsynchronised",
+							start - submitted, static_cast<unsigned long long>(wait),
+							static_cast<unsigned long long>(event->signaledValue()));
+					}
+				}
+			}
+		}
+
+		if (record.fault)
+		{
+			if (recent)
+			{
+				recent->failed.store(1, std::memory_order_relaxed);
+			}
+
+
+			const char* const message = record.message;
+			const NS::Integer code = record.code;
+
+			// ST-3: the fault was classified on the feedback thread, while the error
+			// object was valid; the classification and its underlying text travel in
+			// the mailbox.  A GPU fault is never deferred.
+			const std::string underlying_detail = record.underlying;
+			const gpu_fault fault = static_cast<gpu_fault>(record.fault);
+			static constexpr const char* fault_names[] = { "none", "hang", "ignored", "revoked", "removed", "oom", "other" };
+			const char* fault_name = fault_names[static_cast<u32>(fault)];
+
+			// L3: a GPU error is a lost device, not a completed commit.  The
+			// completion counter must not advance, or the query gate would read a
+			// result the GPU never produced.  Metal's own text goes into the reason:
+			// the fatal line is the one that reaches the log even when the process is
+			// killed before the error line flushes, and a generic reason there hid
+			// the cause of a stall entirely.  The submitter is named for the same
+			// reason: without it a hang is an anonymous commit.
+			std::string reason = "the ";
+			reason += (what && *what) ? what : "unnamed";
+			reason += " commit on slot " + std::to_string(index);
+			reason += " reported a GPU error (code " + std::to_string(static_cast<long long>(code)) + "): ";
+			reason += message;
+
+			// ST-3: the classification and the underlying error, so an ignored
+			// queue is distinguishable from a hang in the fatal line.
+			reason += " [fault ";
+			reason += fault_name;
+			reason += "]";
+
+			if (!underlying_detail.empty())
+			{
+				reason += " [underlying: ";
+				reason += underlying_detail;
+				reason += "]";
+			}
+
+			// MTL4CommandQueueErrorTimeout is 1 (MTL4CommandQueue.h).  A timeout is
+			// not a bad resource: the commit ran past the system's GPU time limit,
+			// which on a present queue that waits on another queue means the waited
+			// timeline never advanced.
+			if (code == 1)
+			{
+				reason += " [timeout: the GPU did not finish this commit within the system limit]";
+			}
+
+			u64 loss_wait_value = 0;
+
+			// The failed commit is the only place the fault can be, so its slot
+			// selects the draws and encoder opens the witness keeps.
+
+			// ST-3: the fault policy.  A hang kills one commit; a second hang inside
+			// the window is the driver's own escalation, and after two or three of
+			// them a queue rejects every commit in microseconds.  An ignored queue
+			// therefore has to be replaced, not the device.  A revoked or removed
+			// device, and an allocation failure, are final.  In every recoverable
+			// case the completion event is advanced past the dropped commit, because
+			// the dead queue never signals it and every waiter would block for ever.
+			bool latch = false;
+
+			switch (fault)
+			{
+			case gpu_fault::hang:
+			{
+				const u64 now_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count());
+				const u64 previous = m_last_hang_ns.exchange(now_ns, std::memory_order_acq_rel);
+				constexpr u64 repeat_window_ns = 5'000'000'000ull;
+				const bool repeated = previous && now_ns > previous && (now_ns - previous) < repeat_window_ns;
+
+				advance_completion(completion);
+				m_queue_fault.store(repeated ? queue_fault::ignored : queue_fault::hang, std::memory_order_release);
+				rsx_log.error("%s", reason.c_str());
+				break;
+			}
+			case gpu_fault::ignored:
+				advance_completion(completion);
+				m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
+				rsx_log.error("%s", reason.c_str());
+				break;
+			case gpu_fault::access_revoked:
+			case gpu_fault::removed:
+			case gpu_fault::oom:
+				rsx_log.error("%s", reason.c_str());
+				latch = true;
+				break;
+			default:
+				// An unclassified error is still a dropped commit and still leaves a
+				// waiter behind, so it takes the recoverable path.
+				advance_completion(completion);
+				m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
+				rsx_log.error("%s", reason.c_str());
+				break;
+			}
+
+			if (latch)
+			{
+				mark_device_lost(reason.c_str(), loss_wait_value, loss_source::gpu_feedback);
+			}
+
+			return;
+		}
+
+
+		// The feedback is the error and timing channel; completion is the timeline
+		// value the queue signals (A-3).
+	}
+
+	bool command_recorder::ring_idle() const
+	{
+		for (const frame_slot& slot : m_slots)
+		{
+			if (!slot_idle(slot))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+}
+
+#endif // RSX_ENABLE_METAL4

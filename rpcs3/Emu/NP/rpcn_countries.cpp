@@ -135,4 +135,3 @@ namespace countries
 		return currency_info{"USD", "$", COMMA, POINT, 2, true};
 	}
 } // namespace countries
-

@@ -249,7 +249,7 @@ struct CellGameDataStatGet
 	be_t<s32> hddFreeSizeKB;
 	be_t<u32> isNewData;
 	char contentInfoPath[CELL_GAMEDATA_PATH_MAX]; // 0x8
-	char gameDataPath[CELL_GAMEDATA_PATH_MAX]; // 0x427 
+	char gameDataPath[CELL_GAMEDATA_PATH_MAX]; // 0x427
 	char reserved0[2]; // 0x846
 	be_t<s64> st_atime_; // 0x848
 	be_t<s64> st_mtime_; // 0x850

@@ -396,7 +396,7 @@ namespace commerce2
 
 		req_ctx->result = CELL_OK;
 		req_ctx->result_data = serialise_product_info_normal(found_product_data.value());
-		
+
 		return CELL_OK;
 	}
 

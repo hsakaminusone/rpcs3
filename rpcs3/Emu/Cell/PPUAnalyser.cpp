@@ -620,7 +620,7 @@ struct reg_state_t
 	}
 
 	// Clear bits using mask
-	// May fail if ge_than(+)value_range is modified by the operation 
+	// May fail if ge_than(+)value_range is modified by the operation
 	bool clear_mask(u64 bit_mask, u32& reg_tag_allocator)
 	{
 		if (bit_mask == umax)
@@ -1806,7 +1806,7 @@ bool ppu_module<lv2_obj>::analyse(u32 lib_toc, u32 entry, const u32 sec_end, con
 			{
 				auto& block = block_queue.emplace_back(block_local_info_t{addr});
 				block.parent_block_idx = parent_block;
-	
+
 				if (parent_block != umax)
 				{
 					// Inherit loaded registers mask (lazily)

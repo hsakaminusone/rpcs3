@@ -258,6 +258,10 @@ void* jit_runtime_base::_add(asmjit::CodeHolder* code, usz align) noexcept
 		}
 	}
 
+	// CPU-7: instruction and data caches are not coherent.  Publish the new
+	// bytes before the write guard re-enables execute-only access.
+	jit_flush_icache(p, codeSize);
+
 	return p;
 }
 
@@ -319,9 +323,12 @@ void jit_runtime::initialize()
 
 void jit_runtime::finalize() noexcept
 {
-#ifdef __APPLE__
-	pthread_jit_write_protect_np(false);
-#endif
+	// CPU-7: the reservation is reset and refilled from the snapshot under one
+	// write window.  Publishing the restored code before the guard closes the
+	// window keeps the icache coherent with what will execute, and the guard is
+	// the only owner of the toggle.
+	jit_write_guard write_guard;
+
 	// Reset JIT memory
 	get_jit_memory(true);
 
@@ -329,17 +336,11 @@ void jit_runtime::finalize() noexcept
 	s_data_pos = 0;
 
 	// Restore code/data snapshot
-	std::memcpy(alloc(s_code_init.size(), 1, true), s_code_init.data(), s_code_init.size());
+	u8* const code = alloc(s_code_init.size(), 1, true);
+	std::memcpy(code, s_code_init.data(), s_code_init.size());
 	std::memcpy(alloc(s_data_init.size(), 1, false), s_data_init.data(), s_data_init.size());
 
-#ifdef __APPLE__
-	pthread_jit_write_protect_np(true);
-#endif
-#ifdef ARCH_ARM64
-	// Flush all cache lines after potentially writing executable code
-	asm("ISB");
-	asm("DSB ISH");
-#endif
+	jit_flush_icache(code, s_code_init.size());
 }
 
 jit_runtime_base& asmjit::get_global_runtime()

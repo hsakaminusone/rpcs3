@@ -967,57 +967,6 @@ namespace rsx
 			return { color_result, depth_result, result_range };
 		}
 
-		void write_to_dma_buffers(
-			command_list_type command_list,
-			const utils::address_range32& range)
-		{
-			auto block_range = m_dma_block.to_block_range(range);
-			auto [color_data, depth_stencil_data] = find_overlapping_set(block_range);
-			auto [bo, offset, bo_timestamp] = m_dma_block
-				.with_range(command_list, block_range)
-				.get(block_range.start);
-
-			u64 src_offset, dst_offset, write_length;
-			auto block_length = block_range.length();
-
-			auto& all_data = color_data;
-			all_data += depth_stencil_data;
-
-			if (all_data.size() > 1)
-			{
-				std::sort(all_data.begin(), all_data.end(), [](const auto& a, const auto& b)
-				{
-					return a->last_use_tag < b->last_use_tag;
-				});
-			}
-
-			for (const auto& surface : all_data)
-			{
-				if (surface->last_use_tag <= bo_timestamp)
-				{
-					continue;
-				}
-
-				const auto this_range = surface->get_memory_range();
-				const auto max_length = this_range.length();
-				if (this_range.start < block_range.start)
-				{
-					src_offset = block_range.start - this_range.start;
-					dst_offset = 0;
-				}
-				else
-				{
-					src_offset = 0;
-					dst_offset = this_range.start - block_range.start;
-				}
-
-				write_length = std::min(max_length, block_length - dst_offset);
-				Traits::write_render_target_to_memory(command_list, bo, surface, dst_offset, src_offset, write_length);
-			}
-
-			m_dma_block.touch(block_range);
-		}
-
 	public:
 		/**
 		 * Update bound color and depth surface.
@@ -1306,7 +1255,8 @@ namespace rsx
 			u32 required_height,
 			u32 required_pitch,
 			u8 required_bpp,
-			rsx::surface_access access)
+			rsx::surface_access access,
+			bool synchronise = true)
 		{
 			rsx::simple_array<surface_overlap_info> result;
 			rsx::simple_array<utils::pair<u32, bool>> dirty;
@@ -1399,11 +1349,16 @@ namespace rsx
 					// We need to track if this surface is reloaded from CPU during this next step.
 					const bool needs_reload = surface->needs_cpu_upload();
 
-					// Delay this as much as possible to avoid side-effects of spamming barrier
-					if (surface->memory_barrier(cmd, access); !surface->test())
+					// Delay this as much as possible to avoid side-effects of spamming barrier.
+					// A diagnostics-only caller passes synchronise = false: the scan must
+					// not flush or invalidate a surface (M-17).
+					if (synchronise)
 					{
-						dirty.emplace_back(range.start, is_depth);
-						continue;
+						if (surface->memory_barrier(cmd, access); !surface->test())
+						{
+							dirty.emplace_back(range.start, is_depth);
+							continue;
+						}
 					}
 
 					surface_overlap_info info;

@@ -305,7 +305,7 @@ error_code sceNpClansGetClanList(ppu_thread& ppu, SceNpClansRequestHandle handle
 	}
 
 	ppu.check_state();
-	
+
 	if (clanList && host_pageResult.count > 0)
 	{
 		std::memcpy(clanList.get_ptr(), host_clanList.data(), sizeof(SceNpClansEntry) * host_pageResult.count);

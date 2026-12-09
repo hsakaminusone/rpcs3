@@ -169,7 +169,7 @@ pkg_install_dialog::pkg_install_dialog(const QStringList& paths, bool from_boot,
 				item->setCheckState(Qt::Checked);
 			}
 		}
-		
+
 		connect(m_dir_list, &QListWidget::itemChanged, this, [this, installation_info, buttons](QListWidgetItem*)
 		{
 			update_info(installation_info, buttons);

@@ -32,7 +32,7 @@ bool breakpoint_handler::AddBreakpoint(u32 loc, bs_t<breakpoint_types> type)
 	}
 
 	bool result = m_breakpoints.insert({loc, type}).second;
-	
+
 	if (result)
 	{
 		m_empty.store(false, std::memory_order_release);

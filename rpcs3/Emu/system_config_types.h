@@ -46,6 +46,7 @@ enum class video_renderer
 	null,
 	opengl,
 	vulkan,
+	metal, // Apple silicon + macOS 26 at runtime (docs/research/metal4/10 §4.7)
 };
 
 enum class audio_renderer
@@ -322,6 +323,13 @@ enum class vk_gpu_scheduler_mode
 	fast
 };
 
+enum class vulkan_apple_driver
+{
+	auto_,
+	moltenvk,
+	kosmickrisp
+};
+
 enum class thread_scheduler_mode
 {
 	os,
@@ -358,6 +366,17 @@ enum class output_scaling_mode
 	nearest,
 	bilinear,
 	fsr
+};
+
+// The MSL floating-point mode (review §10).  Relaxed keeps the reciprocal and
+// rsqrt paths without letting the compiler assume finiteness; the integer NaN
+// guards in the decompiler make it safe (C1).  Fast lets the compiler assume
+// finiteness, and Safe disables the FP substitutions outright.
+enum class metal_math_mode
+{
+	relaxed,
+	fast,
+	safe
 };
 
 enum class stereo_render_mode_options

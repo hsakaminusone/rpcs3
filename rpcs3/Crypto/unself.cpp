@@ -1259,7 +1259,7 @@ bool SELFDecrypter::LoadMetadata(const u8* klic_key)
 
 	// Copy the decrypted data keys.
 	data_keys.resize(static_cast<u64>(meta_hdr.key_count) * 0x10);
-	
+
 	const usz data_keys_offset = sizeof(meta_hdr) + meta_hdr.section_count * sizeof(MetadataSectionHeader);
 	ensure(metadata_headers.size() >= (data_keys_offset + data_keys.size()));
 	ensure(data_keys.size() <= (usz{umax} - data_keys_offset)); // Check for overflow

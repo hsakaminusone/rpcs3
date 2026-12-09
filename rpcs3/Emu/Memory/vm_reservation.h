@@ -23,11 +23,19 @@ namespace vm
 		rsrv_putunc_flag = 32,
 	};
 
+	// CPU-6: the byte offset of a guest line's reservation slot.  A slot owns a
+	// whole host cache line on Apple silicon, so neighbouring lines do not
+	// contend, and the same formula is inlined by the SPU JIT.
+	inline u8* reservation_slot(u32 addr)
+	{
+		return g_reservations + (addr & 0xff80) / 128 * reservation_stride;
+	}
+
 	// Get reservation status for further atomic update: last update timestamp
 	inline atomic_t<u64>& reservation_acquire(u32 addr)
 	{
 		// Access reservation info: stamp and the lock bit
-		return *reinterpret_cast<atomic_t<u64>*>(g_reservations + (addr & 0xff80) / 2);
+		return *reinterpret_cast<atomic_t<u64>*>(reservation_slot(addr));
 	}
 
 	// Update reservation status
