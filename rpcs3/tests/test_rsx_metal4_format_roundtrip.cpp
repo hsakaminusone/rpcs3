@@ -242,6 +242,39 @@ TEST(MTLFormatRoundTrip, APackedCopyIntoAnABGR4ViewNeedsNoFieldPermutation)
 	EXPECT_EQ(second, mtl::typeless_shuffle::none);
 }
 
+TEST(MTLFormatRoundTrip, DepthWordsHaveARouteIntoRG16AndNarrowerColour)
+{
+	// A depth pack copied to a colour alias must preserve the guest bits.
+	// RG16 names the low half first, so a 32-bit pack word lands unchanged;
+	// narrower plain formats split the word and take the half exchange, in
+	// both directions.
+	for (const MTL::PixelFormat rg16 : { MTL::PixelFormat::PixelFormatRG16Unorm, MTL::PixelFormat::PixelFormatRG16Float })
+	{
+		for (const u32 mode : { 0u, 1u })
+		{
+			mtl::typeless_shuffle op = mtl::typeless_shuffle::bswap32;
+			ASSERT_TRUE(mtl::plan_depth_word_shuffle(rg16, mode, true, op));
+			EXPECT_EQ(op, mtl::typeless_shuffle::none);
+			ASSERT_TRUE(mtl::plan_depth_word_shuffle(rg16, mode, false, op));
+			EXPECT_EQ(op, mtl::typeless_shuffle::none);
+		}
+	}
+
+	mtl::typeless_shuffle op = mtl::typeless_shuffle::none;
+	ASSERT_TRUE(mtl::plan_depth_word_shuffle(MTL::PixelFormat::PixelFormatR16Unorm, 0, true, op));
+	EXPECT_EQ(op, mtl::typeless_shuffle::swap_16);
+	// RG8's texel is the two-byte unit, so a 32-bit pack word takes the
+	// half exchange, the same pass Vulkan's shuffle_32_16 applies.
+	ASSERT_TRUE(mtl::plan_depth_word_shuffle(MTL::PixelFormat::PixelFormatRG8Unorm, 0, true, op));
+	EXPECT_EQ(op, mtl::typeless_shuffle::swap_16);
+
+	// A 16-bit pack word fits a plain two-byte format unchanged, and no
+	// wider texel carries it without splitting a guest word.
+	ASSERT_TRUE(mtl::plan_depth_word_shuffle(MTL::PixelFormat::PixelFormatR16Unorm, 2, true, op));
+	EXPECT_EQ(op, mtl::typeless_shuffle::none);
+	EXPECT_FALSE(mtl::plan_depth_word_shuffle(MTL::PixelFormat::PixelFormatRG16Unorm, 2, true, op));
+}
+
 TEST(MTLFormatRoundTrip, OnlyThePacked16ColourFormatsNeedAFullConvert)
 {
 	EXPECT_TRUE(mtl::packed_format_needs_convert(rsx::surface_color_format::r5g6b5));
