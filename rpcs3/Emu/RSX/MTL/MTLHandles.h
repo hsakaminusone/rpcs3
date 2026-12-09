@@ -83,10 +83,11 @@ namespace mtl
 	// (C-16).
 	void swap_guest_words(void* data, u64 size, u32 element_size);
 
-	// Every texture (root or view) gets a process-unique id.  An id is never
+	// Every texture (root or view) gets a manager-unique id.  An id is never
 	// reused, so a unit's resolved binding can be matched against a retirement
-	// without keeping a pointer that the retirement destroys.
-	inline std::atomic<u64> texture_view_serial{0};
+	// without keeping a pointer that the retirement destroys.  C-23: the source
+	// lives on the resource manager, because the draw and present sides each own
+	// their own retirement ring.
 
 	// The retirement ring that used to live here is now a member of
 	// `resource_manager`: the draw and present sides have separate managers, and a
@@ -102,7 +103,7 @@ namespace mtl
 		explicit texture(resource_manager* resources) : handle(resources)
 		{
 			m_image = this;
-			m_view_id = texture_view_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+			m_view_id = resources->next_view_id();
 		}
 
 		// Stable for the object's life and never reused, so a consumer can keep it

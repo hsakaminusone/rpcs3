@@ -188,6 +188,10 @@ namespace mtl
 		std::atomic<u32> retired_view_count{0};
 		std::atomic<bool> retired_view_overflow{false};
 
+		// C-23: the id source is per manager too, so nothing about a manager's
+		// handles is shared with the other one.
+		u64 next_view_id() { return m_view_serial.fetch_add(1, std::memory_order_relaxed) + 1; }
+
 		// A transient attachment that lives only in the tile of the render pass
 		// that uses it (REVIEW VI §7.5).  Metal gives a memoryless image no heap
 		// span and no backing store, so it must be created directly rather than
@@ -340,6 +344,9 @@ namespace mtl
 		std::atomic<u32> m_external_sequence{0};
 		MTL::SharedEvent* m_external_event = nullptr;
 		u64 m_external_value = 0;
+
+		// C-23: ids are only unique within one manager.
+		std::atomic<u64> m_view_serial{0};
 
 		// The heap span of one allocation, so a release returns it to its pool.  The
 		// block index is the pool's own list entry, which outlives the allocation.
