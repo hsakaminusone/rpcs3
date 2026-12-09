@@ -3155,6 +3155,18 @@ TEST(MTLContract, SwapBatchValidationRejectsTheWholeBatchForOneBadRange)
 	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, false, false, std::span<const swap_range>{}));
 }
 
+TEST(MTLContract, ReadbackPoolPickChoosesTheSmallestFit)
+{
+	const std::array<u64, 4> lengths{4096, 65536, 8192, 262144};
+
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 4096), 0u);
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 4097), 2u);
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 65536), 1u);
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 262144), 3u);
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 262145), lengths.size());
+	EXPECT_EQ(mtl::readback_pool_pick(std::span<const u64>{}, 1), 0u);
+}
+
 TEST(MTLContract, DepthMirrorIdleExpiryNeedsTheFullAge)
 {
 	// A mirror sampled this frame, or one short of the age limit, is kept;

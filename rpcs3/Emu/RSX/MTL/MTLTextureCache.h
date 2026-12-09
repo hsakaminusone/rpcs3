@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -166,6 +167,17 @@ namespace mtl
 		// The shared plane a transformed read-back copies through.  Flushes
 		// the previous deferred read-back first if the plane has to be re-sized.
 		buffer* readback_plane(command_recorder& cmd, u64 bytes);
+
+		// Give this section's staging and plane buffers back to the cache
+		// pool when no copy can still write them (`completed`), or release
+		// them through the timeline when one can.  A timed-out read-back
+		// leaves its copy in flight, so its buffers must never re-enter the
+		// pool where another section could borrow and overwrite them.
+		void release_readback_buffers(bool completed);
+
+		// Borrow a staging buffer of at least `bytes` from the cache pool,
+		// allocating directly when the cache is unreachable.
+		std::unique_ptr<buffer> acquire_readback_staging(command_recorder& cmd, u64 bytes);
 
 		// Apply the pending CPU transform after its copy's wait.  Called by the
 		// map and by readback_plane when a second read-back arrives early.
@@ -329,7 +341,9 @@ namespace mtl
 			// and a stale
 			// encode would later run apply_deferred_encode() against the staging
 			// this destroy just freed.
-			if (m_readback_cmd || m_readback_encode != readback_encode::none)
+			const bool readback_pending = m_readback_cmd || m_readback_encode != readback_encode::none;
+
+			if (readback_pending)
 			{
 				m_readback_cmd = nullptr;
 				m_readback_value = 0;
@@ -337,13 +351,14 @@ namespace mtl
 				m_readback_stale_logged = false;
 				m_readback_committed = false;
 				m_readback_encode = readback_encode::none;
-				m_readback_plane.reset();
-				m_readback_plane_capacity = 0;
 			}
 
 			m_deferred_swap_element = 0;
 
-			m_staging.reset();
+			// A pending copy can still write these buffers, so they take the
+			// timeline release; a completed one returns to the pool for the
+			// next section that needs its size.
+			release_readback_buffers(!readback_pending);
 			managed_texture.reset();
 			vram_texture = nullptr;
 
@@ -378,6 +393,24 @@ namespace mtl
 		}
 	};
 
+	// Index of the smallest pooled read-back buffer that fits `bytes`, or
+	// the pool size when none fits.  The smallest fit keeps the large buffers
+	// available for the large read-backs that need them.
+	inline usz readback_pool_pick(std::span<const u64> lengths, u64 bytes)
+	{
+		usz best = lengths.size();
+
+		for (usz i = 0; i < lengths.size(); ++i)
+		{
+			if (lengths[i] >= bytes && (best == lengths.size() || lengths[i] < lengths[best]))
+			{
+				best = i;
+			}
+		}
+
+		return best;
+	}
+
 	class texture_cache : public rsx::texture_cache<mtl::texture_cache, mtl::texture_cache_traits>
 	{
 	private:
@@ -395,6 +428,18 @@ namespace mtl
 		};
 
 		std::vector<std::unique_ptr<temporary_texture>> m_temporary_surfaces;
+
+		// Shared buffers borrowed by sections for one read-back at a time.
+		// A section used to keep the largest staging and plane buffers it
+		// ever needed for as long as it lived in the cache, so the retained
+		// total grew with every distinct section.  Buffers now return here
+		// when their read-back completes and are borrowed again by whichever
+		// section needs the size next; past the cap the return releases the
+		// buffer instead, so the pool itself stays bounded.
+		std::vector<std::unique_ptr<buffer>> m_readback_buffer_pool;
+		u64 m_readback_pool_bytes = 0;
+		bool m_readback_pool_alive = true;
+		static constexpr u64 max_readback_pool_bytes = 32u << 20;
 
 		// The pool is consulted for every temporary view, and a linear
 		// walk of up to 256 entries was paid per lookup.  The entries are indexed
@@ -445,10 +490,27 @@ namespace mtl
 			m_storage.unprotect_all();
 		}
 
+		// The sections outlive this class's own members in destruction order
+		// (the storage is a base member), so the pool stops accepting returns
+		// once destruction begins; late returns take the timeline release.
+		~texture_cache()
+		{
+			m_readback_pool_alive = false;
+		}
+
 		// A cached read-back image of the requested shape, created on first use.
 		// The section's read-back runs on the RSX thread and the images are only
 		// named by copies on that queue, so reuse is ordered.
 		texture* acquire_readback_helper(command_recorder& cmd, MTL::PixelFormat format, u32 width, u32 height);
+
+		// Borrow a shared read-back buffer of at least `bytes` from the pool,
+		// or allocate one when nothing pooled fits.  The caller checks the
+		// buffer's value before use, as with a direct allocation.
+		std::unique_ptr<buffer> acquire_readback_buffer(command_recorder& cmd, u64 bytes);
+
+		// Return a borrowed buffer whose read-back has completed.  Past the
+		// pool cap the buffer is released through its handle instead.
+		void release_readback_buffer(std::unique_ptr<buffer> staging);
 
 		void set_bc_texture_support(bool supported) { m_supports_bc = supported; }
 		void set_blitter(blit_pass* pass, constants_heap* constants);
@@ -459,6 +521,8 @@ namespace mtl
 			baseclass::clear();
 			m_temporary_surfaces.clear();
 			m_temporary_index.clear();
+			m_readback_buffer_pool.clear();
+			m_readback_pool_bytes = 0;
 		}
 
 		static u64 encode_properties(MTL::PixelFormat format, MTL::TextureType type, u16 width, u16 height, u16 depth, u8 mipmaps)

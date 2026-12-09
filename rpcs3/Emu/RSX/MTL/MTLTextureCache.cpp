@@ -908,9 +908,11 @@ namespace mtl
 		// the pending one before this call can move or reuse its staging plane or
 		// its transformed-copy plane; otherwise the first copy's destination is
 		// freed while it is still pending.
+		bool readback_completed = true;
+
 		if (m_readback_cmd || m_readback_encode != readback_encode::none)
 		{
-			flush_deferred_readback();
+			readback_completed = flush_deferred_readback();
 		}
 
 		const u32 staging_size = std::max<u32>(rsx_pitch * readback_height, static_cast<u32>(get_section_size()));
@@ -918,10 +920,12 @@ namespace mtl
 		{
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "texture/readback copy/staging");
-			m_staging.reset();
-			m_staging = std::make_unique<buffer>(&cmd.resources());
-			m_staging->assign(cmd.resources().new_buffer(staging_size, MTL::StorageModeShared));
-			if (!m_staging->value())
+			// The completed buffer returns to the pool for the next section
+			// that needs its size; a timed-out copy can still write it, so
+			// that one takes the timeline release instead.
+			release_readback_buffers(readback_completed);
+			m_staging = acquire_readback_staging(cmd, staging_size);
+			if (!m_staging || !m_staging->value())
 			{
 				// assign() only stores the pointer; every later use dereferences it.
 				rsx_log.error("Metal 4: the %llu byte read-back staging buffer could not be created",
@@ -1214,9 +1218,11 @@ namespace mtl
 		// A second read-back can arrive before the first is mapped.  Apply the
 		// first one now, so neither reusing nor replacing the plane can free a
 		// buffer its copy is still reading.
+		bool completed = true;
+
 		if (m_readback_encode != readback_encode::none)
 		{
-			flush_deferred_readback();
+			completed = flush_deferred_readback();
 		}
 
 		if (m_readback_plane && m_readback_plane_capacity >= bytes)
@@ -1224,19 +1230,111 @@ namespace mtl
 			return m_readback_plane.get();
 		}
 
-		m_readback_plane.reset();
-		auto plane = std::make_unique<buffer>(&cmd.resources());
-		plane->assign(cmd.resources().new_buffer(bytes, MTL::StorageModeShared));
-
-		if (!plane->value())
+		// Borrow the replacement from the pool (the freed plane itself is a
+		// candidate when it fits under a later request).  A plane whose copy
+		// timed out can still be written, so it takes the timeline release.
+		if (m_readback_plane)
 		{
+			if (completed && m_tex_cache)
+			{
+				static_cast<mtl::texture_cache*>(m_tex_cache)->release_readback_buffer(std::move(m_readback_plane));
+			}
+			else
+			{
+				m_readback_plane.reset();
+			}
+
+			m_readback_plane_capacity = 0;
+		}
+
+		m_readback_plane = acquire_readback_staging(cmd, bytes);
+
+		if (!m_readback_plane || !m_readback_plane->value())
+		{
+			m_readback_plane.reset();
 			m_readback_plane_capacity = 0;
 			return nullptr;
 		}
 
-		m_readback_plane = std::move(plane);
-		m_readback_plane_capacity = bytes;
+		m_readback_plane_capacity = m_readback_plane->value()->length();
 		return m_readback_plane.get();
+	}
+
+	void cached_texture_section::release_readback_buffers(bool completed)
+	{
+		mtl::texture_cache* cache = completed && m_tex_cache
+			? static_cast<mtl::texture_cache*>(m_tex_cache) : nullptr;
+
+		if (cache)
+		{
+			cache->release_readback_buffer(std::move(m_readback_plane));
+			cache->release_readback_buffer(std::move(m_staging));
+		}
+		else
+		{
+			m_readback_plane.reset();
+			m_staging.reset();
+		}
+
+		m_readback_plane_capacity = 0;
+	}
+
+	std::unique_ptr<buffer> cached_texture_section::acquire_readback_staging(command_recorder& cmd, u64 bytes)
+	{
+		if (m_tex_cache)
+		{
+			return static_cast<mtl::texture_cache*>(m_tex_cache)->acquire_readback_buffer(cmd, bytes);
+		}
+
+		auto staging = std::make_unique<buffer>(&cmd.resources());
+		staging->assign(cmd.resources().new_buffer(bytes, MTL::StorageModeShared));
+		return staging;
+	}
+
+	std::unique_ptr<buffer> texture_cache::acquire_readback_buffer(command_recorder& cmd, u64 bytes)
+	{
+		std::vector<u64> lengths;
+		lengths.reserve(m_readback_buffer_pool.size());
+
+		for (const auto& entry : m_readback_buffer_pool)
+		{
+			lengths.push_back(entry && entry->value() ? entry->value()->length() : 0);
+		}
+
+		const usz pick = readback_pool_pick(lengths, bytes);
+
+		if (pick < m_readback_buffer_pool.size())
+		{
+			std::unique_ptr<buffer> result = std::move(m_readback_buffer_pool[pick]);
+			m_readback_buffer_pool[pick] = std::move(m_readback_buffer_pool.back());
+			m_readback_buffer_pool.pop_back();
+			m_readback_pool_bytes -= lengths[pick];
+			return result;
+		}
+
+		auto result = std::make_unique<buffer>(&cmd.resources());
+		result->assign(cmd.resources().new_buffer(bytes, MTL::StorageModeShared));
+		return result;
+	}
+
+	void texture_cache::release_readback_buffer(std::unique_ptr<buffer> staging)
+	{
+		if (!staging || !staging->value() || !m_readback_pool_alive)
+		{
+			return;
+		}
+
+		const u64 length = staging->value()->length();
+
+		if (m_readback_pool_bytes + length > max_readback_pool_bytes)
+		{
+			// Past the cap the buffer is released here; its handle defers the
+			// GPU-visible release to the completion timeline.
+			return;
+		}
+
+		m_readback_pool_bytes += length;
+		m_readback_buffer_pool.push_back(std::move(staging));
 	}
 
 	void cached_texture_section::apply_deferred_encode()
