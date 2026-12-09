@@ -90,6 +90,33 @@ TEST_F(code_space_test, ReleasingAnUnknownChunkIsIgnored)
 	EXPECT_EQ(jit_code_space::free_count(), 1u);
 }
 
+// A chunk registered twice gets one slot.  With two, the second is never
+// released, so the chunk it names stays live for the rest of the session and
+// every later acquire walks past it.
+TEST_F(code_space_test, RegisteringTheSameChunkTwiceKeepsOneSlot)
+{
+	jit_code_space::add(fake(1));
+	jit_code_space::add(fake(1));
+
+	EXPECT_EQ(jit_code_space::free_count(), 1u);
+
+	u8* chunk = jit_code_space::acquire(1);
+	ASSERT_EQ(chunk, fake(1));
+
+	jit_code_space::release(chunk, 2);
+
+	EXPECT_EQ(jit_code_space::live_count(), 0u);
+	EXPECT_EQ(jit_code_space::free_count(), 1u);
+}
+
+TEST_F(code_space_test, ANullChunkIsNotRegistered)
+{
+	jit_code_space::add(nullptr);
+
+	EXPECT_EQ(jit_code_space::free_count(), 0u);
+	EXPECT_EQ(jit_code_space::acquire(1), nullptr);
+}
+
 TEST_F(code_space_test, ResetForgetsEverything)
 {
 	jit_code_space::add(fake(1));

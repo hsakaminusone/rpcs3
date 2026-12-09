@@ -69,6 +69,16 @@ TEST_F(page_index_test, InvalidationBumpsTheEpochOnce)
 	EXPECT_EQ(jit_page::note_invalidated(0x100000, 4), after + 1);
 }
 
+// A module removal is not confined to a range: the code about to be freed can be
+// the target of any cached link, so the epoch has to move for all of them.
+TEST_F(page_index_test, InvalidatingEverythingBumpsTheEpoch)
+{
+	const u64 before = jit_page::epoch();
+
+	EXPECT_EQ(jit_page::note_invalidated_all(), before + 1);
+	EXPECT_EQ(jit_page::epoch(), before + 1);
+}
+
 TEST_F(page_index_test, InvalidationKeepsTheCoverageItInvalidated)
 {
 	// The recompile asks the index which implementation to replace, so the

@@ -61,6 +61,9 @@ TEST(CpuNativeStub, WordsMatchTheAssembler)
 	const a64_stub::site_stub stub = a64_stub::make(0x1000, 0x2000, 0x3000, 3, false);
 
 	EXPECT_EQ(a64_stub::size_bytes, 64u);
+	EXPECT_EQ(a64_stub::access_is_write(a64_stub::pack_access(false, 0, false)), false);
+	EXPECT_EQ(a64_stub::access_rt(a64_stub::pack_access(false, 21, true)), 21u);
+	EXPECT_EQ(a64_stub::access_is_vector(a64_stub::pack_access(false, 21, true)), true);
 
 	for (u32 i = 0; i < a64_stub::word_count; ++i)
 	{
@@ -70,7 +73,14 @@ TEST(CpuNativeStub, WordsMatchTheAssembler)
 	// The two immediates follow the arguments.
 	const a64_stub::site_stub write16 = a64_stub::make(0x1000, 0x2000, 0x3000, 2, true);
 	EXPECT_EQ(write16.data[3], 0x5280'0042u); // mov w2, #2
-	EXPECT_EQ(write16.data[4], 0x5280'0023u); // mov w3, #1
+	EXPECT_EQ(write16.data[4], 0x5280'0023u); // mov w3, #1 (write, no register)
+
+	// The register travels in the same word: bit 0 direction, bits 6:1 register,
+	// bit 7 the register file. The helper decodes it with the accessors above.
+	const a64_stub::site_stub vector = a64_stub::make(0x1000, 0x2000, 0x3000, 4, false, 21, true);
+	EXPECT_EQ(a64_stub::access_rt((vector.data[4] >> 5) & 0xffff), 21u);
+	EXPECT_EQ(a64_stub::access_is_vector((vector.data[4] >> 5) & 0xffff), true);
+	EXPECT_EQ(vector.data[4] & 0x1fu, 3u);
 }
 
 // CPU-FASTMEM-011: the whole stub on real code — it calls the helper with the

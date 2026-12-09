@@ -19,6 +19,90 @@ protected:
 	void TearDown() override { vm::subpage::reset(); }
 };
 
+// The production start-up state is the zero-initialised table: nothing calls
+// reset() before the first region is created.  If zero is not `not_notify`,
+// every page reads as `full`, note_notification() never counts it in, and the
+// generated check short-circuits for the whole session.  This test therefore
+// does NOT reset the map, and it runs first because it inspects the real
+// initial state.
+TEST_F(CpuNativeSubpage, ZeroInitialisedStateArmsTheActiveFlag)
+{
+	EXPECT_EQ(vm::subpage::state{}, vm::subpage::not_notify);
+
+	for (u32 host = 0; host < vm::subpage::host_page_count; ++host)
+	{
+		vm::subpage::g_host_page_state[host].store(0);
+		vm::subpage::g_subpage_mapped[host].store(0);
+	}
+
+	vm::subpage::g_mem_subpage_active.store(0);
+
+	vm::subpage::note_notification(0x600000, host_page, true);
+
+	EXPECT_EQ(vm::subpage::g_mem_subpage_active.load(), 1u);
+	EXPECT_EQ(vm::subpage::query(0x600000), vm::subpage::empty);
+
+	vm::subpage::note_notification(0x600000, host_page, false);
+
+	EXPECT_EQ(vm::subpage::g_mem_subpage_active.load(), 0u);
+}
+
+// A removal that was never counted must not wrap the counter: it is the master
+// switch in generated code, and a wrapped value arms the check for the rest of
+// the session with no region behind it.
+TEST_F(CpuNativeSubpage, RemovingAnUncountedRegionDoesNotWrapTheActiveFlag)
+{
+	for (u32 host = 0; host < vm::subpage::host_page_count; ++host)
+	{
+		vm::subpage::g_host_page_state[host].store(0);
+		vm::subpage::g_subpage_mapped[host].store(0);
+	}
+
+	vm::subpage::g_mem_subpage_active.store(0);
+
+	vm::subpage::note_notification(0x700000, host_page, false);
+
+	EXPECT_EQ(vm::subpage::g_mem_subpage_active.load(), 0u);
+}
+
+// A caller that bypasses the generated check (a DMA, a blit) has to get the same
+// answer the check would give, or it copies into a sibling guest page.
+TEST_F(CpuNativeSubpage, CheckAccessReportsAHoleInsideAPartialHostPage)
+{
+	// Nothing armed: the question is answered by the hardware map alone.
+	EXPECT_TRUE(vm::subpage::check_access(0x800000, guest_page));
+
+	// A region over one host page with the first and third guest pages mapped.
+	vm::subpage::note_notification(0x800000, host_page, true);
+	vm::subpage::note_mapped(0x800000, guest_page);
+	vm::subpage::note_mapped(0x800000 + 2 * guest_page, guest_page);
+
+	ASSERT_EQ(vm::subpage::query(0x800000), vm::subpage::partial);
+
+	EXPECT_TRUE(vm::subpage::check_access(0x800000, guest_page));
+	EXPECT_TRUE(vm::subpage::check_access(0x800000 + 2 * guest_page, guest_page));
+
+	// The holes are the pages that are not mapped.
+	EXPECT_FALSE(vm::subpage::check_access(0x800000 + guest_page, guest_page));
+	EXPECT_FALSE(vm::subpage::check_access(0x800000 + 3 * guest_page, guest_page));
+
+	// An access that spans a hole fails even though it starts mapped.
+	EXPECT_FALSE(vm::subpage::check_access(0x800000, 2 * guest_page));
+
+	// An empty range asks about nothing.
+	EXPECT_TRUE(vm::subpage::check_access(0x800000 + guest_page, 0));
+
+	// A host page outside the region is not this map's business.
+	EXPECT_TRUE(vm::subpage::check_access(0x900000, guest_page));
+
+	// Once all four are mapped the host page is full and the check passes.
+	vm::subpage::note_mapped(0x800000 + guest_page, guest_page);
+	vm::subpage::note_mapped(0x800000 + 3 * guest_page, guest_page);
+
+	ASSERT_EQ(vm::subpage::query(0x800000), vm::subpage::full);
+	EXPECT_TRUE(vm::subpage::check_access(0x800000, host_page));
+}
+
 // Outside every notification region a host page carries no check at all, so its
 // state must not be derived from the mapped bits.
 TEST_F(CpuNativeSubpage, PagesOutsideARegionAreNotChecked)

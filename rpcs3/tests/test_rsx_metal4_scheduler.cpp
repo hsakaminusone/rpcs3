@@ -2087,7 +2087,7 @@ TEST(MTLSchedulerEmit, CarrySurvivesAnEmptySuccessorPass)
 	const MTL::Stages fragment = MTL::StageFragment;
 
 	// The writing pass closes into a render successor: its own writes carry.
-	const MTL::Stages after_write = mtl::carried_producers_after_close(fragment, 0, true, true);
+	const MTL::Stages after_write = mtl::carried_producers_after_close(fragment, 0, fragment, true);
 	EXPECT_EQ(after_write, fragment);
 
 	// The empty pass closes: it had no work, so the accumulated set carries and
@@ -2096,17 +2096,26 @@ TEST(MTLSchedulerEmit, CarrySurvivesAnEmptySuccessorPass)
 	const MTL::Stages at_empty_close = empty_writes | after_write;
 	EXPECT_TRUE((at_empty_close & fragment) != 0);
 
-	const MTL::Stages after_empty = mtl::carried_producers_after_close(empty_writes, after_write, false, true);
+	const MTL::Stages after_empty = mtl::carried_producers_after_close(empty_writes, after_write, 0, true);
 	EXPECT_EQ(after_empty, fragment);
 
-	// A run of used passes carries only the last pass's own writes: what each
-	// pass inherited was already ordered by the barrier it received.
+	// A pass that ran the same stage orders what it inherited.
 	const MTL::Stages vertex = MTL::StageVertex;
-	EXPECT_EQ(mtl::carried_producers_after_close(vertex, fragment, true, true), vertex);
+	EXPECT_EQ(mtl::carried_producers_after_close(vertex, fragment, fragment, true), vertex);
+
+	// A pass that ran a *different* stage does not: a blit encoder between two
+	// render passes does not order a fragment write, so it must travel.
+	EXPECT_EQ(mtl::carried_producers_after_close(MTL::StageBlit, fragment, MTL::StageBlit, true),
+		MTL::StageBlit | fragment);
+
+	// The same for a vertex-only pass: the inherited fragment write is still
+	// unordered and has to reach the pass that reads it.
+	EXPECT_EQ(mtl::carried_producers_after_close(vertex, fragment, vertex, true),
+		vertex | fragment);
 
 	// A non-render successor ends the carry (the StageAll backstop covers it).
-	EXPECT_EQ(mtl::carried_producers_after_close(fragment, fragment, true, false), 0);
-	EXPECT_EQ(mtl::carried_producers_after_close(0, fragment, false, false), 0);
+	EXPECT_EQ(mtl::carried_producers_after_close(fragment, fragment, fragment, false), 0);
+	EXPECT_EQ(mtl::carried_producers_after_close(0, fragment, 0, false), 0);
 }
 
 TEST(MTLSchedulerEmit, EmitBarrierCrossPassIgnoresStageLegality)

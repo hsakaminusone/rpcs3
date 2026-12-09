@@ -17,6 +17,28 @@ namespace
 	};
 }
 
+// The stub cannot perform an access it cannot name, so the register the access
+// targets (and its file) is part of the decode, not just width and direction.
+// The encodings are fixed words, so this runs on any host.
+TEST(CpuNativeMemDecode, ReportsTheRegisterTheAccessTargets)
+{
+	const a64_mem::access to_x0 = a64_mem::decode(0xF9400420u); // ldr x0, [x1, #8]
+	EXPECT_TRUE(to_x0.valid);
+	EXPECT_EQ(to_x0.rt, 0u);
+	EXPECT_FALSE(to_x0.is_vector);
+
+	const a64_mem::access to_w30 = a64_mem::decode(0xB85FC03Eu); // ldur w30, [x1, #-4]
+	EXPECT_TRUE(to_w30.valid);
+	EXPECT_EQ(to_w30.rt, 30u);
+	EXPECT_FALSE(to_w30.is_vector);
+
+	const a64_mem::access to_q31 = a64_mem::decode(0x3DC007FFu); // ldr q31, [x1, #16], Rt = 31 and V = 1
+	EXPECT_TRUE(to_q31.valid);
+	EXPECT_EQ(to_q31.rt, 31u);
+	EXPECT_TRUE(to_q31.is_vector);
+	EXPECT_EQ(to_q31.size_log2, 4u);
+}
+
 #if defined(ARCH_ARM64)
 TEST(CpuNativeMemDecode, MatchesTheAssembler)
 {
