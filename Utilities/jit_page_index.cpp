@@ -68,18 +68,19 @@ namespace jit_page
 
 	u64 note_invalidated(u32 addr, u32 size)
 	{
-		// Bump before touching the map: a reader that saw the old epoch has to
-		// re-validate, and it does not have to wait for the map update to do so.
-		const u64 after = ++g_epoch;
+		// The epoch is the whole invalidation: the band is not used to clear
+		// anything, so there is no map to walk and no lock to take.  The pages
+		// keep their modules: the index is what a recompile consults to find the
+		// old implementation, and forget_module() is what removes one.
+		(void)addr;
+		(void)size;
 
-		auto& idx = index();
-		std::lock_guard lock(idx.mutex);
+		return ++g_epoch;
+	}
 
-		// The pages keep their modules: the index is what a recompile consults to
-		// find the old implementation, and forget_module() is what removes one.
-		idx.for_each_page(addr, size, [](page_t) {});
-
-		return after;
+	u64 note_invalidated_all()
+	{
+		return ++g_epoch;
 	}
 
 	std::vector<u64> modules_over(page_t page)

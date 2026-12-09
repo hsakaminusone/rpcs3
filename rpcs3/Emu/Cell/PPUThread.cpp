@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 
 #include "Emu/CacheFlavour.h"
 #include "Utilities/ppu_patch.h"
@@ -2610,13 +2611,13 @@ void ppu_thread::cpu_task()
 
 							for (const u64 start = get_system_time(); !is_stopped() && cpu_flag::suspend - state && get_system_time() - start < caller_head_start_us;)
 							{
-								std::this_thread::yield();
+								switch_thread();
 							}
 
 							break;
 						}
 
-						std::this_thread::yield();
+						switch_thread();
 					}
 				}
 			}
@@ -3995,6 +3996,13 @@ namespace
 
 			bucket.map.erase(found);
 			jit_page::forget_module(module_key(name));
+
+			// The coverage is gone but the code is not freed until this function
+			// returns, and a link cell or IBTC entry into it does not consult the
+			// coverage at all: it only compares the epoch.  Bump it here, before
+			// the module object releases the compiler, so no cached link can
+			// tail-call code that is already gone.
+			jit_page::note_invalidated_all();
 		}
 
 		jit_module_manager& operator=(thread_state s) noexcept
@@ -5282,8 +5290,18 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	jit_module& jit_mod = g_fxo->get<jit_module_manager>().get(module_name);
 
 	// Record the pages this module covers, so a later code change can find it by
-	// page instead of dropping every module.
-	jit_page::note_compiled(::at32(info.segs, 0).addr, ::at32(info.segs, 0).size, module_key(module_name));
+	// page instead of dropping every module.  Every loaded segment is recorded:
+	// a module's code can sit in a segment after the first, and a change there
+	// has to find this module too.
+	const u64 compiled_key = module_key(module_name);
+
+	for (const auto& seg : info.segs)
+	{
+		if (seg.size)
+		{
+			jit_page::note_compiled(seg.addr, seg.size, compiled_key);
+		}
+	}
 
 	// Compiler instance (deferred initialization)
 	std::vector<std::shared_ptr<jit_compiler>>& jits = jit_mod.pjit;

@@ -24,6 +24,12 @@ namespace a64_mem
 
 		// log2 of the number of bytes moved: 0..4 (1, 2, 4, 8, 16).
 		u8 size_log2 = 0;
+
+		// The register the access reads or writes (Rt, 0..31) and which file it
+		// belongs to.  The stub cannot perform the access without it: a load into
+		// x0 resumed after the access would otherwise have to be redone by guesswork.
+		u8 rt = 0;
+		bool is_vector = false;
 	};
 
 	// Load/store register (unsigned immediate, unscaled, or register offset),
@@ -94,6 +100,8 @@ namespace a64_mem
 		access result;
 		result.valid = true;
 		result.is_write = is_write;
+		result.is_vector = v != 0;
+		result.rt = static_cast<u8>(insn & 0x1f);
 		result.size_log2 = static_cast<u8>(width == 16 ? 4 : (width == 8 ? 3 : (width == 4 ? 2 : (width == 2 ? 1 : 0))));
 		return result;
 	}

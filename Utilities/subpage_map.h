@@ -18,11 +18,20 @@ namespace vm::subpage
 {
 	enum state : u8
 	{
-		full = 0,      // all four guest pages mapped: T0 access, no check
-		partial = 1,   // some mapped, some not: T1 access with the sub-page check
-		empty = 2,     // none mapped: hardware fault, no check needed
-		not_notify = 3 // outside every notification region: no check at all
+		// Zero is `not_notify` on purpose: the table is zero-initialised, so a
+		// process that never calls reset() starts with every page outside every
+		// notification region, which is what it is.  With any other value here a
+		// fresh table reads as `full`, note_notification() never counts a page in
+		// and g_mem_subpage_active stays 0, so the generated check short-circuits
+		// and the whole sub-page fix does nothing.
+		not_notify = 0, // outside every notification region: no check at all
+		full = 1,       // all four guest pages mapped: T0 access, no check
+		partial = 2,    // some mapped, some not: T1 access with the sub-page check
+		empty = 3       // none mapped: hardware fault, no check needed
 	};
+
+	static_assert(state::not_notify == state{});
+	static_assert(state::partial != state{});
 
 	// Host page size and the number of host pages covering the guest reservation.
 	constexpr u32 host_page_shift = 14;
@@ -54,7 +63,18 @@ namespace vm::subpage
 	// State of the host page containing `addr`.
 	state query(u32 addr);
 
-	// Forget everything. Used by the VM reset path and by tests.
+	// True when every guest page of [addr, addr + size) is mapped, or when no
+	// notification region covers the range, so a caller that bypasses the
+	// generated check (a DMA, a blit, an emulator-side copy) can ask the same
+	// question the guard asks.  A `full` host page is mapped, an `empty` one is
+	// the hardware's problem, and only a `partial` one needs the 4 KB map read.
+	//
+	// This is a question, not a fault path: the caller decides what an unmapped
+	// page means for it, exactly as the DMA helper does with a plain bad access.
+	bool check_access(u32 addr, u32 size);
+
+	// Forget everything. Used by the VM reset path and by tests.  Reset is not a
+	// required part of start-up: the initial state already equals `not_notify`.
 	void reset();
 }
 

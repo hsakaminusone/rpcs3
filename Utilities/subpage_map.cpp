@@ -1,5 +1,9 @@
 #include "subpage_map.h"
 
+#include "util/logs.hpp"
+
+LOG_CHANNEL(subpage_log, "SUBPAGE");
+
 namespace vm::subpage
 {
 	atomic_t<u8> g_host_page_state[host_page_count] = {};
@@ -99,14 +103,23 @@ namespace vm::subpage
 			// enabling one page cannot count it twice.
 			if (const u8 old = g_host_page_state[host].exchange(next); enabled)
 			{
-				if (old == not_notify)
+				if (old == not_notify && next != not_notify)
 				{
 					g_mem_subpage_active++;
 				}
 			}
 			else if (old != not_notify)
 			{
-				g_mem_subpage_active--;
+				// Saturating: the count is a master switch for generated code, so a
+				// wrap would arm the check for the rest of the session with no
+				// region behind it.  Reaching zero here means the caller answered a
+				// notification it never saw, which is a bug worth naming, not a
+				// value worth wrapping.
+				if (const u32 prev = g_mem_subpage_active.fetch_sub(1); !prev)
+				{
+					g_mem_subpage_active.store(0);
+					subpage_log.error("Notification removed from a host page that was not in a region");
+				}
 			}
 		});
 	}
@@ -114,6 +127,37 @@ namespace vm::subpage
 	state query(u32 addr)
 	{
 		return static_cast<state>(g_host_page_state[addr >> host_page_shift].load());
+	}
+
+	bool check_access(u32 addr, u32 size)
+	{
+		if (!size || !g_mem_subpage_active.load())
+		{
+			// No region exists, so the 4 KB map is the hardware's map and nothing
+			// here can disagree with it.
+			return true;
+		}
+
+		const u32 last = static_cast<u32>((static_cast<u64>(addr) + size + 0xFFF) >> 12);
+
+		for (u32 page = addr >> 12; page != last; ++page)
+		{
+			const u32 host = page >> 2;
+
+			// Only a partial host page can hide a hole: all four mapped, and the
+			// hardware decides; none mapped, and any access faults by itself.
+			if (g_host_page_state[host].load() != partial)
+			{
+				continue;
+			}
+
+			if (!(g_subpage_mapped[host].load() & (1u << (page & 3))))
+			{
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	void reset()

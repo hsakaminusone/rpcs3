@@ -413,7 +413,7 @@ namespace vm
 				if (i < 100)
 					busy_wait(200);
 				else
-					std::this_thread::yield();
+					switch_thread();
 
 				if (cpu_flag::wait - cpu.state)
 				{
@@ -514,7 +514,7 @@ namespace vm
 			}
 			else
 			{
-				std::this_thread::yield();
+				switch_thread();
 			}
 		}
 
@@ -658,7 +658,7 @@ namespace vm
 					return -1;
 				}
 
-				std::this_thread::yield();
+				switch_thread();
 			}
 		}
 	}
@@ -693,7 +693,7 @@ namespace vm
 			}
 			else
 			{
-				std::this_thread::yield();
+				switch_thread();
 			}
 		}
 	}
@@ -2705,7 +2705,18 @@ void vm::handle_guest_subpage_fault(u32 addr, u32 size, bool is_write)
 	}
 
 	// No notification port covers this address, so this is a plain bad access.
-	// Leave the state alone so the next touch asks again.
+	//
+	// Returning here would be the one outcome that must not happen: the access
+	// is retried straight after this call, the host page is mapped because a
+	// sibling guest page is, and the retry would read or write the sibling's
+	// bytes with no fault and no report.  Nothing in the emulator can resolve
+	// this address, so it is reported the way every other unrecoverable guest
+	// access is (the platform's own SIGSEGV handler ends the same way).
 	vm_log.error("Sub-page fault: guest page 0x%x is unmapped and not notified (pc=0x%x, size=%u, %s)",
 		guest_page, addr, size, is_write ? "write" : "read");
+
+	thread_ctrl::emergency_exit(fmt::format(
+		"Sub-page fault: guest address 0x%x (%s, %u bytes) is unmapped and no page-fault port covers it."
+		"\nThe guest touched a hole inside a mapped host page and nothing can map it.",
+		addr, is_write ? "write" : "read", size));
 }
