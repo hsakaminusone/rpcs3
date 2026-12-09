@@ -23,6 +23,17 @@ namespace mtl
 
 	class residency_manager;
 
+	// The import block covering [address, address+size): the base rounded down
+	// to the granularity and the end rounded up, clamped to the guest space.
+	// The end stays 64-bit until clamped, so a mapping at the top of the 4 GiB
+	// space cannot wrap to a negative length.  Returns {base, length}.
+	inline std::pair<u32, u32> guest_import_range(u32 address, u64 size, u32 granularity, u64 space)
+	{
+		const u32 base = address & ~(granularity - 1);
+		const u64 end = std::min<u64>((static_cast<u64>(address) + size + granularity - 1) & ~static_cast<u64>(granularity - 1), space);
+		return { base, static_cast<u32>(end - base) };
+	}
+
 	// One placement heap class and its free list.  A sub-allocation is
 	// an offset into a heap.  A heap never moves, so the offset stays valid for the
 	// life of the allocation.

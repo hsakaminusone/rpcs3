@@ -8,6 +8,7 @@
 
 #include "Emu/RSX/MTL/MTLDevice.h"
 #include "Emu/RSX/MTL/MTLDeviceLifecycle.h"
+#include "Emu/RSX/MTL/MTLResourceManager.h"
 
 #include <atomic>
 #include <thread>
@@ -182,6 +183,59 @@ TEST(MTLDeviceAllocation, FullWorkingSetDoesNotFit)
 	EXPECT_TRUE(mtl::allocation_fits_working_set(0, recommended, recommended - recommended / 20));
 	EXPECT_FALSE(mtl::allocation_fits_working_set(0, recommended, recommended - recommended / 20 + 1));
 
+	raw->release();
+}
+
+TEST(MTLGuestImport, RangeRoundsOutwardAndClampsToTheGuestSpace)
+{
+	constexpr u32 gran = 0x10000;
+	constexpr u64 space = 0x1'0000'0000ull;
+
+	// One aligned block in, one block out.
+	EXPECT_EQ(mtl::guest_import_range(0x20000, 0x10000, gran, space), std::make_pair(0x20000u, 0x10000u));
+
+	// An unaligned start and a size crossing a block edge cover both blocks.
+	EXPECT_EQ(mtl::guest_import_range(0x21000, 0x10000, gran, space), std::make_pair(0x20000u, 0x20000u));
+
+	// A mapping ending exactly at the top of the guest space keeps a
+	// non-zero length instead of wrapping.
+	const auto top = mtl::guest_import_range(0xFFFF0000u, 0x10000, gran, space);
+	EXPECT_EQ(top.first, 0xFFFF0000u);
+	EXPECT_EQ(top.second, 0x10000u);
+
+	// A size running past the top clamps at the space end.
+	const auto past = mtl::guest_import_range(0xFFFFF000u, 0x20000, gran, space);
+	EXPECT_EQ(past.first, 0xFFFF0000u);
+	EXPECT_EQ(past.second, 0x10000u);
+
+	// An empty range at an aligned address imports nothing.
+	EXPECT_EQ(mtl::guest_import_range(0x20000, 0, gran, space).second, 0u);
+}
+
+TEST(MTLDeviceLifecycle, DeviceQueueAndEmptyCommitSmoke)
+{
+	// The validation-layer CI job runs this binary with the Metal debug
+	// layer enabled; creating a device, a queue and an empty committed
+	// buffer is the minimum that makes that coverage real.  A host without
+	// a Metal device skips rather than fails.
+	MTL::Device* raw = MTL::CreateSystemDefaultDevice();
+
+	if (!raw)
+	{
+		GTEST_SKIP() << "no Metal device on this host";
+	}
+
+	MTL::CommandQueue* queue = raw->newCommandQueue();
+	ASSERT_NE(queue, nullptr);
+
+	MTL::CommandBuffer* buffer = queue->commandBuffer();
+	ASSERT_NE(buffer, nullptr);
+	buffer->commit();
+	buffer->waitUntilCompleted();
+	EXPECT_EQ(buffer->status(), MTL::CommandBufferStatusCompleted);
+
+	buffer->release();
+	queue->release();
 	raw->release();
 }
 

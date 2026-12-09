@@ -896,15 +896,11 @@ namespace mtl
 
 		for (const auto& [address, size] : pending)
 		{
-			const u32 base = address & ~(guest_import_granularity - 1);
-
 			// The guest has a 4 GiB address space, so the end must stay 64-bit
 			// until it is known to fit.  Clamping to a u32 first made a top-of-space
 			// mapping wrap and the range was dropped for good.
-			const u64 end64 = std::min<u64>((static_cast<u64>(address) + size + guest_import_granularity - 1) & ~static_cast<u64>(guest_import_granularity - 1),
-				static_cast<u64>(guest_address_space));
-			const u64 end = end64;
-			const u32 length = static_cast<u32>(end64 - base);
+			const auto [base, length] = guest_import_range(address, size, guest_import_granularity, guest_address_space);
+			const u64 end = static_cast<u64>(base) + length;
 
 			if (!length)
 			{
