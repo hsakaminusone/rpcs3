@@ -465,6 +465,22 @@ namespace mtl
 			MTL::Buffer* stencil_plane, u64 stencil_offset, u32 stencil_stride,
 			u32 width, u32 height, rsx::surface_depth_format2 format);
 
+		// Whether the depth-to-pack kernel exists on this device.
+		bool can_encode_depth_readback() const { return m_depth_to_pack != nullptr; }
+
+		// Encode depth and stencil plane buffers into a host-order packed
+		// span with the conversion kernel, in the caller's encoder.  This
+		// is the inverse of decode_depth_upload: the caller exchanges the
+		// packed words to guest order afterwards (or defers the exchange
+		// to its map).  A null stencil plane skips the stencil write.
+		// False when the parameter allocation failed before anything was
+		// encoded, so the caller can still encode on the CPU.
+		bool encode_depth_readback(MTL4::ComputeCommandEncoder* encoder,
+			MTL::Buffer* depth_plane, u64 depth_offset, u32 depth_stride,
+			MTL::Buffer* stencil_plane, u64 stencil_offset, u32 stencil_stride,
+			MTL::Buffer* packed, u64 packed_offset, u32 pack_stride,
+			u32 width, u32 height, rsx::surface_depth_format2 format);
+
 		// One draw's guest index array as the conversion kernel reads it (the
 		// draw-submission type, named here so the renderer header can too).
 		// Exchange `request.count` guest elements into `dst` at `dst_offset`,

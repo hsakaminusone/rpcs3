@@ -1070,6 +1070,49 @@ namespace mtl
 					get_depth_plane_option(format, true));
 			}
 
+			// The kernel encodes the planes into the staging pack in this
+			// encoder, and the word exchange after it restores guest order.
+			// The element alignment the exchange needs must hold up front,
+			// or the CPU encode below stays in charge.
+			const u32 element_size = guest_endian_element_size(bpp);
+			const u64 pack_length = static_cast<u64>(rsx_pitch) * transfer_height;
+			const bool exchange_aligned = element_size == 0 ||
+				((dst_offset % element_size) == 0 && (pack_length % element_size) == 0);
+
+			if (exchange_aligned && cmd.can_encode_depth_readback() &&
+				cmd.encode_depth_readback(encoder,
+					plane->value(), 0, plane_pitch,
+					combined ? plane->value() : nullptr, depth_bytes, stencil_pitch,
+					m_staging->value(), dst_offset, rsx_pitch,
+					transfer_width, transfer_height, depth_format))
+			{
+				if (element_size)
+				{
+					if (cmd.swap_bytes(encoder, m_staging->value(), dst_offset, pack_length, element_size))
+					{
+						m_deferred_swap_element = 0;
+					}
+					else
+					{
+						// The GPU exchange is unavailable; the read-back wait
+						// makes the kernel's words valid and the CPU exchange
+						// at the map restores guest order.
+						m_deferred_swap_offset = dst_offset;
+						m_deferred_swap_length = pack_length;
+						m_deferred_swap_element = element_size;
+					}
+				}
+
+				publish_readback(cmd);
+
+				// TODO(excise): level 1; running total.
+				MTL_PERF_COUNT(1, "texture/readback bytes", pack_length);
+
+				synchronized = true;
+				sync_timestamp = rsx::get_shared_tag();
+				return;
+			}
+
 			publish_readback(cmd);
 			m_readback_encode = readback_encode::depth;
 			m_readback_encode_dst = dst_offset;
