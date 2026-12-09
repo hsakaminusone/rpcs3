@@ -2406,6 +2406,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.spill_buffer = nullptr;
 			slot.spill_capacity = 0;
 			slot.spill_offset = 0;
+			slot.spill_total = 0;
 		}
 
 		// EXCISE-BEGIN encoder-provenance-release-slot
@@ -3332,6 +3333,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.spill_buffer = nullptr;
 			slot.spill_capacity = 0;
 			slot.spill_offset = 0;
+			slot.spill_total = 0;
 		}
 
 		slot.upload_offset = 0;
@@ -4061,6 +4063,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		static constexpr u64 initial_capacity = 1u << 20;
 		static constexpr u64 max_capacity = 64u << 20;
 		static constexpr u64 spill_chunk = 16u << 20;
+		// Per-slot spill budget: three slots at 128 MB worst case is acceptable
+		// on an 8 GB machine; unbounded chunks are not.
+		static constexpr u64 max_spill_per_slot = 128u << 20;
 
 		frame_slot& slot = m_slots[m_slot];
 		const u64 align = std::max<u64>(alignment ? alignment : 1u, 1u);
@@ -4079,6 +4084,19 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				spill_offset + needed > slot.spill_capacity)
 			{
 				const u64 capacity = utils::align<u64>(std::max<u64>(spill_chunk, needed), 0x1000);
+
+				// Past the per-slot budget the allocation fails empty and the
+				// caller takes its fallback.  A mid-frame submit to recycle the
+				// slot is not safe here: uploads are staged while encoders that
+				// reference earlier allocations are still open.
+				if (capacity > max_spill_per_slot || slot.spill_total > max_spill_per_slot - capacity)
+				{
+					rsx_log.error("Metal 4: upload spill refused: %llu bytes needs a %llu byte chunk past the %llu byte per-slot spill budget",
+						static_cast<unsigned long long>(needed), static_cast<unsigned long long>(capacity),
+						static_cast<unsigned long long>(max_spill_per_slot));
+					return spilled;
+				}
+
 				MTL::Buffer* buffer = m_resources->new_buffer(capacity, MTL::StorageModeShared);
 
 				if (!buffer)
@@ -4087,6 +4105,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 						static_cast<unsigned long long>(capacity));
 					return spilled;
 				}
+
+				slot.spill_total += capacity;
 
 				// The previous chunk may still be read by this slot's command
 				// buffers, so it joins the transient list released at recycle.

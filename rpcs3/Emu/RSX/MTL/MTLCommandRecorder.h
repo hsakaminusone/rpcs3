@@ -132,6 +132,10 @@ namespace mtl
 		MTL::Buffer* spill_buffer = nullptr;
 		u64 spill_capacity = 0;
 		u64 spill_offset = 0;
+		// Chunk capacities allocated this slot turn, current chunk included.
+		// Capped per slot so one heavy frame cannot allocate spill without
+		// bound; reset when the slot recycles and releases the chunks.
+		u64 spill_total = 0;
 		// C-27: an MTL4 encoder does not retain the pipeline state it is set to.
 		// The program cache and the interpreter cache may evict or replace a
 		// pipeline while the frame's command buffers are still recorded, so the
