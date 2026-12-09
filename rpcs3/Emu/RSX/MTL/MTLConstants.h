@@ -349,6 +349,8 @@ namespace mtl
 		bool valid() const { return m_buffer != nullptr; }
 		MTL::GPUAddress address() const { return m_buffer ? m_buffer->gpuAddress() : 0; }
 		MTL::GPUAddress address_of(u32 offset) const { return address() + offset; }
+		// PF-14: the buffer a reservation names, so a GPU fill can bind it.
+		MTL::Buffer* buffer() const { return m_buffer; }
 
 		// TODO(excise): whole-unit; level 5; see block_ring::data.
 		const void* data() const { return m_buffer ? m_buffer->contents() : nullptr; }

@@ -24,6 +24,7 @@ namespace mtl
 {
 	class command_recorder;
 	class blitter;
+	struct index_conversion;
 
 	// B-8: an access set must name the resource a view aliases.  A stencil or
 	// format view is a separate MTL::Texture object, so its raw pointer never
@@ -390,6 +391,17 @@ namespace mtl
 		// and then discovering the kernel is refused would leave the CPU path
 		// racing that copy.
 		bool can_swap_bytes(u32 element_size) const;
+
+		// PF-14: one draw's guest index array as the conversion kernel reads it,
+		// declared in MTLDrawSubmission.h so the renderer header can name it.
+		// Exchange `request.count` guest elements into `dst` at `dst_offset`,
+		// big-endian to host order, widening u16 to u32 when asked.  Returns false
+		// when the source range cannot be clamped inside its buffer or the
+		// pipeline is unavailable; the caller then converts on the CPU.
+		bool convert_indices(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* dst, const index_conversion& request);
+
+		// Whether the conversion kernel exists on this device.
+		bool can_convert_indices() const { return m_index_convert != nullptr; }
 
 		// N10: run the two-pass colour shuffle the planner chose (MTLFormats.h,
 		// plan_typeless_shuffle) over `size` bytes of `buffer`, with `producer` and
@@ -810,6 +822,8 @@ namespace mtl
 		MTL::ComputePipelineState* m_bswap16 = nullptr;
 		MTL::ComputePipelineState* m_bswap32 = nullptr;
 		MTL::ComputePipelineState* m_swap_16 = nullptr;
+		// PF-14: the guest index array exchange into the index ring.
+		MTL::ComputePipelineState* m_index_convert = nullptr;
 		MTL::Library* m_convert_library = nullptr;
 		MTL::ComputePipelineState* m_depth_to_pack = nullptr;
 		MTL::ComputePipelineState* m_pack_to_depth = nullptr;

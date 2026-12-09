@@ -391,6 +391,32 @@ namespace mtl
 	// (MTLGSRender.h only forward-declares them).
 	MTLGSRender::~MTLGSRender()
 	{
+		// PF-15: the cached present views are owned here, not by the resource
+		// manager, so they are handed to its timeline on the way out.  A closed
+		// command buffer may still name one; a culled view would otherwise die
+		// with the renderer while the GPU reads it.
+		for (auto& views : m_flip_views)
+		{
+			for (present_view& entry : views)
+			{
+				if (!entry.view)
+				{
+					continue;
+				}
+
+				if (m_frame_resources)
+				{
+					m_frame_resources->resources.defer_release(entry.view);
+				}
+				else
+				{
+					entry.view->release();
+				}
+			}
+
+			views.clear();
+		}
+
 		spirv::finalize_compiler_context();
 	}
 

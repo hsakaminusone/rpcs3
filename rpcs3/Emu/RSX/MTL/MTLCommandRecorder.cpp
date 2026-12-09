@@ -1,4 +1,6 @@
 #include "MTLCommandRecorder.h"
+#include "MTLDrawSubmission.h"
+#include "MTLComputeKernels.h"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -247,36 +249,6 @@ namespace mtl
 		return true;
 	}
 
-	namespace
-	{
-		// One invocation per element, so `dispatchThreads` supplies the exact count
-		// and the kernel needs no bound.  Every kernel reads and writes the buffer
-		// in place; the element width is chosen by the pipeline that is bound (T2).
-		// A packed host layout keeps the guest word, so these byte and word swaps
-		// are the whole typeless-copy permutation.
-		constexpr const char* swap_msl = R"(#include <metal_stdlib>
-using namespace metal;
-
-kernel void rsx_bswap16(device ushort* data [[buffer(0)]], uint i [[thread_position_in_grid]])
-{
-	const ushort value = data[i];
-	data[i] = (value >> 8) | (value << 8);
-}
-
-kernel void rsx_bswap32(device uint* data [[buffer(0)]], uint i [[thread_position_in_grid]])
-{
-	const uint value = data[i];
-	data[i] = (value << 24) | ((value & 0x0000ff00u) << 8) | ((value & 0x00ff0000u) >> 8) | (value >> 24);
-}
-
-kernel void rsx_swap_16(device uint* data [[buffer(0)]], uint i [[thread_position_in_grid]])
-{
-	const uint value = data[i];
-	data[i] = (value << 16) | (value >> 16);
-}
-)";
-	} // namespace
-
 	void command_recorder::build_swap_pipelines()
 	{
 		if (!m_compiler)
@@ -332,6 +304,7 @@ kernel void rsx_swap_16(device uint* data [[buffer(0)]], uint i [[thread_positio
 		m_bswap16 = make_pipeline("rsx_bswap16");
 		m_bswap32 = make_pipeline("rsx_bswap32");
 		m_swap_16 = make_pipeline("rsx_swap_16");
+		m_index_convert = make_pipeline("rsx_index_convert");
 	}
 
 	MTL::ComputePipelineState* command_recorder::shuffle_pipeline(typeless_shuffle op) const
@@ -445,6 +418,87 @@ kernel void rsx_swap_16(device uint* data [[buffer(0)]], uint i [[thread_positio
 		const typeless_shuffle op = (element_size == 2) ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32;
 		return apply_typeless_shuffle(encoder, buffer, offset, size, op, typeless_shuffle::none,
 			MTL::StageBlit, MTL::StageBlit);
+	}
+
+	namespace
+	{
+		// The CPU mirror of rsx_index_convert_params in swap_msl.  All fields are
+		// u32 so the Metal constant layout is exactly this struct.
+		struct index_convert_params_cpu
+		{
+			u32 count;
+			u32 src_stride;
+			u32 dst_is_wide;
+			u32 restart_enabled;
+			u32 restart_value;
+			u32 reserved0;
+			u32 reserved1;
+			u32 reserved2;
+		};
+	}
+
+	bool command_recorder::convert_indices(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* dst, const index_conversion& request)
+	{
+		if (!encoder || !dst || !m_index_convert || !request.count)
+		{
+			return false;
+		}
+
+		if ((request.src_stride != 2 && request.src_stride != 4) ||
+			(request.dst_stride != 2 && request.dst_stride != 4) ||
+			request.dst_stride < request.src_stride)
+		{
+			return false;
+		}
+
+		const u64 src_bytes = static_cast<u64>(request.count) * request.src_stride;
+		const u64 dst_bytes = static_cast<u64>(request.count) * request.dst_stride;
+
+		u32 src_offset = 0;
+		MTL::Buffer* src = m_resources->guest_buffer_for(request.address, src_bytes, src_offset);
+
+		if (!src)
+		{
+			return false;
+		}
+
+		// C-28: both ranges are guest-derived, so each is clamped to the buffer
+		// that actually backs it before the dispatch is encoded.
+		if (src_offset >= src->length() || src_bytes > src->length() - src_offset)
+		{
+			return false;
+		}
+
+		if (request.dst_offset >= dst->length() || dst_bytes > dst->length() - request.dst_offset)
+		{
+			return false;
+		}
+
+		const upload_allocation params_block = alloc_upload(sizeof(index_convert_params_cpu), 16);
+
+		if (!params_block.data)
+		{
+			return false;
+		}
+
+		auto* params = static_cast<index_convert_params_cpu*>(params_block.data);
+		params->count = request.count;
+		params->src_stride = request.src_stride;
+		params->dst_is_wide = request.dst_stride == 4 ? 1u : 0u;
+		params->restart_enabled = request.restart_enabled ? 1u : 0u;
+		params->restart_value = request.restart_index;
+		params->reserved0 = 0;
+		params->reserved1 = 0;
+		params->reserved2 = 0;
+
+		blit_table()->setAddress(src->gpuAddress() + src_offset, 0);
+		blit_table()->setAddress(dst->gpuAddress() + request.dst_offset, 1);
+		blit_table()->setAddress(params_block.buffer->gpuAddress() + params_block.offset, 2);
+		encoder->setComputePipelineState(m_index_convert);
+		encoder->setArgumentTable(blit_table());
+		encoder->dispatchThreads(MTL::Size::Make(request.count, 1, 1), MTL::Size::Make(64, 1, 1));
+
+		return true;
 	}
 
 	namespace
@@ -2591,7 +2645,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			m_bswap32 = nullptr;
 		}
 
-		for (MTL::ComputePipelineState** state : { &m_swap_16 })
+		for (MTL::ComputePipelineState** state : { &m_swap_16, &m_index_convert })
 		{
 			if (*state)
 			{

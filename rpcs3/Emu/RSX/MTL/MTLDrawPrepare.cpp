@@ -971,6 +971,43 @@ u32 diagnostic_sampled_count = 0;
 	// The walk mutates the registers the clause's later subdraws decode, so a
 	// multi-subdraw clause saves and restores them.  A single-subdraw clause
 	// reads the live registers directly and leaves them alone.
+	bool MTLGSRender::encode_index_conversions(const std::vector<index_conversion>& conversions)
+	{
+		if (conversions.empty())
+		{
+			return true;
+		}
+
+		frame_resources& frame = *m_frame_resources;
+		MTL::Buffer* ring = frame.constants.index_ring().buffer();
+
+		if (!ring)
+		{
+			return false;
+		}
+
+		// One command, not a pass split: no render encoder is open here, and the
+		// ranges are the disjoint reservations the visitor made.  The render pass
+		// that follows is a new encoder, so its open carries the Dispatch -> Vertex
+		// edge (close_encoder's producer barrier).
+		MTL4::ComputeCommandEncoder* encoder = frame.recorder.open_compute();
+
+		if (!encoder)
+		{
+			return false;
+		}
+
+		for (const index_conversion& conversion : conversions)
+		{
+			if (!frame.recorder.convert_indices(encoder, ring, conversion))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
 	void MTLGSRender::prepare_draw_phase(bool first_subdraw_only)
 	{
 		// TODO(excise): level 1; block timer.
@@ -1102,6 +1139,7 @@ u32 diagnostic_sampled_count = 0;
 		// opens, so this also resolves the vertex spans.
 		const u32 index_generation = frame.constants.index_ring().generation();
 		frame.prepared_inputs.clear();
+		std::vector<index_conversion> index_conversions;
 
 		const auto resolve_subdraw = [&](rsx::flags32_t dependencies)
 		{
@@ -1127,7 +1165,7 @@ u32 diagnostic_sampled_count = 0;
 			}, command);
 
 			bool index_ring_dropped = false;
-			vertex_input_state input = build_draw_command(index_ring_dropped);
+			vertex_input_state input = build_draw_command(index_ring_dropped, &index_conversions);
 			input.ring_dropped = index_ring_dropped;
 			frame.prepared_inputs.push_back(input);
 
@@ -1289,7 +1327,13 @@ u32 diagnostic_sampled_count = 0;
 		// A-7: a ring growth starts a fresh buffer and leaves every earlier
 		// offset naming the retired one.  The encode cannot replay a mixture of
 		// generations, so the whole cache is discarded and re-staged there.
-		if (frame.constants.index_ring().generation() == index_generation)
+		const bool generation_held = frame.constants.index_ring().generation() == index_generation;
+
+		// PF-14: the GPU pre-pass that fills the ring runs while no render pass is
+		// open.  A conversion that cannot be encoded discards the cache, so the
+		// encode re-stages the same draws on the CPU instead of binding stale ring
+		// bytes.
+		if (generation_held && encode_index_conversions(index_conversions))
 		{
 			frame.prepared_generation = index_generation;
 			frame.prepared_valid = true;

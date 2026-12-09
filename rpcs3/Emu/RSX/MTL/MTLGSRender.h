@@ -109,7 +109,12 @@ namespace mtl
 		// caller and caches the result for the encode; the encode calls it only
 		// when the cache was discarded by an index-ring growth.  Both callers
 		// must see the same layout and the same flat-shading predicate.
-		vertex_input_state build_draw_command(bool& ring_dropped);
+		vertex_input_state build_draw_command(bool& ring_dropped, std::vector<index_conversion>* conversions = nullptr);
+
+		// PF-14: encode the pre-pass that fills the index ring from the guest
+		// window.  False when nothing could be encoded, so the caller discards the
+		// cached staging and converts on the CPU in the encode.
+		bool encode_index_conversions(const std::vector<index_conversion>& conversions);
 		bool resolve_sampler_state(rsx::flags32_t& invalidated_programs) override;
 
 		bool present_frame(const rsx::display_flip_info_t& info) override;
@@ -364,6 +369,19 @@ namespace mtl
 		// release a fresh shared buffer every frame.
 		std::array<MTL::Buffer*, 2> m_flip_staging{};
 		std::array<u64, 2> m_flip_staging_capacity{};
+
+		// PF-15: a bitcast of the same bytes under the display's pixel format is a
+		// texture view, not a buffer round trip.  The cache is keyed by the source
+		// image and format and validated through the view's parent, so a reused
+		// address cannot alias a stale view.  Small and per-eye, because a title
+		// alternates between a handful of present sources.
+		struct present_view
+		{
+			MTL::Texture* source = nullptr;
+			u32 format = 0;
+			MTL::Texture* view = nullptr;
+		};
+		std::array<std::vector<present_view>, 2> m_flip_views;
 
 		// The presentation average of a multisampled surface, one per stereo eye.
 		// The surface's resolve image is the guest sample mosaic; the display shows

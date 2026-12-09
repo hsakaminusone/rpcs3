@@ -19,6 +19,22 @@
 
 namespace mtl
 {
+	// PF-14: one draw's guest index array as the conversion kernel reads it.
+	// `address` is the guest address of the first element; the recorder resolves
+	// it to its import or the window.  `dst_offset` names the index-ring
+	// allocation the draw will bind.  It lives here because the renderer header
+	// may not reach metal-cpp (see MTLGSRender.h).
+	struct index_conversion
+	{
+		u32 address = 0;
+		u32 count = 0;
+		u32 src_stride = 0;
+		u32 dst_stride = 0;
+		u32 dst_offset = 0;
+		bool restart_enabled = false;
+		u32 restart_index = 0;
+	};
+
 	// The index array and the vertex range of one subdraw (GLVertexBuffers.cpp:66-150).
 	struct vertex_input_state
 	{

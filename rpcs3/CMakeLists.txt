@@ -215,6 +215,7 @@ if(BUILD_RPCS3_TESTS)
             tests/test_rsx_metal4_draw_stages.cpp
             tests/test_rsx_metal4_format_roundtrip.cpp
             tests/test_rsx_metal4_fsr.cpp
+            tests/test_rsx_metal4_index_convert.cpp
             tests/test_rsx_metal4_interpreter.cpp
             tests/test_rsx_metal4_mapping.cpp
             tests/test_rsx_metal4_pass_graph.cpp

@@ -209,6 +209,50 @@ namespace mtl
 
 			const u32 source_size = get_pixel_size(tex->pixelFormat());
 
+			// PF-15: equal texel sizes mean the same bytes are read under the
+			// display's pixel format.  When the image can carry that format as a
+			// view (sRGB <-> linear and the other view-compatible pairs), a cached
+			// texture view replaces the texture -> buffer -> texture copy that used
+			// to run every flip.
+			if (source_size == pixel_size &&
+				(tex->usage() & MTL::TextureUsagePixelFormatView) &&
+				tex->textureType() == MTL::TextureType2D)
+			{
+				const u8 cache_eye = eye < m_flip_views.size() ? eye : 0;
+				auto& views = m_flip_views[cache_eye];
+				const u32 wanted = static_cast<u32>(expected_format);
+
+				for (const present_view& entry : views)
+				{
+					if (entry.source == tex && entry.format == wanted && entry.view &&
+						entry.view->parentTexture() == tex)
+					{
+						tex = entry.view;
+						return;
+					}
+				}
+
+				MTL::Texture* view = tex->newTextureView(expected_format);
+
+				if (view)
+				{
+					// The cache is tiny: a title alternates between a handful of
+					// present sources.  Eviction defers the release so a closed
+					// command buffer that sampled the view finishes first.
+					if (views.size() >= 8)
+					{
+						resources.resources.defer_release(views.front().view);
+						views.erase(views.begin());
+					}
+
+					views.push_back({ tex, wanted, view });
+					tex = view;
+					return;
+				}
+
+				// A refused view falls through to the shared staging path.
+			}
+
 			const u32 convert_width = static_cast<u32>(tex->width());
 			const u32 convert_height = static_cast<u32>(tex->height());
 			// PF-19: the allocation is rounded up to the 8-pixel grid the block

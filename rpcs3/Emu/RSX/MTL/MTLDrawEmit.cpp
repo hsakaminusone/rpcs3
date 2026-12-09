@@ -239,6 +239,47 @@ namespace mtl
 
 			return { min_index, max_index, count };
 		}
+
+		// PF-14: the bounds of a guest index array without converting it.  The GPU
+		// kernel writes the ring, but the vertex upload window is known before the
+		// dispatch can be read back, so the CPU computes the same min/max the
+		// untouched uploader would.  A restart value is excluded when the host draw
+		// keeps it as a restart (a list compacts instead and stays on the CPU).
+		std::pair<u32, u32> index_bounds_guest(std::span<const std::byte> src, u32 stride,
+			bool restart_enabled, u32 restart_value, u32 empty_min)
+		{
+			u32 min_index = empty_min;
+			u32 max_index = 0;
+			const u32 count = static_cast<u32>(src.size() / stride);
+
+			for (u32 i = 0; i < count; ++i)
+			{
+				u32 value;
+
+				if (stride == 2)
+				{
+					be_t<u16> raw;
+					std::memcpy(&raw, src.data() + i * 2, sizeof(u16));
+					value = raw.value();
+				}
+				else
+				{
+					be_t<u32> raw;
+					std::memcpy(&raw, src.data() + i * 4, sizeof(u32));
+					value = raw.value();
+				}
+
+				if (restart_enabled && value == restart_value)
+				{
+					continue;
+				}
+
+				min_index = std::min(min_index, value);
+				max_index = std::max(max_index, value);
+			}
+
+			return { min_index, max_index };
+		}
 		struct draw_command_visitor
 		{
 			const rsx::context& ctx;
@@ -248,6 +289,16 @@ namespace mtl
 			// N29: a ring failure inside a visitor cannot log through the renderer,
 			// so it raises this flag and the caller names the ring once.
 			bool& ring_dropped;
+
+			// PF-14: when non-null, a plain indexed draw at or above the threshold
+			// is converted by the GPU pre-pass and its request is appended here.
+			// The encode fallback (a discarded cache) passes null and converts on
+			// the CPU.  A draw below the threshold stays on the CPU because the
+			// dispatch would cost more than the conversion it replaces.
+			std::vector<index_conversion>* const conversions;
+			command_recorder* const recorder;
+
+			static constexpr u32 gpu_index_threshold = 2048;
 
 			// A-7: the pre-pass is the only caller.  It stages the index array
 			// into the ring once and the cached result is replayed by the encode,
@@ -495,6 +546,71 @@ namespace mtl
 
 				const u32 type_size = widen ? static_cast<u32>(sizeof(u32)) : ::get_index_type_size(type);
 				const u32 length = index_count * type_size;
+
+				// PF-14: a plain indexed draw converts on the GPU.  The kernel
+				// exchanges the guest words into the ring, so the RSX thread only
+				// scans the source for the upload window.  Expansion, the strip to
+				// list conversion and a list's restart compaction stay on the CPU:
+				// each changes the element count and is not a per-element map.  A
+				// u16 strip keeps its restart index (Metal cuts a strip at the
+				// maximum index), so only a list needs the CPU.
+				const bool restart_enabled = ctx.register_state->restart_index_enabled();
+				const u32 restart_value = ctx.register_state->restart_index();
+				const bool restart_is_active = restart_enabled &&
+					!(type == rsx::index_array_type::u16 && restart_value > 0xffffu);
+				const u32 source_count = static_cast<u32>(command.raw_index_buffer.size() / ::get_index_type_size(type));
+
+				if (conversions && recorder && recorder->can_convert_indices() &&
+					!expand && source_count >= gpu_index_threshold &&
+					!(restart_is_active && is_primitive_disjointed(clause.primitive)))
+				{
+					const auto [guest_address, is_guest] = vm::try_get_addr(command.raw_index_buffer.data());
+
+					if (is_guest && guest_address)
+					{
+						u32 offset = 0;
+						void* dst = alloc_index_data(offset, length);
+
+						if (!dst)
+						{
+							ring_dropped = true;
+							MTL_PROBE_LATCH(2, "draw/skipped ring exhausted index conversion");
+							return {};
+						}
+
+						const u32 count = std::min(source_count, index_count);
+						const u32 dst_stride = widen ? 4u : static_cast<u32>(::get_index_type_size(type));
+						const u32 src_stride = static_cast<u32>(::get_index_type_size(type));
+
+						const auto [min_index, max_index] = index_bounds_guest(
+							command.raw_index_buffer, src_stride, restart_is_active, restart_value,
+							type == rsx::index_array_type::u16 ? 0xffffu : 0xffffffffu);
+
+						vertex_input_state result;
+						result.min_index = min_index;
+						result.max_index = max_index;
+						result.vertex_draw_count = count;
+						result.has_index_buffer = true;
+						result.index_type = widen ? rsx::index_array_type::u32 : type;
+						result.index_offset = offset;
+						result.index_length = length;
+
+						if (min_index > max_index || (min_index == max_index && clause.primitive != rsx::primitive_type::points))
+						{
+							// An empty set: nothing to draw, and no conversion to run.
+							result.vertex_draw_count = 0;
+							return result;
+						}
+
+						conversions->push_back(index_conversion{
+							static_cast<u32>(guest_address), count, src_stride, dst_stride, offset,
+							restart_is_active, restart_value });
+
+						result.index_rebase = true;
+						result.vertex_index_offset = ctx.register_state->vertex_data_base_index();
+						return result;
+					}
+				}
 				u32 offset = 0;
 				void* dst = alloc_index_data(offset, length);
 				if (!dst)
@@ -1082,7 +1198,7 @@ namespace mtl
 	// EXCISE-END freeze-fs-offset
 	#endif
 
-	vertex_input_state MTLGSRender::build_draw_command(bool& ring_dropped)
+	vertex_input_state MTLGSRender::build_draw_command(bool& ring_dropped, std::vector<index_conversion>* conversions)
 	{
 		frame_resources& frame = *m_frame_resources;
 		// The pre-pass and the encode must agree on the expansion predicate: flat
@@ -1090,7 +1206,8 @@ namespace mtl
 		const bool flat = (m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_FLAT_SHADING) != 0;
 
 		return std::visit(
-			draw_command_visitor{ *m_ctx, frame.constants.index_ring(), frame.vertex_layout, flat, ring_dropped },
+			draw_command_visitor{ *m_ctx, frame.constants.index_ring(), frame.vertex_layout, flat, ring_dropped,
+				conversions, conversions ? &frame.recorder : nullptr },
 			RSX(m_ctx)->GRAPH_frontend().get_draw_command(*m_ctx->register_state));
 	}
 
