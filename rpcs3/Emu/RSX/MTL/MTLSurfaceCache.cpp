@@ -334,6 +334,13 @@ namespace mtl
 			return {};
 		}
 
+		// The copy wrote the converted image; a depth mirror made from it later
+		// must not read as current against pre-copy contents.
+		if (result->is_depth_surface())
+		{
+			result->note_depth_write();
+		}
+
 		// EXCISE-BEGIN surface-diag
 		result->diag_note(rsx::surface_diag::event_kind::clone_from, static_cast<u32>(ref->base_addr));
 		// EXCISE-END surface-diag

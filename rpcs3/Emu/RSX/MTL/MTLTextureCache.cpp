@@ -545,6 +545,13 @@ namespace mtl
 					// faulting on a null CPU address.
 					rsx_log.error("Metal 4: the %llu byte depth upload plane buffer could not be created",
 						static_cast<unsigned long long>(plane_pitch) * plane_rows);
+
+					// Earlier layouts may already have written the destination.
+					if (surface* dst_surface = dynamic_cast<surface*>(dst); dst_surface && dst_surface->is_depth_surface())
+					{
+						dst_surface->note_depth_write();
+					}
+
 					return;
 				}
 
@@ -596,6 +603,12 @@ namespace mtl
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
 					dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z));
 			}
+		}
+
+		// A destination that is a depth surface changed under its mirror.
+		if (surface* dst_surface = dynamic_cast<surface*>(dst); dst_surface && dst_surface->is_depth_surface())
+		{
+			dst_surface->note_depth_write();
 		}
 	}
 
@@ -1647,6 +1660,12 @@ namespace mtl
 			{
 				if (!encoder && !(encoder = cmd.open_compute()))
 				{
+					// Earlier regions may already have written the destination.
+					if (surface* dst_surface = dynamic_cast<surface*>(dst_image); dst_surface && dst_surface->is_depth_surface())
+					{
+						dst_surface->note_depth_write();
+					}
+
 					return;
 				}
 
@@ -1718,6 +1737,12 @@ namespace mtl
 				false, slice.level, static_cast<u32>(dst_slice), static_cast<u32>(dst_z));
 
 			encoder = nullptr;
+		}
+
+		// A destination that is a depth surface changed under its mirror.
+		if (surface* dst_surface = dynamic_cast<surface*>(dst_image); dst_surface && dst_surface->is_depth_surface())
+		{
+			dst_surface->note_depth_write();
 		}
 	}
 

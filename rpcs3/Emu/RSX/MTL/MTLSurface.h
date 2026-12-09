@@ -74,7 +74,8 @@ namespace mtl
 		// returns early once write_tag >= cache_tag, so only the first write after
 		// a framebuffer bind bumps it; a later draw that writes depth with the
 		// same bound framebuffer would leave the mirror stale.  This counter is
-		// bumped by every draw and clear that can write depth.
+		// bumped by every GPU write that can change the stored depth (see
+		// note_depth_write()).
 		u64 m_depth_mirror_serial = ~0ull;
 		MTL::ResourceID m_depth_mirror_id{};
 		u64 m_depth_generation = 0;
@@ -88,8 +89,8 @@ namespace mtl
 		bool depth_mirror_ready() const { return m_depth_mirror_id._impl != 0; }
 		u32 depth_mirror_pass() const { return m_depth_mirror_pass; }
 
-		// A draw with depth writes enabled, or a depth clear, may change the
-		// stored depth after the mirror was copied.
+		// Every GPU write to the depth surface (draw, clear, upload, copy,
+		// resolve, blit) must call this, or the mirror serves stale depth.
 		void note_depth_write() { ++m_depth_generation; }
 
 		// Copy the depth surface into its mirror and return the mirror's resource

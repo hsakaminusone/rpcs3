@@ -65,6 +65,13 @@ namespace mtl
 		m_stencil_view.reset();
 		m_resolve_stencil_view.reset();
 
+		// The mirror belonged to the previous image too: drop its generation
+		// bookkeeping so a re-created surface never reads as mirror-current.
+		m_depth_generation = 0;
+		m_depth_mirror_serial = ~0ull;
+		m_depth_mirror_id = {};
+		m_depth_mirror_pass = ~0u;
+
 		// The guest AA mode is always reported, so get_spp() stays the guest sample
 		// count (surface_store.h:646).  The host sample count follows the video
 		// configuration.
@@ -339,6 +346,11 @@ namespace mtl
 			{
 				initialize_memory(cmd, access_type);
 				on_write(rsx::get_shared_tag(), static_cast<rsx::surface_state_flags>(msaa_flags));
+
+				if (is_depth_surface())
+				{
+					note_depth_write();
+				}
 			}
 
 			// The guest reads the mosaic, so a surface a pass wrote is resolved on
@@ -612,6 +624,11 @@ namespace mtl
 
 		on_write_copy(newest_tag, optimize_copy);
 
+		if (is_depth_surface())
+		{
+			note_depth_write();
+		}
+
 		// The copy filled the mosaic, so the multisampled image must be scattered
 		// from it before the draw that follows (VKRenderTargets.cpp:1140-1144).
 		if (access == rsx::surface_access::shader_write)
@@ -844,6 +861,11 @@ namespace mtl
 		}
 
 		state_flags = rsx::surface_state_flags::ready;
+
+		if (is_depth_surface())
+		{
+			note_depth_write();
+		}
 	}
 
 	void surface::clear_memory(command_recorder& cmd, texture* target)
@@ -883,6 +905,11 @@ namespace mtl
 		if (MTL4::RenderCommandEncoder* encoder = cmd.open_pass(descriptor))
 		{
 			emit_content_barrier(encoder, *this, "clear");
+		}
+
+		if (is_depth_surface())
+		{
+			note_depth_write();
 		}
 
 		descriptor->release();
@@ -1181,6 +1208,12 @@ namespace mtl
 			// encoder samples or loads it.
 			emit_content_barrier(encoder, *this, "background");
 		}
+
+		if (is_depth_surface())
+		{
+			note_depth_write();
+		}
+
 		return true;
 	}
 
@@ -1224,6 +1257,12 @@ namespace mtl
 		}
 
 		msaa_flags &= ~rsx::surface_state_flags::require_resolve;
+
+		if (is_depth_surface())
+		{
+			note_depth_write();
+		}
+
 		return true;
 	}
 
@@ -1261,6 +1300,12 @@ namespace mtl
 		}
 
 		msaa_flags &= ~rsx::surface_state_flags::require_unresolve;
+
+		if (is_depth_surface())
+		{
+			note_depth_write();
+		}
+
 		return true;
 	}
 
