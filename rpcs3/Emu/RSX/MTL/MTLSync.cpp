@@ -257,7 +257,7 @@ namespace mtl
 
 			for (flush_queue::request& request : m_flush_queue->pending)
 			{
-				if (request.processed)
+				if (request.processed.load())
 				{
 					continue;
 				}
@@ -289,7 +289,10 @@ namespace mtl
 					MTL_PERF_COUNT(1, "local task/sampler invalidations", 1);
 				}
 
-				request.processed.store(true);
+				// Wake the faulting thread at once: it blocks on this flag, and
+				// the page it faulted on is writable again now.
+				request.processed.store(1);
+				request.processed.notify_all();
 			}
 		}
 

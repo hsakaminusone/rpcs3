@@ -974,7 +974,8 @@ namespace mtl
 
 			for (flush_queue::request& request : m_flush_queue->pending)
 			{
-				request.processed.store(true);
+				request.processed.store(1);
+				request.processed.notify_all();
 			}
 		}
 
