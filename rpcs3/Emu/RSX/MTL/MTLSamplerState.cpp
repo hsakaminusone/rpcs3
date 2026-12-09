@@ -379,8 +379,11 @@ namespace mtl
 			descriptor->setTAddressMode(MTL::SamplerAddressModeClampToEdge);
 			descriptor->setRAddressMode(MTL::SamplerAddressModeClampToEdge);
 			// Metal only requires min == mag here, so the guest magnify filter
-			// applies to both: an unnormalized unit can still be bilinear.
-			const MTL::SamplerMinMagFilter unnormalized_filter = get_min_mag_filter(state.mag_filter);
+			// applies to both: an unnormalized unit can still be bilinear.  A
+			// forced-nearest unit stays nearest, or the shader would decode a
+			// value the hardware already filtered.
+			const MTL::SamplerMinMagFilter unnormalized_filter = state.force_nearest
+				? MTL::SamplerMinMagFilterNearest : get_min_mag_filter(state.mag_filter);
 			descriptor->setMinFilter(unnormalized_filter);
 			descriptor->setMagFilter(unnormalized_filter);
 			descriptor->setMipFilter(MTL::SamplerMipFilterNotMipmapped);
