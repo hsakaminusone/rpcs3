@@ -43,9 +43,9 @@ namespace mtl
 		return storage == MTL::StorageModePrivate ? MTL::ResourceStorageModePrivate : MTL::ResourceStorageModeShared;
 	}
 
-	void heap_pool::init(MTL::Device* device, MTL::StorageMode storage, u64 block_size, const device* owner)
+	void heap_pool::init(MTL::Device* raw_device, MTL::StorageMode storage, u64 block_size, const device* owner)
 	{
-		m_device = device;
+		m_device = raw_device;
 		m_owner_device = owner;
 		m_storage = storage;
 		m_block_size = block_size;

@@ -28,7 +28,7 @@ namespace mtl
 	class heap_pool
 	{
 	public:
-		void init(MTL::Device* device, MTL::StorageMode storage, u64 block_size, const device* owner = nullptr);
+		void init(MTL::Device* raw_device, MTL::StorageMode storage, u64 block_size, const device* owner = nullptr);
 		void shutdown();
 
 		// Called when the working-set cap refuses a heap, so the owner can run
