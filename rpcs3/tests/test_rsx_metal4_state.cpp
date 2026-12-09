@@ -3155,4 +3155,16 @@ TEST(MTLContract, SwapBatchValidationRejectsTheWholeBatchForOneBadRange)
 	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, false, false, std::span<const swap_range>{}));
 }
 
+TEST(MTLContract, DepthMirrorIdleExpiryNeedsTheFullAge)
+{
+	// A mirror sampled this frame, or one short of the age limit, is kept;
+	// one idle for the whole limit is freed.  A frame clock that moved
+	// backwards never frees.
+	EXPECT_FALSE(mtl::mirror_idle_expired(100, 100, 120));
+	EXPECT_FALSE(mtl::mirror_idle_expired(100, 219, 120));
+	EXPECT_TRUE(mtl::mirror_idle_expired(100, 220, 120));
+	EXPECT_TRUE(mtl::mirror_idle_expired(0, 120, 120));
+	EXPECT_FALSE(mtl::mirror_idle_expired(100, 99, 120));
+}
+
 #endif // RSX_ENABLE_METAL4

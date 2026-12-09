@@ -356,8 +356,22 @@ namespace mtl
 		// go the instant its own commit finished, while a later, still-recording
 		// frame can still reference it through a bind group the cache handed out.
 		constexpr u64 trim_age = 3;
+		// A depth mirror is a second full-size image kept only for sampling.
+		// Two seconds of disuse at presentation rates is long enough that a
+		// title cycling between areas is not paying an allocation and a copy
+		// per return, and short enough that a surface the title stopped
+		// sampling does not hold its mirror for the whole run.
+		constexpr u64 mirror_idle_age = 120;
 		const u64 current_frame = cmd.resources().frame_serial();
 		u64 freed = 0;
+
+		// Live depth surfaces keep their mirrors here, not in the
+		// invalidated list below.  Release the mirrors idle past the limit;
+		// the surface itself and its contents stay.
+		for (auto it = m_depth_stencil_storage.begin_range(utils::address_range32::start_end(0, 0xFFFFFFFFu)); it != m_depth_stencil_storage.end(); ++it)
+		{
+			it->second->release_unused_mirror(current_frame, mirror_idle_age);
+		}
 
 		for (auto it = invalidated_resources.begin(); it != invalidated_resources.end();)
 		{

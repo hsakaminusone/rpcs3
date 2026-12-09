@@ -12,6 +12,14 @@ namespace mtl
 {
 	class blitter;
 
+	// Whether a depth mirror last sampled at `last_use` has been idle for at
+	// least `max_age` frames at `now`.  A clock that moved backwards (a fresh
+	// frame counter) never expires a mirror.
+	inline bool mirror_idle_expired(u64 last_use, u64 now, u64 max_age)
+	{
+		return now >= last_use && (now - last_use) >= max_age;
+	}
+
 	// One RSX surface.  The surface *is* the image handle, because the
 	// generic store recovers a surface from an image pointer.
 	// The guest bytes stay canonical, so this object is the Metal projection of a
@@ -68,6 +76,11 @@ namespace mtl
 		// the pass bumps the generation, but the pass cannot read its own
 		// attachment, so the mirror is not copied again until the next pass.
 		u32 m_depth_mirror_pass = ~0u;
+		// The frame the mirror was last handed to a draw.  The trim walk
+		// frees mirrors idle past its age limit, because a sampled depth
+		// surface otherwise keeps a second full-size image for the rest of
+		// the run even after the title stops sampling it.
+		u64 m_depth_mirror_last_use = 0;
 
 		// True when the mirror already holds the current depth generation.
 		bool depth_mirror_is_current() const { return m_depth_mirror_serial == m_depth_generation && m_depth_mirror_id._impl; }
@@ -85,6 +98,27 @@ namespace mtl
 		// queue-scope: the depth surface the previous pass wrote, and the mirror
 		// this pass reads.
 		MTL::ResourceID mirror_depth(command_recorder& cmd, u32 pass_serial);
+
+		// Free the mirror when it has not been sampled for `max_age` frames
+		// at `now`.  The texture handle defers the GPU release to the
+		// completion timeline, so a commit still in flight that names the
+		// old mirror stays valid; the bookkeeping resets exactly as on
+		// re-creation, and the next sample allocates and fills a fresh one.
+		// Returns whether a mirror was freed.
+		bool release_unused_mirror(u64 now, u64 max_age)
+		{
+			if (!m_depth_mirror || !mirror_idle_expired(m_depth_mirror_last_use, now, max_age))
+			{
+				return false;
+			}
+
+			m_depth_mirror.reset();
+			m_depth_mirror_serial = ~0ull;
+			m_depth_mirror_id = {};
+			m_depth_mirror_pass = ~0u;
+			m_depth_mirror_last_use = 0;
+			return true;
+		}
 
 		// The stencil read of a redirected depth unit is a castable texture view, not
 		// a copy.  The view
