@@ -212,16 +212,19 @@ namespace utils
 	{
 #ifdef ARCH_ARM64
 		const u64 stop = get_tsc() + ((cycles / 100) * arm_timer_scale);
-
-		// CPU-4: WFE is the architectural wait hint; an ISB spin keeps the core
-		// awake and repeats a barrier that changes nothing.  The timer bound keeps
-		// the loop finite even if no event arrives, and the event stream wakes it
-		// periodically.
+#ifdef __APPLE__
+		// macOS runs a 1 us WFE event stream (XNU wfe_timeout_configure), so a
+		// WFE never sleeps past the deadline by more than that.  Other arm64
+		// OSes default to a 100 us stream, which would oversleep a 1 us wait.
 		do
 		{
 			__asm__ volatile("wfe" ::: "memory");
 		}
 		while (get_tsc() < stop);
+#else
+		do pause();
+		while (get_tsc() < stop);
+#endif
 #else
 		const u64 stop = get_tsc() + cycles;
 		do pause();
