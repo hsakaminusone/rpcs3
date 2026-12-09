@@ -603,7 +603,23 @@ namespace mtl
 		params->reserved1 = 0;
 		params->reserved2 = 0;
 
-		blit_table()->setAddress(src->gpuAddress() + src_offset, 0);
+		// The kernel runs after everything recorded so far, but the CPU
+		// min/max it must agree with was computed from the guest bytes at
+		// record time.  Copy the guest range into the upload ring now and
+		// bind the copy, so a guest rewrite between recording and execution
+		// cannot make the kernel convert different indices than the bounds
+		// describe.  The range was clamped above, so the copy stays inside
+		// the backing that validation accepted.
+		const upload_allocation src_block = alloc_upload(src_bytes, 16);
+
+		if (!src_block.data)
+		{
+			return false;
+		}
+
+		std::memcpy(src_block.data, vm::_ptr<const u8>(request.address), static_cast<usz>(src_bytes));
+
+		blit_table()->setAddress(src_block.buffer->gpuAddress() + src_block.offset, 0);
 		blit_table()->setAddress(dst->gpuAddress() + request.dst_offset, 1);
 		blit_table()->setAddress(params_block.buffer->gpuAddress() + params_block.offset, 2);
 		encoder->setComputePipelineState(m_index_convert);
