@@ -449,7 +449,18 @@ void main()
 		dest[i] = vec4(0., 0., 0., 1.);
 	}
 
+	// Defined zeros for the temporary file and the return stack: a guest
+	// read of an unwritten element must not meet an uninitialized array.
+	for (int i = 0; i < 32; ++i)
+	{
+		temp[i] = vec4(0.);
+	}
+
 	int callstack[MAX_STACK_DEPTH];
+	for (int i = 0; i < MAX_STACK_DEPTH; ++i)
+	{
+		callstack[i] = 0;
+	}
 	int stack_ptr = 0;
 	int current_instruction = int(entry - base_address);
 

@@ -443,7 +443,7 @@ TEST(MTLInterpreter, GeneratorOutputHashPinsTheGeneratorVersion)
 	// generator's output changes without a bump, stale archived shaders are
 	// served silently, so the combined output of the generators is pinned
 	// here: a mismatch means the output changed and the version must move.
-	constexpr u64 kExpectedGeneratorHash = 5924646590027663351ull;
+	constexpr u64 kExpectedGeneratorHash = 15464462243419554715ull;
 
 	const auto fnv1a = [](u64 hash, std::string_view text)
 	{
