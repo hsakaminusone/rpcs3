@@ -61,6 +61,42 @@ TEST(MTLInterpreter, FragmentLoopIsBounded)
 	EXPECT_FALSE(msl.empty());
 }
 
+TEST(MTLInterpreter, StepCapIsMetalOnly)
+{
+	// The step cap is opt-in: only a backend that defines
+	// MTL_INTERPRETER_MAX_STEPS gets it (today only Metal does, because an
+	// unbounded interpreter loop hangs the GPU).  Vulkan and OpenGL compile the
+	// same shared body with their own define sets and must not silently gain
+	// the cap, so the shared body carries no default for the macro and the
+	// guard increment appears only inside the macro definition that expands
+	// to nothing without it.
+	const std::string shared = program_common::interpreter::get_fragment_interpreter();
+
+	EXPECT_EQ(shared.find("#ifndef MTL_INTERPRETER_MAX_STEPS"), std::string::npos);
+	EXPECT_NE(shared.find("#define INTERPRETER_STEP_LIMIT_CHECK"), std::string::npos);
+
+	for (usz pos = shared.find("instruction_guard >"); pos != std::string::npos;
+		pos = shared.find("instruction_guard >", pos + 1))
+	{
+		const usz line_begin = shared.rfind('\n', pos) + 1;
+		const std::string line = shared.substr(line_begin, shared.find('\n', pos) - line_begin);
+		EXPECT_NE(line.find("#define INTERPRETER_STEP_LIMIT_CHECK"), std::string::npos)
+			<< "step-cap text outside the opt-in macro definition: " << line;
+	}
+
+	// Metal sets the cap, so its generated source carries both the define and
+	// the guard arm.
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	EXPECT_NE(glsl.find("#define MTL_INTERPRETER_MAX_STEPS 4096u"), std::string::npos);
+	EXPECT_NE(glsl.find("++instruction_guard > MTL_INTERPRETER_MAX_STEPS"), std::string::npos);
+}
+
 TEST(MTLInterpreter, FragmentSourceWithoutRasteriserControlsOmitsThem)
 {
 	// A discard or a [[sample_mask]] write disables hidden-surface removal and

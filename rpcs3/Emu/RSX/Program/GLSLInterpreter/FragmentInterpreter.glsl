@@ -731,9 +731,14 @@ void main()
 	// a discarded fragment never writes its outputs first (the stipple path does
 	// the same).  4096 is eight passes over the 512-instruction block: long enough
 	// for a legitimate 255-iteration loop with a small body, short enough to fit
-	// the per-draw watchdog.
-#ifndef MTL_INTERPRETER_MAX_STEPS
-#define MTL_INTERPRETER_MAX_STEPS 4096u
+	// the per-draw watchdog.  The step cap is opt-in per backend: the backend
+	// that defines MTL_INTERPRETER_MAX_STEPS gets the cap in its instruction
+	// guard, and a backend that does not define it keeps only the address bound.
+	// Today only Metal sets it, so Vulkan and OpenGL are unchanged.
+#ifdef MTL_INTERPRETER_MAX_STEPS
+#define INTERPRETER_STEP_LIMIT_CHECK || ++instruction_guard > MTL_INTERPRETER_MAX_STEPS
+#else
+#define INTERPRETER_STEP_LIMIT_CHECK
 #endif
 
 	uint instruction_guard = 0u;
@@ -751,7 +756,7 @@ void main()
 		// the address and the iteration count, and defer the discard until after the
 		// loop.  A final instruction at index count-1 is still valid; only the
 		// literal read at ip+1 is guarded, in read_src.
-		if (uint(ip) >= instruction_count || ++instruction_guard > MTL_INTERPRETER_MAX_STEPS)
+		if (uint(ip) >= instruction_count INTERPRETER_STEP_LIMIT_CHECK)
 		{
 			instruction_aborted = true;
 			break;
