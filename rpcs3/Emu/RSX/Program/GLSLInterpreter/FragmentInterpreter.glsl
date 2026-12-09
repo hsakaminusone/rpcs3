@@ -749,19 +749,6 @@ void main()
 		ip += inst_length;
 		inst_length = 1;
 
-		// The block holds the instruction count measured when the program was
-		// prefetched.  A guest that rewrites the ucode after that measurement can
-		// leave the copy without an END bit, control flow can also jump outside the
-		// block, and a guest loop can revisit the same instructions forever.  Bound
-		// the address and the iteration count, and defer the discard until after the
-		// loop.  A final instruction at index count-1 is still valid; only the
-		// literal read at ip+1 is guarded, in read_src.
-		if (uint(ip) >= instruction_count INTERPRETER_STEP_LIMIT_CHECK)
-		{
-			instruction_aborted = true;
-			break;
-		}
-
 #ifdef WITH_FLOW_CTRL
 		if (ip == test_addr)
 		{
@@ -785,6 +772,20 @@ void main()
 			}
 		}
 #endif
+
+		// The address check comes after every rewrite of ip, so the fetch below is always in range.
+		// The block holds the instruction count measured when the program was
+		// prefetched.  A guest that rewrites the ucode after that measurement can
+		// leave the copy without an END bit, control flow can also jump outside the
+		// block, and a guest loop can revisit the same instructions forever.  Bound
+		// the address and the iteration count, and defer the discard until after the
+		// loop.  A final instruction at index count-1 is still valid; only the
+		// literal read at ip+1 is guarded, in read_src.
+		if (uint(ip) >= instruction_count INTERPRETER_STEP_LIMIT_CHECK)
+		{
+			instruction_aborted = true;
+			break;
+		}
 
 		// Decode instruction
 		// endian swap + word swap

@@ -53,6 +53,18 @@ TEST(MTLInterpreter, FragmentLoopIsBounded)
 	EXPECT_NE(glsl.find("++instruction_guard > MTL_INTERPRETER_MAX_STEPS"), std::string::npos);
 	EXPECT_NE(glsl.find("instruction_aborted = true;"), std::string::npos);
 	EXPECT_NE(glsl.find("if (instruction_aborted)"), std::string::npos);
+
+	// The address check must come after every rewrite of ip (the flow-control
+	// jumps) and before the fetch, or a jump to an out-of-range target reads
+	// fp_instructions unchecked.
+	const usz rewrite = glsl.find("ip = loop_start_addr;");
+	const usz check_pos = glsl.find("if (uint(ip) >= instruction_count");
+	const usz fetch = glsl.find("fp_instructions[ip]");
+	ASSERT_NE(rewrite, std::string::npos);
+	ASSERT_NE(check_pos, std::string::npos);
+	ASSERT_NE(fetch, std::string::npos);
+	EXPECT_LT(rewrite, check_pos);
+	EXPECT_LT(check_pos, fetch);
 	// The literal read is guarded, so a program without a trailing literal cannot
 	// read the next allocation.
 	EXPECT_NE(glsl.find("uint(ip) + 1u < instruction_count"), std::string::npos);
