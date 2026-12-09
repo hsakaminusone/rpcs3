@@ -524,6 +524,30 @@ namespace rsx
 			u64 fingerprint;
 		};
 
+		// PF-4: the cache had no purge on a PPU write, and its old fingerprint was
+		// the first 8 bytes of the range, so a guest write after that word left
+		// converted vertices stale.  Hashing the whole range at store and again at
+		// lookup makes a write anywhere in it a miss, whatever thread made it.
+		inline u64 hash_vertex_range(const void* data, u32 length)
+		{
+			const u8* src = static_cast<const u8*>(data);
+			u64 hash = rpcs3::fnv_seed;
+
+			for (; length >= 8; length -= 8, src += 8)
+			{
+				u64 word;
+				std::memcpy(&word, src, sizeof(word));
+				hash = rpcs3::hash64(hash, word);
+			}
+
+			for (; length; --length, ++src)
+			{
+				hash = rpcs3::hash64(hash, *src);
+			}
+
+			return hash;
+		}
+
 		// A weak vertex cache with no data checks or memory range locks
 		// Of limited use since contents are only guaranteed to be valid once per frame
 		// Supports upto 1GiB block lengths if typed and full 4GiB otherwise.
@@ -552,9 +576,11 @@ namespace rsx
 					return nullptr;
 				}
 
-				// Check if data in local_address changed vs what was stored in the vertex_cache
+				// Check if data in local_address changed vs what was stored in the
+				// vertex_cache.  The hash covers the whole range, so a PPU write
+				// anywhere in it invalidates the entry (PF-4).
 				if (auto sudo_ptr = vm::get_super_ptr<char>(local_addr);
-					data_length >= 8 && found->second.fingerprint != *utils::bless<u64>(sudo_ptr))
+					found->second.fingerprint != hash_vertex_range(sudo_ptr, data_length))
 				{
 					vertex_ranges.erase(key);
 					return nullptr;
@@ -570,9 +596,9 @@ namespace rsx
 				v.local_address = local_addr;
 				v.offset_in_heap = offset_in_heap;
 
-				if (auto sudo_ptr = vm::get_super_ptr<char>(local_addr); data_length >= 8)
+				if (auto sudo_ptr = vm::get_super_ptr<char>(local_addr))
 				{
-					v.fingerprint = *utils::bless<u64>(sudo_ptr);
+					v.fingerprint = hash_vertex_range(sudo_ptr, data_length);
 				}
 
 				const auto key = hash(local_addr, data_length);
