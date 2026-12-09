@@ -65,8 +65,7 @@ INSTANTIATE_TEST_SUITE_P(TimeStampSignExtended, DmuxPamfSinglePack, Values
 
 // Tests buggy behavior: if there is no Pack Start Code at the beginning of the current stream section, LLE will search for the code.
 // However, if it finds one, it will not set the reading position to where the code was found. It continues reading from the beginning of the stream section instead.
-// Test disabled since this is not currently implemented
-INSTANTIATE_TEST_SUITE_P(DISABLED_PackStartCodeNotAtBeginning, DmuxPamfSinglePack, Values
+INSTANTIATE_TEST_SUITE_P(PackStartCodeNotAtBeginning, DmuxPamfSinglePack, Values
 (
 	std::tuple{ 0xe0, 0x00, true, 0x800, []() { auto pack = AVC_SINGLE_PACK_STREAM; std::copy_n(pack.begin(), 4, pack.begin() + 0x93); std::fill_n(pack.begin(), 4, 0); return pack; }(), AVC_SINGLE_PACK_EXPECTED_AU_1, AVC_SINGLE_PACK_EXPECTED_AU_2 }
 ));

@@ -700,14 +700,29 @@ bool dmux_pamf_base::process_next_pack()
 				return true;
 			}
 
-			// While LLE is actually searching the entire section for a pack start code or program end code,
-			// it doesn't set its current reading position to the address where it found the code, so it would bug out if there isn't one at the start of the section
+			// LLE searches the entire section for a pack start code or program
+			// end code, but does not set its reading position to where it found
+			// the code: parsing continues from the beginning of the section.
+			// A code anywhere in the section therefore validates the section,
+			// and the header fields are still read from its first bytes.
+			const auto find_code = [&pack](be_t<u32> wanted)
+			{
+				for (usz i = 0; i + sizeof(u32) <= pack.size(); ++i)
+				{
+					if (read_from_ptr<be_t<u32>>(pack, i) == wanted)
+					{
+						return true;
+					}
+				}
 
-			if (const be_t<u32> code = read_from_ptr<be_t<u32>>(pack); code == PACK_START)
+				return false;
+			};
+
+			if (find_code(PACK_START))
 			{
 				break;
 			}
-			else if (code == PROG_END)
+			else if (find_code(PROG_END))
 			{
 				if (!on_prog_end())
 				{
