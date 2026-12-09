@@ -3036,6 +3036,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		m_queue = queue;
 
+		// Late feedback from the old queue now reads as a previous epoch.
+		++m_queue_epoch;
+
 		// Every encoder and command buffer of this frame belongs to the old queue,
 		// which will never run them.  They are dropped rather than closed: a
 		// close would emit barriers and store plans into a submission that cannot
@@ -4684,14 +4687,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			if (owner)
 			{
 				owner->in_flight.fetch_add(1, std::memory_order_acq_rel);
-				options->addFeedbackHandler([owner, index, what, completion](MTL4::CommitFeedback* feedback)
+				options->addFeedbackHandler([owner, index, what, completion, epoch = m_queue_epoch](MTL4::CommitFeedback* feedback)
 					{
 						{
 							std::lock_guard lock(owner->lock);
 
 							if (owner->recorder)
 							{
-								owner->recorder->post_feedback(index, feedback, what, completion);
+								owner->recorder->post_feedback(index, feedback, what, completion, epoch);
 							}
 						}
 
@@ -4762,7 +4765,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	// the feedback into the lock-free ring and returns.  The error classification
 	// and its underlying text are read here, while the error object is still
 	// valid; everything else happens on the thread that drains the ring.
-	void command_recorder::post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion)
+	void command_recorder::post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion, u32 epoch)
 	{
 		// TODO(excise): level 1; running total.
 		MTL_PERF_COUNT(1, "recorder/feedback events", 1);
@@ -4783,6 +4786,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		feedback_record& record = m_feedback_records[head];
 		record.index = index;
+		record.epoch = epoch;
 		record.value = completion;
 		record.what = what;
 		record.gpu_start = feedback->GPUStartTime();
@@ -4893,6 +4897,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (record.fault)
 		{
+			// Feedback from a queue a recovery already replaced must not
+			// classify as a new fault or retrigger recovery.
+			if (!feedback_from_current_epoch(record.epoch, m_queue_epoch))
+			{
+				rsx_log.notice("Metal 4: ignoring fault feedback from queue epoch %u (current %u) for the %s commit on slot %u",
+					record.epoch, m_queue_epoch, what && *what ? what : "unnamed", index);
+				return;
+			}
+
 			if (recent)
 			{
 				recent->failed.store(1, std::memory_order_relaxed);

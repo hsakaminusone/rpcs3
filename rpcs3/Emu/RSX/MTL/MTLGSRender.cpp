@@ -819,8 +819,35 @@ namespace mtl
 		rsx::mm_flush();
 	}
 
+	bool MTLGSRender::queue_recovery_exhausted()
+	{
+		if (!m_queue_recovery_budget.note(std::chrono::steady_clock::now()))
+		{
+			return false;
+		}
+
+		rsx_log.error("Metal 4: GPU faulted %u times in %u s; stopping",
+			m_queue_recovery_budget.count(), 10u);
+
+		// The same loss path as a removed device: latch through the recorder,
+		// which publishes the shared device loss flag, then CPU teardown.
+		if (m_frame_resources)
+		{
+			m_frame_resources->recorder.mark_device_lost("queue recovery budget exhausted", 0, loss_source::gpu_feedback);
+		}
+
+		release_cpu_state_on_loss();
+		rsx::mm_flush();
+		return true;
+	}
+
 	void MTLGSRender::recover_gpu_queue()
 	{
+		if (queue_recovery_exhausted())
+		{
+			return;
+		}
+
 		MTL4::CommandQueue* const old_queue = m_device->queue();
 		MTL4::CommandQueue* const queue = m_device->recreate_queue(false);
 
@@ -882,6 +909,11 @@ namespace mtl
 			// both aliases.  Rebuilding only the present side would leave the RSX
 			// thread committing to the dead queue.
 			recover_gpu_queue();
+			return;
+		}
+
+		if (queue_recovery_exhausted())
+		{
 			return;
 		}
 

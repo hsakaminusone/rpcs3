@@ -90,6 +90,44 @@ namespace mtl
 		return wait_status::signaled;
 	}
 
+	// Feedback stamped with the epoch of the queue its commit went to is
+	// current only while that epoch is the recorder's.  Feedback from an
+	// older epoch belongs to a queue recovery already replaced and must not
+	// classify as a new fault.
+	inline bool feedback_from_current_epoch(u32 record_epoch, u32 current_epoch)
+	{
+		return record_epoch == current_epoch;
+	}
+
+	// Queue-recovery budget: more than three recoveries inside ten seconds
+	// exhausts it, and the caller declares the device lost instead of
+	// rebuilding queues forever.  A queue wedged that often is ignored by
+	// the driver after two or three hangs, so rebuilding stops helping.
+	class recovery_budget
+	{
+	public:
+		// Record one recovery at `now`.  True when the budget is exhausted:
+		// this was more than the third recovery inside the window.
+		bool note(std::chrono::steady_clock::time_point now)
+		{
+			if (!m_first_set || now - m_first > std::chrono::seconds(10))
+			{
+				m_first = now;
+				m_first_set = true;
+				m_count = 0;
+			}
+
+			return ++m_count > 3;
+		}
+
+		u32 count() const { return m_count; }
+
+	private:
+		std::chrono::steady_clock::time_point m_first{};
+		bool m_first_set = false;
+		u32 m_count = 0;
+	};
+
 	// The CPU-visible dependency queue.  A dependency is a value, an optional
 	// callback to run once the GPU reaches it, and an optional deadline by which
 	// the commit that reaches the value must be in flight.  A dependency that is

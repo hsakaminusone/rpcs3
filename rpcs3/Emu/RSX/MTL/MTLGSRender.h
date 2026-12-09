@@ -7,6 +7,7 @@
 #include "Emu/RSX/Core/RSXRenderBackend.h"
 
 #include "MTLDrawSubmission.h"
+#include "MTLTimeline.h"
 #include "Utilities/Thread.h"
 
 #include <array>
@@ -210,6 +211,12 @@ namespace mtl
 		// Only the device's own loss signals end the renderer.
 		void recover_gpu_queue();
 		void recover_present_queue();
+
+		// More than three queue recoveries inside ten seconds declares the
+		// device lost instead of rebuilding queues forever.  True when the
+		// budget just exhausted (loss already declared by the helper).
+		bool queue_recovery_exhausted();
+		recovery_budget m_queue_recovery_budget;
 
 		// Resolve the image that carries the frame's RSX output.  The surface store
 		// answers first, then the texture cache, then a CPU upload

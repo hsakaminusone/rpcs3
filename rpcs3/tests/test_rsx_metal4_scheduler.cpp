@@ -2541,6 +2541,30 @@ TEST(MTLTimeline, WaitStopsWhenTheEmulatorStops)
 	EXPECT_EQ(waits, 2u);
 }
 
+TEST(MTLTimeline, RecoveryBudgetExhaustsOnFourthFaultInWindow)
+{
+	// Four faults inside ten seconds declare loss; a fault after the window
+	// slides starts a fresh budget.
+	mtl::recovery_budget budget;
+	const auto t0 = std::chrono::steady_clock::time_point{};
+
+	EXPECT_FALSE(budget.note(t0));
+	EXPECT_FALSE(budget.note(t0 + std::chrono::seconds(3)));
+	EXPECT_FALSE(budget.note(t0 + std::chrono::seconds(6)));
+	EXPECT_TRUE(budget.note(t0 + std::chrono::seconds(9)));
+	EXPECT_EQ(budget.count(), 4u);
+
+	EXPECT_FALSE(budget.note(t0 + std::chrono::seconds(11)));
+	EXPECT_EQ(budget.count(), 1u);
+}
+
+TEST(MTLTimeline, FeedbackEpochMustBeCurrent)
+{
+	EXPECT_TRUE(mtl::feedback_from_current_epoch(2, 2));
+	EXPECT_FALSE(mtl::feedback_from_current_epoch(1, 2));
+	EXPECT_FALSE(mtl::feedback_from_current_epoch(2, 1));
+}
+
 TEST(MTLTimeline, DependencyAlreadyReachedRunsInline)
 {
 	mtl::dependency_timeline timeline;

@@ -992,6 +992,10 @@ namespace mtl
 		struct feedback_record
 		{
 			u32 index = 0;
+			// The queue epoch the commit went to, captured at submit time.
+			// Feedback from an older epoch is a late report from a queue
+			// recovery already replaced, not a new fault.
+			u32 epoch = 0;
 			// 0 for success, or gpu_fault (MTLCommandRecorder.cpp) when the
 			// commit reported an error.
 			u32 fault = 0;
@@ -1011,7 +1015,11 @@ namespace mtl
 		// a second drainer would process records twice.  Debug builds assert the
 		// owner (set in drain_feedback).
 		std::thread::id m_feedback_owner{};
-		void post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion);
+		// Bumped by adopt_queue, so feedback from commits on the previous
+		// queue reads as stale instead of retriggering recovery.
+		u32 m_queue_epoch = 0;
+
+		void post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion, u32 epoch);
 		void process_feedback(const feedback_record& record);
 
 		// EXCISE-BEGIN fault-witness-state
