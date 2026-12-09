@@ -1486,8 +1486,14 @@ namespace mtl
 			auto data = std::make_unique<temporary_texture>(&cmd.resources());
 
 			MTL::TextureDescriptor* descriptor = make_descriptor(format, dst_type, width, height, depth, mipmaps);
+			data->bytes = cmd.resources().texture_bytes(descriptor);
 			data->assign(cmd.resources().new_texture(descriptor, MTL::StorageModePrivate));
 			descriptor->release();
+
+			if (!data->value())
+			{
+				data->bytes = 0;
+			}
 
 			data->set_format_class(rsx::classify_format(gcm_format));
 			data->set_guest_format(gcm_format);

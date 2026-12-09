@@ -191,6 +191,15 @@ namespace mtl
 		MTL::Buffer* new_buffer(u64 length, MTL::StorageMode storage);
 		MTL::Texture* new_texture(MTL::TextureDescriptor* descriptor, MTL::StorageMode storage);
 
+		// The heap span a texture with this descriptor will occupy, without
+		// allocating it.  Pool accounting uses it so the byte cap counts the
+		// driver's own size (tile padding, compressed blocks, mip tails)
+		// instead of a per-pixel guess that is wrong in both directions.
+		u64 texture_bytes(MTL::TextureDescriptor* descriptor) const
+		{
+			return m_device ? m_device->heapTextureSizeAndAlign(descriptor).size : 0;
+		}
+
 		// Retirements since the renderer last drained them.  The ring used to
 		// be process-global, shared by the draw and present managers; it is per
 		// manager now, because a view retired by the present side was never sampled

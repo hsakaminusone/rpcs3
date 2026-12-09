@@ -387,6 +387,9 @@ namespace mtl
 		struct temporary_texture : public texture, public rsx::ref_counted
 		{
 			u64 properties_encoding = 0;
+			// The heap span the driver allocated for this image.  The pool
+			// byte cap sums these instead of estimating four bytes a pixel.
+			u64 bytes = 0;
 
 			explicit temporary_texture(resource_manager* resources) : texture(resources) {}
 		};
@@ -1207,9 +1210,9 @@ namespace mtl
 
 				for (const auto& entry : m_temporary_surfaces)
 				{
-					if (entry && entry->value())
+					if (entry)
 					{
-						bytes += static_cast<u64>(entry->width()) * entry->height() * entry->value()->depth() * 4u;
+						bytes += entry->bytes;
 					}
 				}
 
@@ -1240,10 +1243,7 @@ namespace mtl
 							}
 						}
 
-						if (entry->value())
-						{
-							cached_bytes -= static_cast<u64>(entry->width()) * entry->height() * entry->value()->depth() * 4u;
-						}
+						cached_bytes -= entry->bytes;
 
 						it = m_temporary_surfaces.erase(it);
 					}
