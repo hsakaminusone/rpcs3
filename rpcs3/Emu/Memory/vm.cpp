@@ -2233,7 +2233,9 @@ namespace vm
 				}
 			}
 
-			return finish(std::move(loc));
+			// Copy, not move: loc is the g_locations entry itself, and moving
+			// from it would leave the location empty while the block is live.
+			return finish(loc);
 		}
 
 		// Fixed address allocation
