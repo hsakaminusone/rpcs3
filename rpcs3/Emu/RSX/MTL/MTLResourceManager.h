@@ -45,6 +45,10 @@ namespace mtl
 		// the GPU can no longer reference them (L7).
 		void garbage_collect();
 
+		// M-2: the renderer's frame serial, so a pooled block empty for long enough
+		// can be released.  Called once per frame on the RSX thread.
+		void set_frame(u64 frame) { m_frame = frame; }
+
 	private:
 		struct block
 		{
@@ -58,6 +62,15 @@ namespace mtl
 			// compares against the size that was requested, not heap->size(), or a
 			// rounded heap never retires and its span joins the first-fit scan.
 			u64 requested_size = 0;
+			// PF-12: the largest free span in this block.  A request larger than
+			// this cannot fit, so the scan skips the block without walking every
+			// span.  Kept exact on free (a freed span can only grow the maximum)
+			// and recomputed after an allocation consumes part of the best span.
+			u64 largest_free = 0;
+			// M-2: the frame at which this pooled block became completely free.
+			// Zero means it is not empty.  A block empty for 120 frames is released
+			// so the heap reservation (and currentAllocatedSize) can fall.
+			u64 empty_since = 0;
 		};
 
 		MTL::Heap* create_heap(u64 size);
@@ -68,6 +81,7 @@ namespace mtl
 		std::vector<block> m_blocks;
 		std::vector<MTL::Heap*> m_empty_heaps;
 		residency_manager* m_residency = nullptr;
+		u64 m_frame = 0;
 	};
 
 	// Explicit residency (HLD-02 §2.6).  A Metal 4 command buffer holds no strong

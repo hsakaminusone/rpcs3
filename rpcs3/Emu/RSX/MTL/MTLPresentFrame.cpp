@@ -1365,10 +1365,11 @@ namespace mtl
 		if (info.emu_flip)
 		{
 			RSX(m_ctx)->display_ctrl().evaluate_cpu_usage_reduction_limits();
-			{
-				std::lock_guard lock(m_presenter_mutex);
-				resources.present.update_vsync();
-			}
+
+			// PF-8: post the vsync change to the present thread rather than taking
+			// the presenter mutex here, which the present thread can hold across a
+			// refresh-interval drawable wait.
+			resources.present.request_vsync_update();
 		}
 
 		// A-9: the composition runs on the present thread after this flip returns,
@@ -1526,18 +1527,23 @@ namespace mtl
 
 			// The cache retires the temporary subresources and the predictor state of
 			// the frame that just ended (GLPresent.cpp:535).
-			resources.textures.on_frame_end();
+			const bool textures_destroyed = resources.textures.on_frame_end();
 
 			// M-1: drop invalidated surfaces whose last GPU user finished and that
 			// have been unused for a few frames, then let the store trim itself
 			// under pressure.  Vulkan trims every flip (VKPresent.cpp:199); without
 			// this the list only ever grows.
-			resources.cache.trim(resources.recorder, rsx::problem_severity::moderate);
+			const bool surfaces_destroyed = resources.cache.trim(resources.recorder, rsx::problem_severity::moderate);
 
-			// trim_sections and purge_unreleased_sections can destroy the image a
-			// unit resolved before the flip; the unit's registers did not change, so
-			// its next draw would bind the destroyed image (VKPresent.cpp:204).
-			invalidate_samplers();
+			// PF-8: trim_sections and purge_unreleased_sections can destroy the image
+			// a unit resolved before the flip; the unit's registers did not change, so
+			// its next draw would bind the destroyed image (VKPresent.cpp:204).  A flip
+			// that released nothing leaves the registers valid, so the rebind is
+			// skipped.
+			if (textures_destroyed || surfaces_destroyed)
+			{
+				invalidate_samplers();
+			}
 		}
 
 		const bool result = submit_present_request(std::move(request));

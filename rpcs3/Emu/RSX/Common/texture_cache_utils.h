@@ -481,6 +481,10 @@ namespace rsx
 		atomic_t<u32> m_unreleased_texture_objects = { 0 }; //Number of invalidated objects not yet freed from memory
 		atomic_t<u64> m_texture_memory_in_use = { 0 };
 
+		// PF-8: the frame-end paths compare this to learn whether they destroyed or
+		// replaced anything a sampler could still be bound to.
+		u64 memory_in_use() const { return m_texture_memory_in_use.load(); }
+
 		// Constructor
 		ranged_storage(texture_cache_type *tex_cache) :
 			m_tex_cache(tex_cache)
@@ -574,7 +578,9 @@ namespace rsx
 			}
 		}
 
-		void purge_unreleased_sections()
+		// PF-8: return whether anything was destroyed, so the caller can leave the
+		// sampler registers valid when the frame released nothing.
+		bool purge_unreleased_sections()
 		{
 			std::vector<section_storage_type*> textures_to_remove;
 
@@ -601,6 +607,7 @@ namespace rsx
 			}
 
 			AUDIT(m_unreleased_texture_objects == 0);
+			return !textures_to_remove.empty();
 		}
 
 		bool purge_unlocked_sections()
@@ -636,8 +643,12 @@ namespace rsx
 			return !textures_to_remove.empty();
 		}
 
-		void trim_sections()
+		// PF-8: return whether the trim destroyed or replaced any resources, so a
+		// flip that changed nothing need not invalidate the sampler registers.
+		bool trim_sections()
 		{
+			const u64 before = m_texture_memory_in_use.load();
+
 			for (auto it = m_in_use.begin(); it != m_in_use.end(); it++)
 			{
 				auto* block = *it;
@@ -652,6 +663,8 @@ namespace rsx
 					}
 				}
 			}
+
+			return m_texture_memory_in_use.load() != before;
 		}
 
 

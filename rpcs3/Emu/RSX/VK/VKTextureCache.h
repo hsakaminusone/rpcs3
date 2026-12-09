@@ -533,7 +533,7 @@ namespace vk
 
 		bool is_depth_texture(u32 rsx_address, u32 rsx_size) override;
 
-		void on_frame_end() override;
+		bool on_frame_end() override;
 
 		vk::viewable_image* upload_image_simple(vk::command_buffer& cmd, VkFormat format, u32 address, u32 width, u32 height, u32 pitch);
 

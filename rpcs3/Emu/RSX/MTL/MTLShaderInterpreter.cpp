@@ -943,16 +943,38 @@ namespace mtl
 			return found->second;
 		}
 
-		std::string msl;
-		if (!build_vertex_msl(options, msl))
-		{
-			m_vertex_shaders[options] = nullptr;
-			return nullptr;
-		}
-
 		auto shader = std::make_shared<interpreter_shader>();
 		m_vertex_shaders[options] = shader;
-		submit_library(shader, msl);
+
+		// PF-3: GLSL -> SPIR-V -> MSL is the part that used to run on the RSX
+		// thread.  It moves to the link worker, which only needs the immutable
+		// options value; the draw sees the placeholder and yields until the library
+		// is ready.
+		const auto translate = [this, options, shader]()
+		{
+			std::string msl;
+
+			if (!build_vertex_msl(options, msl))
+			{
+				shader->finish(nullptr, nullptr);
+				return;
+			}
+
+			submit_library(shader, msl);
+		};
+
+		if (m_jobs)
+		{
+			if (!m_jobs->enqueue_compile(translate))
+			{
+				shader->finish(nullptr, nullptr);
+			}
+		}
+		else
+		{
+			translate();
+		}
+
 		return shader;
 	}
 
@@ -997,16 +1019,34 @@ namespace mtl
 			return found->second;
 		}
 
-		std::string msl;
-		if (!build_fragment_msl(key, msl))
-		{
-			m_fragment_shaders[key] = nullptr;
-			return nullptr;
-		}
-
 		auto shader = std::make_shared<interpreter_shader>();
 		m_fragment_shaders[key] = shader;
-		submit_library(shader, msl);
+
+		const auto translate = [this, key, shader]()
+		{
+			std::string msl;
+
+			if (!build_fragment_msl(key, msl))
+			{
+				shader->finish(nullptr, nullptr);
+				return;
+			}
+
+			submit_library(shader, msl);
+		};
+
+		if (m_jobs)
+		{
+			if (!m_jobs->enqueue_compile(translate))
+			{
+				shader->finish(nullptr, nullptr);
+			}
+		}
+		else
+		{
+			translate();
+		}
+
 		return shader;
 	}
 
@@ -1086,6 +1126,18 @@ namespace mtl
 			// single-type variant.
 			fragment_key.mapping = interpreter_texture_mapping::from_mask(1u, type);
 			submit_fragment_shader(fragment_key);
+		}
+
+		// PF-3: the eight control combinations (depth compare, depth bounds,
+		// sample mask) are the remaining shape a first draw used to compile.  Link
+		// them all at init on the asynchronous compiler so a draw's first use only
+		// waits for the library it already has in flight.
+		for (u32 controls = 0; controls < 8; ++controls)
+		{
+			interpreter_fragment_key control_key;
+			control_key.output_count = 1;
+			control_key.controls = controls;
+			submit_fragment_shader(control_key);
 		}
 	}
 

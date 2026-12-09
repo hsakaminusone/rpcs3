@@ -341,7 +341,7 @@ namespace mtl
 		return result;
 	}
 
-	void surface_cache::trim(command_recorder& cmd, rsx::problem_severity severity)
+	bool surface_cache::trim(command_recorder& cmd, rsx::problem_severity severity)
 	{
 		// B-5: present reads the snapshot, not this store's surfaces, so a busy
 		// present queue does not block a trim (F-6).
@@ -373,6 +373,8 @@ namespace mtl
 		}
 
 		run_cleanup_internal(cmd, severity, 300, [](command_recorder&) {});
+
+		return freed != 0;
 	}
 }
 

@@ -427,6 +427,9 @@ namespace mtl
 		std::condition_variable m_link_condition;
 		std::deque<std::function<void()>> m_link_queue;
 		bool m_link_stop = false;
+		// PF-9: a draw waiting on a link raises the workers to user-initiated for
+		// the duration of the wait; an idle pool stays at utility.
+		std::atomic<bool> m_link_priority{false};
 		std::vector<std::thread> m_link_workers;
 	};
 

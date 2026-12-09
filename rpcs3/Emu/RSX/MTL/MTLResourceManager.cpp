@@ -68,6 +68,38 @@ namespace mtl
 
 	void heap_pool::garbage_collect()
 	{
+		// M-2: release a pooled block that has been completely free for 120 frames.
+		// It is a reservation, not live data, so releasing it is what lets the
+		// device's allocated size fall after a scene change.  The block entry stays
+		// behind so the block indices already handed out keep naming their span,
+		// and a later allocation reuses the entry.
+		constexpr u64 idle_release_frames = 120;
+
+		for (block& entry : m_blocks)
+		{
+			if (entry.dedicated || !entry.heap || !entry.empty_since ||
+				m_frame < entry.empty_since + idle_release_frames)
+			{
+				continue;
+			}
+
+			if (m_residency)
+			{
+				m_residency->remove(entry.heap);
+			}
+
+			entry.heap->release();
+			entry.heap = nullptr;
+			entry.free_spans.clear();
+			entry.largest_free = 0;
+			entry.empty_since = 0;
+		}
+
+		if (m_residency)
+		{
+			m_residency->flush();
+		}
+
 		if (m_empty_heaps.empty())
 		{
 			return;
@@ -173,6 +205,7 @@ namespace mtl
 				{
 					entry.heap = dedicated;
 					entry.free_spans.clear();
+					entry.largest_free = 0;
 					entry.requested_size = size;
 					block_index = static_cast<u32>(index);
 					return dedicated;
@@ -190,6 +223,13 @@ namespace mtl
 		for (usz index = 0; index < m_blocks.size(); ++index)
 		{
 			block& entry = m_blocks[index];
+
+			// PF-12: a block whose largest free span cannot hold the request cannot
+			// satisfy it, so the span walk is skipped.
+			if (!entry.heap || entry.largest_free < size + alignment)
+			{
+				continue;
+			}
 
 			for (auto span = entry.free_spans.begin(); span != entry.free_spans.end(); ++span)
 			{
@@ -226,6 +266,17 @@ namespace mtl
 
 				offset = aligned;
 				block_index = static_cast<u32>(index);
+				entry.empty_since = 0;
+
+				// PF-12: the best span may have shrunk.  Recompute the block's
+				// maximum so the skip above stays exact.
+				u64 largest = 0;
+				for (const auto& remaining_span : entry.free_spans)
+				{
+					largest = std::max(largest, remaining_span.second);
+				}
+				entry.largest_free = largest;
+
 				return entry.heap;
 			}
 		}
@@ -236,10 +287,26 @@ namespace mtl
 			return nullptr;
 		}
 
-		// Offset zero is aligned, and the request is at most half a block.
-		block_index = static_cast<u32>(m_blocks.size());
-		block& entry = m_blocks.emplace_back();
+		// Offset zero is aligned, and the request is at most half a block.  M-2:
+		// a pooled entry a previous idle release emptied is reused so the block
+		// table does not grow without bound.
+		block* reused = nullptr;
+
+		for (block& entry : m_blocks)
+		{
+			if (!entry.heap && !entry.dedicated)
+			{
+				reused = &entry;
+				break;
+			}
+		}
+
+		block& entry = reused ? *reused : m_blocks.emplace_back();
+		block_index = static_cast<u32>(reused ? static_cast<usz>(reused - m_blocks.data()) : m_blocks.size() - 1);
 		entry.heap = heap;
+		entry.dedicated = false;
+		entry.requested_size = 0;
+		entry.empty_since = 0;
 
 		// PF-12: the pooled path only takes requests up to half a block, so the
 		// tail is never empty; the guard keeps a future change to that rule from
@@ -247,6 +314,7 @@ namespace mtl
 		if (m_block_size > size)
 		{
 			entry.free_spans.push_back({ size, m_block_size - size });
+			entry.largest_free = m_block_size - size;
 		}
 
 		offset = 0;
@@ -293,6 +361,21 @@ namespace mtl
 			}
 		}
 
+		// PF-12: a freed span can only raise the block's maximum free span.
+		u64 largest = entry.largest_free;
+		for (const auto& candidate : spans)
+		{
+			largest = std::max(largest, candidate.second);
+		}
+		entry.largest_free = largest;
+
+		// M-2: a pooled block that is now one whole free span has been empty since
+		// this frame, and is released after the grace period.
+		if (!entry.dedicated)
+		{
+			entry.empty_since = (entry.largest_free >= m_block_size) ? m_frame : 0;
+		}
+
 		// A dedicated heap holds one span, so a free that returns the whole heap
 		// leaves it empty.  It is retired once the ring reaches a safe point; the
 		// entry stays behind so the block indices already handed out keep naming
@@ -307,6 +390,7 @@ namespace mtl
 			m_empty_heaps.push_back(entry.heap);
 			entry.heap = nullptr;
 			spans.clear();
+			entry.largest_free = 0;
 		}
 	}
 
@@ -1304,6 +1388,8 @@ namespace mtl
 
 		// A dedicated heap whose only span was freed above is retired here, at a
 		// point where nothing in flight can still reach it (L7).
+		m_shared.set_frame(m_frame_serial);
+		m_private.set_frame(m_frame_serial);
 		m_shared.garbage_collect();
 		m_private.garbage_collect();
 	}

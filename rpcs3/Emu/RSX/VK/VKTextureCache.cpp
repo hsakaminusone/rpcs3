@@ -1587,8 +1587,11 @@ namespace vk
 		return any_released;
 	}
 
-	void texture_cache::on_frame_end()
+	bool texture_cache::on_frame_end()
 	{
+		const u64 before = m_storage.memory_in_use();
+		const usz cached_before = m_cached_images.size();
+
 		trim_sections();
 
 		if (m_storage.m_unreleased_texture_objects >= m_max_zombie_objects)
@@ -1610,8 +1613,10 @@ namespace vk
 			m_cached_images.resize(new_size);
 		}
 
-		baseclass::on_frame_end();
+		const bool base = baseclass::on_frame_end();
 		reset_frame_statistics();
+
+		return base || m_storage.memory_in_use() != before || m_cached_images.size() != cached_before;
 	}
 
 	vk::viewable_image* texture_cache::upload_image_simple(vk::command_buffer& cmd, VkFormat format, u32 address, u32 width, u32 height, u32 pitch)

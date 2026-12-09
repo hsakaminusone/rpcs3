@@ -1871,8 +1871,12 @@ namespace rsx
 			m_predictor.clear();
 		}
 
-		virtual void on_frame_end()
+		// PF-8: return whether anything was destroyed, so the caller invalidates the
+		// sampler registers only when a bound image may have gone away.
+		virtual bool on_frame_end()
 		{
+			const u64 before = m_storage.memory_in_use();
+
 			// Must manually release each cached entry
 			for (auto& entry : m_temporary_subresource_cache)
 			{
@@ -1882,6 +1886,8 @@ namespace rsx
 			m_temporary_subresource_cache.clear();
 			m_predictor.on_frame_end();
 			reset_frame_statistics();
+
+			return m_storage.memory_in_use() != before;
 		}
 
 		template <bool check_unlocked = false>
@@ -2262,11 +2268,11 @@ namespace rsx
 			return result;
 		}
 
-		void purge_unreleased_sections()
+		bool purge_unreleased_sections()
 		{
 			std::lock_guard lock(m_cache_mutex);
 
-			m_storage.purge_unreleased_sections();
+			return m_storage.purge_unreleased_sections();
 		}
 
 		virtual bool handle_memory_pressure(problem_severity severity)
@@ -2286,11 +2292,11 @@ namespace rsx
 			return false;
 		}
 
-		void trim_sections()
+		bool trim_sections()
 		{
 			std::lock_guard lock(m_cache_mutex);
 
-			m_storage.trim_sections();
+			return m_storage.trim_sections();
 		}
 
 		bool evict_unused(const std::set<u32>& exclusion_list)

@@ -1169,8 +1169,10 @@ namespace mtl
 			return false;
 		}
 
-		void on_frame_end() override
+		bool on_frame_end() override
 		{
+			const u64 before = m_storage.memory_in_use();
+
 			trim_sections();
 
 			if (m_storage.m_unreleased_texture_objects >= m_max_zombie_objects)
@@ -1204,6 +1206,7 @@ namespace mtl
 
 			constexpr u64 max_cached_image_bytes = 64u << 20;
 			u64 cached_bytes = temporary_bytes();
+			const u64 before_cached_bytes = cached_bytes;
 
 			if (m_temporary_surfaces.size() > max_cached_image_pool_size || cached_bytes > max_cached_image_bytes)
 			{
@@ -1238,6 +1241,8 @@ namespace mtl
 					}
 				}
 			}
+
+			return m_storage.memory_in_use() != before || cached_bytes != before_cached_bytes;
 		}
 
 		// Resolve one RSX texture unit to the Metal image of this draw.  `descriptor`

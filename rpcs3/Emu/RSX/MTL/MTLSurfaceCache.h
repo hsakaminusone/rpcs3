@@ -57,7 +57,9 @@ namespace mtl
 		// completed, then run the store's usual pressure cleanup.  Metal 4 command
 		// buffers hold no references, so `has_refs()` alone is not proof the GPU is
 		// done; `is_reusable_now()` and the age guard are.
-		void trim(command_recorder& cmd, rsx::problem_severity severity);
+		// PF-8: return whether anything was freed, so the caller invalidates the
+		// sampler registers only when a bound image may have gone away.
+		bool trim(command_recorder& cmd, rsx::problem_severity severity);
 	};
 }
 

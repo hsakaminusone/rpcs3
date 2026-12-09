@@ -66,6 +66,12 @@ namespace mtl
 		// flip (VKPresent.cpp:438, GLPresent.cpp:256).
 		void update_vsync();
 
+		// PF-8: the RSX thread asks for the update instead of taking the presenter
+		// mutex, which the present thread can hold across a refresh interval while
+		// it waits for a drawable.  The present thread applies it under the lock it
+		// already takes.
+		void request_vsync_update() { m_vsync_update_requested.store(true, std::memory_order_release); }
+
 	private:
 		MTL::Device* m_device = nullptr;
 		MTL4::CommandQueue* m_queue = nullptr;
@@ -88,6 +94,9 @@ namespace mtl
 		bool m_sync_enabled = true;
 		bool m_sync_applied = false;
 		f64 m_present_interval = 0.0;
+		// PF-8: the vsync mailbox.  Set on the RSX thread, drained by the present
+		// thread under the presenter lock it already holds.
+		std::atomic<bool> m_vsync_update_requested{true};
 
 		// The measured interval between the last two presents, and the stamp of the
 		// last present.  The acquire-stall record reports the measured interval: the

@@ -960,8 +960,11 @@ namespace gl
 			return false;
 		}
 
-		void on_frame_end() override
+		bool on_frame_end() override
 		{
+			const u64 before = m_storage.memory_in_use();
+			const usz cached_before = m_temporary_surfaces.size();
+
 			trim_sections();
 
 			if (m_storage.m_unreleased_texture_objects >= m_max_zombie_objects)
@@ -974,7 +977,9 @@ namespace gl
 				m_temporary_surfaces.resize(max_cached_image_pool_size / 2);
 			}
 
-			baseclass::on_frame_end();
+			const bool base = baseclass::on_frame_end();
+
+			return base || m_storage.memory_in_use() != before || m_temporary_surfaces.size() != cached_before;
 		}
 
 		bool blit(gl::command_context& cmd, const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool linear_interpolate, gl_render_targets& m_rtts)

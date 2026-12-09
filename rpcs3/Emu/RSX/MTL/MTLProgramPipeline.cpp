@@ -656,9 +656,29 @@ namespace mtl
 				m_link_queue.pop_front();
 			}
 
+#ifdef __APPLE__
+			// PF-9: a draw is waiting for this link, so run it at user-initiated
+			// while work is outstanding; the idle pool returns to utility.
+			pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+
 			{
 				compile();
 			}
+
+			// Drop the priority once nothing is queued: a link that no draw is
+			// waiting on is background work.
+			{
+				std::lock_guard lock(m_link_mutex);
+				if (m_link_queue.empty())
+				{
+					m_link_priority.store(false, std::memory_order_release);
+#ifdef __APPLE__
+					pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+				}
+			}
+
 			m_condition.notify_all();
 		}
 	}
@@ -755,6 +775,7 @@ namespace mtl
 		m_lost_flag = context.device_lost;
 		m_jobs.emplace(id, std::move(work));
 		m_attention.store(static_cast<u32>(m_jobs.size()), std::memory_order_release);
+		m_link_priority.store(true, std::memory_order_release);
 		m_submitted++;
 		return true;
 	}
@@ -823,6 +844,7 @@ namespace mtl
 			}
 
 			m_link_queue.push_back(std::move(compile));
+			m_link_priority.store(true, std::memory_order_release);
 		}
 
 		m_link_condition.notify_all();

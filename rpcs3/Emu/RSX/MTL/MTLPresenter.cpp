@@ -399,6 +399,14 @@ namespace mtl
 	{
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "present/display");
+
+		// PF-8: apply a vsync change the RSX thread posted, under the lock the
+		// present thread already holds.
+		if (m_vsync_update_requested.exchange(false, std::memory_order_acq_rel))
+		{
+			update_vsync();
+		}
+
 		MTL::Drawable* drawable = m_drawable;
 		m_drawable = nullptr;
 
@@ -457,16 +465,11 @@ namespace mtl
 			}
 #endif // MTL_DIAGNOSTICS
 
-			if (m_present_interval > 0.0)
-			{
-				// The paced present of the adaptive mode.  The layer carries no
-				// display sync in that mode, so this is what bounds the rate.
-				drawable->presentAfterMinimumDuration(m_present_interval);
-			}
-			else
-			{
-				drawable->present();
-			}
+			// PF-8: the display link now carries the guest rate with its
+			// preferredFrameRateRange, so it is the one pacing source.  A second
+			// paced present on top of it woke the machine twice per frame; the
+			// drawable presents as soon as it is ready.
+			drawable->present();
 
 			// TODO(excise): level 1; running total.
 			MTL_PERF_COUNT(1, "present/presented", 1);
