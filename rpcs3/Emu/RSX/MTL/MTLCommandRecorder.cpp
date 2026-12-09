@@ -12,6 +12,7 @@
 
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/Common/TextureUtils.h"
+#include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/RSX/Host/MM.h"
 #include "util/asm.hpp"
@@ -2542,6 +2543,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			[this] { return static_cast<u64>(m_completion_event->signaledValue()); },
 			[this](u64 target, u64 timeout_ms) { m_completion_event->waitUntilSignaledValue(target, timeout_ms); },
 			[this] { return m_lost && m_lost->load(std::memory_order_acquire); },
+			[] { return Emu.IsStopped(); },
 			[] { return std::chrono::steady_clock::now(); },
 			// C-21: a fault that arrives while this thread waits is processed here,
 			// between the two-millisecond slices, so the loss it latches ends the
@@ -2551,7 +2553,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// G-1: a timeout is a late commit, not a dead device.  Keep waiting, report
 		// it as a long wait, and escalate the warning at 10, 30 and 60 seconds.
-		// Only the lost status ends the wait.
+		// Only a lost device or a stopping emulator ends the wait.
 		constexpr u32 escalation_seconds[] = { 10, 30, 60 };
 		u32 escalations = 0;
 		u32 timeouts = 0;
@@ -2577,6 +2579,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				// EXCISE-END fault-witness-wait-dump
 				return false;
 			}
+			case wait_status::stopped:
+			{
+				// The emulator is stopping: end the wait like a loss for control
+				// flow, but no device loss was declared and none is reported.
+				return false;
+			}
 			case wait_status::timeout:
 			{
 				counters.long_waits.fetch_add(1, std::memory_order_relaxed);
@@ -2591,6 +2599,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 						what, escalation_seconds[escalations], static_cast<unsigned long long>(value),
 						static_cast<unsigned long long>(m_completion_event->signaledValue()));
 					++escalations;
+				}
+
+				// A stopping emulator ends the re-wait too, without a loss report.
+				if (Emu.IsStopped())
+				{
+					return false;
 				}
 
 				if (max_timeouts && timeouts >= max_timeouts)

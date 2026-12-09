@@ -27,6 +27,7 @@ namespace mtl
 	{
 		signaled, // the value was reached
 		lost,     // the device was declared lost before it could be
+		stopped,  // the emulator is stopping
 		timeout,  // the caller's bounded deadline expired
 	};
 
@@ -39,6 +40,8 @@ namespace mtl
 		std::function<void(u64 value, u64 timeout_ms)> wait_until;
 		// True once the device cannot make progress.
 		std::function<bool()> lost;
+		// True once the emulator is stopping; the wait gives up.  Optional.
+		std::function<bool()> stopped;
 		// The monotone clock the deadline is measured against.
 		std::function<std::chrono::steady_clock::time_point()> now;
 		// Work the owner wants run between slices (C-21: the RSX thread drains
@@ -66,6 +69,11 @@ namespace mtl
 			if (backend.lost())
 			{
 				return wait_status::lost;
+			}
+
+			if (backend.stopped && backend.stopped())
+			{
+				return wait_status::stopped;
 			}
 
 			const auto now = backend.now();

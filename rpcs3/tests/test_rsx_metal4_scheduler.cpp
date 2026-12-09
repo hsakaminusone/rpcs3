@@ -2456,6 +2456,7 @@ TEST(MTLTimeline, WaitReturnsAtOnceWhenTheValueIsAlreadySignalled)
 		[&] { return signaled; },
 		[&](u64, u64) { ++waits; },
 		[] { return false; },
+		[] { return false; },
 		[] { return std::chrono::steady_clock::time_point{}; },
 	};
 
@@ -2473,6 +2474,7 @@ TEST(MTLTimeline, WaitStopsAsSoonAsTheDeviceIsLost)
 		[&] { return signaled; },
 		[&](u64, u64) { ++waits; },
 		[] { return true; },
+		[] { return false; },
 		[] { return std::chrono::steady_clock::time_point{}; },
 	};
 
@@ -2491,6 +2493,7 @@ TEST(MTLTimeline, WaitTimesOutAtTheBoundedDeadline)
 		[&] { return signaled; },
 		[&](u64, u64 timeout_ms) { ++waits; now += std::chrono::milliseconds(timeout_ms); },
 		[] { return false; },
+		[] { return false; },
 		[&] { return now; },
 	};
 
@@ -2508,11 +2511,34 @@ TEST(MTLTimeline, WaitReturnsWhenTheCommitSignalsDuringTheWait)
 		[&] { return signaled; },
 		[&](u64 target, u64) { ++waits; signaled = target; },
 		[] { return false; },
+		[] { return false; },
 		[] { return std::chrono::steady_clock::time_point{}; },
 	};
 
 	EXPECT_EQ(mtl::wait_for_value(backend, 7, 10), mtl::wait_status::signaled);
 	EXPECT_EQ(waits, 1u);
+}
+
+TEST(MTLTimeline, WaitStopsWhenTheEmulatorStops)
+{
+	// The signalled value never advances, so only the stopped flag can end the
+	// wait: a wedged GPU must not hold the RSX thread past an emulator stop.
+	u64 signaled = 0;
+	u32 waits = 0;
+	u32 stopped_polls = 0;
+
+	const mtl::wait_backend backend
+	{
+		[&] { return signaled; },
+		[&](u64, u64) { ++waits; },
+		[] { return false; },
+		[&] { return ++stopped_polls >= 3; },
+		[] { return std::chrono::steady_clock::time_point{}; },
+	};
+
+	EXPECT_EQ(mtl::wait_for_value(backend, 5, 10), mtl::wait_status::stopped);
+	EXPECT_EQ(stopped_polls, 3u);
+	EXPECT_EQ(waits, 2u);
 }
 
 TEST(MTLTimeline, DependencyAlreadyReachedRunsInline)
