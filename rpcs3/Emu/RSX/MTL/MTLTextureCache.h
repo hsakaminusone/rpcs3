@@ -142,6 +142,9 @@ namespace mtl
 		};
 
 		std::unique_ptr<buffer> m_readback_plane;
+		// C-17: one line per (format, width, height) whose scaled read-back could
+		// not be made.  The section lives across flushes, so the latch does too.
+		mutable std::unordered_set<u64> m_scaled_copy_failures;
 		u64 m_readback_plane_capacity = 0;
 		readback_encode m_readback_encode = readback_encode::none;
 		u32 m_readback_encode_dst = 0;

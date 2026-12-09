@@ -398,6 +398,98 @@ namespace mtl
 		return emit_barrier(encoder, barrier_spec{MTL::StageDispatch, consumer, MTL4::VisibilityOptionDevice, false});
 	}
 
+	bool command_recorder::swap_bytes_batch(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+		std::span<const swap_range> ranges)
+	{
+		if (!encoder || !buffer)
+		{
+			return false;
+		}
+
+		if (ranges.empty())
+		{
+			return true;
+		}
+
+		// C-28: every range is guest-derived, so all of them are checked before the
+		// first dispatch.  A caller that falls back to the CPU must not leave a
+		// partially swapped buffer behind.
+		for (const swap_range& range : ranges)
+		{
+			if (!range.size)
+			{
+				continue;
+			}
+
+			if ((range.element_size != 2 && range.element_size != 4) || range.offset >= buffer->length())
+			{
+				return false;
+			}
+
+			if (!shuffle_pipeline(range.element_size == 2 ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32))
+			{
+				return false;
+			}
+		}
+
+		// PF-6: adjacent ranges of the same element size are one dispatch.  The
+		// uploader carves the staging block level by level, so the common upload is
+		// one contiguous span and this turns N dispatches into one.
+		std::vector<swap_range> merged;
+		merged.reserve(ranges.size());
+
+		for (const swap_range& range : ranges)
+		{
+			if (!range.size)
+			{
+				continue;
+			}
+
+			if (!merged.empty())
+			{
+				swap_range& last = merged.back();
+
+				if (last.element_size == range.element_size && last.offset + last.size == range.offset)
+				{
+					last.size += range.size;
+					continue;
+				}
+			}
+
+			merged.push_back(range);
+		}
+
+		if (merged.empty())
+		{
+			return true;
+		}
+
+		// One pair of edges fences the whole batch: the dispatches write disjoint
+		// bytes, so they may overlap each other, and every later blit reads
+		// host-order bytes.
+		if (!emit_barrier(encoder, barrier_spec{ MTL::StageBlit, MTL::StageDispatch, MTL4::VisibilityOptionDevice, false }))
+		{
+			return false;
+		}
+
+		for (const swap_range& range : merged)
+		{
+			const u64 size = std::min<u64>(range.size, buffer->length() - range.offset);
+			const typeless_shuffle op =
+				(range.element_size == 2) ? typeless_shuffle::bswap16 : typeless_shuffle::bswap32;
+			dispatch_shuffle(encoder, op, buffer, range.offset, size);
+		}
+
+		// PF-6: the dispatches wrote their ranges, so the command after the batch
+		// waits on the dispatch stage alone.
+		for (const swap_range& range : merged)
+		{
+			note_copy_write(buffer, range.offset, range.size, MTL::StageDispatch);
+		}
+
+		return emit_barrier(encoder, barrier_spec{ MTL::StageDispatch, MTL::StageBlit, MTL4::VisibilityOptionDevice, false });
+	}
+
 	bool command_recorder::can_swap_bytes(u32 element_size) const
 	{
 		if (element_size != 2 && element_size != 4)
@@ -3607,6 +3699,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		MTL4::RenderCommandEncoder* encoder = m_slots[m_slot].buffers[m_slots[m_slot].buffer_index - 1]->renderCommandEncoder(descriptor, options);
 		m_encoder = encoder;
 		++m_encoder_generation;
+		++m_pass_serial;
 		m_pass_encoder = encoder;
 		stats::get().render_encoders.fetch_add(1, std::memory_order_relaxed);
 		// A-5: this pass is now the one the next boundary plans for.  A pass with
@@ -3697,7 +3790,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return false;
 	}
 
-	void command_recorder::note_copy_write(const void* resource, u64 offset, u64 size)
+	void command_recorder::note_copy_write(const void* resource, u64 offset, u64 size, MTL::Stages stages)
 	{
 		if (!resource)
 		{
@@ -3707,13 +3800,65 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
+		// PF-6: the same range can be written more than once in an encoder (an
+		// open then a dispatch over the same buffer).  Its producers are the union,
+		// so the later edge waits for everything that wrote it.
+		for (usz index = 0; index < m_copy_write_count; ++index)
+		{
+			copy_write& write = m_copy_writes[index];
+
+			if (write.resource == resource && write.offset == offset && write.size == size)
+			{
+				write.stages |= stages;
+				return;
+			}
+		}
+
 		if (m_copy_write_count >= copy_write_capacity)
 		{
 			m_copy_writes_overflow = true;
 			return;
 		}
 
-		m_copy_writes[m_copy_write_count++] = { resource, offset, size };
+		m_copy_writes[m_copy_write_count++] = { resource, offset, size, stages };
+	}
+
+	MTL::Stages command_recorder::copy_write_stages(const void* resource, u64 offset, u64 size) const
+	{
+		if (!resource || m_copy_writes_overflow)
+		{
+			return MTL::StageBlit | MTL::StageDispatch;
+		}
+
+		const bool whole = (size == ~0ull);
+		const u64 end = whole ? ~0ull : offset + size;
+
+		if (end < offset)
+		{
+			return MTL::StageBlit | MTL::StageDispatch;
+		}
+
+		MTL::Stages stages = static_cast<MTL::Stages>(0);
+
+		for (usz index = 0; index < m_copy_write_count; ++index)
+		{
+			const copy_write& write = m_copy_writes[index];
+
+			if (write.resource != resource)
+			{
+				continue;
+			}
+
+			const bool write_whole = (write.size == ~0ull);
+			const u64 write_end = write_whole ? ~0ull : write.offset + write.size;
+
+			if (write_end < write.offset || (offset < write_end && write.offset < end) || write_whole)
+			{
+				stages |= write.stages;
+			}
+		}
+
+		return stages ? stages : (MTL::StageBlit | MTL::StageDispatch);
 	}
 
 	bool command_recorder::copy_reads_overlap(const void* resource, u64 offset, u64 size) const
@@ -3796,8 +3941,28 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			if (write_hit || read_hit)
 			{
+				// PF-6: the earlier writes name their own producer stages, so an
+				// encoder that only blitted does not wait for a dispatch stage its
+				// write never used, and vice versa.
+				MTL::Stages producers = static_cast<MTL::Stages>(0);
+
+				if (write_hit)
+				{
+					producers |= copy_write_stages(target, offset, size);
+				}
+
+				if (read_hit)
+				{
+					producers |= copy_write_stages(read, 0, ~0ull);
+				}
+
+				if (!producers)
+				{
+					producers = MTL::StageBlit | MTL::StageDispatch;
+				}
+
 				m_compute_encoder->barrierAfterEncoderStages(
-					MTL::StageBlit | MTL::StageDispatch,
+					producers,
 					MTL::StageBlit | MTL::StageDispatch,
 					MTL4::VisibilityOptionDevice);
 

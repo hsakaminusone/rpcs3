@@ -482,6 +482,52 @@ namespace mtl
 				}
 			}
 #endif // MTL_DEBUG_LOGS
+		}
+
+		// PF-6: collect the exchanges of every plain subresource and run them as
+		// one fenced batch.  The uploader has already written the guest words into
+		// the staging block, which is disjoint per subresource, so no swap depends
+		// on another and the copies below all read host-order bytes.
+		std::vector<command_recorder::swap_range> swap_ranges;
+
+		if (!depth_decoded)
+		{
+			for (const upload_span& span : spans)
+			{
+				if (!span.size || !span.swap_element_size)
+				{
+					continue;
+				}
+
+				swap_ranges.push_back({ staging.offset + span.offset, span.size, span.swap_element_size });
+			}
+		}
+
+		if (!swap_ranges.empty() && !cmd.swap_bytes_batch(encoder, staging.buffer, swap_ranges))
+		{
+			// No kernel or a refused edge: exchange on the CPU before any copy
+			// publishes guest-order bytes as host-order.
+			for (const upload_span& span : spans)
+			{
+				if (span.size && span.swap_element_size)
+				{
+					swap_guest_words(staging_base + span.offset, span.size, span.swap_element_size);
+				}
+			}
+		}
+
+		// Encode the copies only after the whole batch is in place.
+		for (usz index = 0; index < layouts.size(); ++index)
+		{
+			const rsx::subresource_layout& layout = layouts[index];
+			const upload_span& span = spans[index];
+
+			if (!span.size)
+			{
+				continue;
+			}
+
+			u8* const staging_data = staging_base + span.offset;
 
 			const MTL::TextureType type = dst->value()->textureType();
 			const NS::UInteger slice = (type == MTL::TextureTypeCube || type == MTL::TextureType2DArray) ? layout.layer : 0;
@@ -544,17 +590,7 @@ namespace mtl
 			}
 			else
 			{
-				// P-13: exchange the guest words on the GPU.  The helper emits both
-				// edges of its pass, so the blit below reads host-order bytes.  If the
-				// exchange kernel is unavailable the CPU does it instead; publishing
-				// guest-order bytes as host-order would swap every channel.
-				if (span.swap_element_size &&
-					!cmd.swap_bytes(encoder, staging.buffer, staging.offset + span.offset,
-						span.size, span.swap_element_size))
-				{
-					swap_guest_words(staging_data, span.size, span.swap_element_size);
-				}
-
+				// P-13: the exchange of every subresource ran as one batch above.
 				encoder->copyFromBuffer(staging.buffer, staging.offset + span.offset,
 					span.row_pitch, span.row_pitch * span.image_rows,
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
@@ -715,6 +751,22 @@ namespace mtl
 		// a colour attachment, so a scaled depth read-back keeps the old crop.
 		if (target->width() != readback_width || target->height() != readback_height)
 		{
+			// C-17: the degradation to a clamped partial copy is announced once per
+			// shape, and the clamp below names the actual rectangle.  A silent
+			// partial read-back looked like a game bug in the capture.
+			const auto note_scaled_failure = [&](const char* why)
+			{
+				const u64 key = (static_cast<u64>(static_cast<u32>(target->pixel_format())) << 32) |
+					((static_cast<u64>(readback_width) & 0xffffu) << 16) |
+					(static_cast<u64>(readback_height) & 0xffffu);
+
+				if (m_scaled_copy_failures.insert(key).second)
+				{
+					rsx_log.error("Metal 4: a scaled read-back from %ux%u to %ux%u could not be made (%s); clamping",
+						target->width(), target->height(), readback_width, readback_height, why);
+				}
+			};
+
 			if (!is_depth_format(target->pixel_format()) && cmd.get_blitter())
 			{
 				if (texture* helper = static_cast<mtl::texture_cache*>(m_tex_cache)->acquire_readback_helper(cmd, target->pixel_format(), readback_width, readback_height))
@@ -725,6 +777,10 @@ namespace mtl
 						true);
 
 					target = helper;
+				}
+				else
+				{
+					note_scaled_failure("no helper image");
 				}
 			}
 			else if (cmd.get_blitter())
@@ -752,6 +808,14 @@ namespace mtl
 						{
 							target = helper;
 						}
+						else
+						{
+							note_scaled_failure("the depth scaler refused");
+						}
+					}
+					else
+					{
+						note_scaled_failure("no helper image");
 					}
 				}
 				else
@@ -1318,7 +1382,15 @@ namespace mtl
 			}
 		}
 
-		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(format, width, height, false);
+		// PF-19: a render target is laid out in 8-pixel tiles, so an extent that
+		// is not a multiple of 8 wastes a partial tile per row.  The helper is
+		// only ever a copy source, addressed by explicit rectangles of the guest
+		// size, so the allocation can be padded; the logical extent stays in the
+		// pool entry and the copy rectangles.
+		const u32 alloc_width = utils::align<u32>(width, 8);
+		const u32 alloc_height = utils::align<u32>(height, 8);
+
+		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::texture2DDescriptor(format, alloc_width, alloc_height, false);
 		descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
 		MTL::Texture* image = cmd.resources().new_texture(descriptor, MTL::StorageModePrivate);
 		descriptor->release();

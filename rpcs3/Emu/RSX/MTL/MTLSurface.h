@@ -78,15 +78,27 @@ namespace mtl
 		u64 m_depth_mirror_serial = ~0ull;
 		MTL::ResourceID m_depth_mirror_id{};
 		u64 m_depth_generation = 0;
+		// PF-5: the render pass the mirror was filled for.  A depth write inside
+		// the pass bumps the generation, but the pass cannot read its own
+		// attachment, so the mirror is not copied again until the next pass.
+		u32 m_depth_mirror_pass = ~0u;
+
+		// True when the mirror already holds the current depth generation.
+		bool depth_mirror_is_current() const { return m_depth_mirror_serial == m_depth_generation && m_depth_mirror_id._impl; }
+		bool depth_mirror_ready() const { return m_depth_mirror_id._impl != 0; }
+		u32 depth_mirror_pass() const { return m_depth_mirror_pass; }
 
 		// A draw with depth writes enabled, or a depth clear, may change the
 		// stored depth after the mirror was copied.
 		void note_depth_write() { ++m_depth_generation; }
 
 		// Copy the depth surface into its mirror and return the mirror's resource
-		// id.  The copy runs in its own encoder, so both edges are queue-scope: the
-		// depth surface the previous pass wrote, and the mirror this pass reads.
-		MTL::ResourceID mirror_depth(command_recorder& cmd);
+		// id.  `pass_serial` is the render pass the mirror will serve; a second
+		// request for the same pass returns the existing copy instead of splitting
+		// the pass again.  The copy runs in its own encoder, so both edges are
+		// queue-scope: the depth surface the previous pass wrote, and the mirror
+		// this pass reads.
+		MTL::ResourceID mirror_depth(command_recorder& cmd, u32 pass_serial);
 
 		// The stencil read of a redirected depth unit is a castable texture view, not
 		// a copy (REALISATION.md, "The depth/stencil-as-texture cluster").  The view

@@ -2296,27 +2296,6 @@ u32 diagnostic_sampled_count = 0;
 			use_interpreter, m_ctx->fb.layout, surface);
 #endif // MTL_DEBUG_LOGS
 
-		// The emulated depth compare and the emulated depth-bounds test (M-12) both
-		// read the depth surface, which this pass also holds as its depth attachment.
-		// A render pass cannot read its own attachment, so the surface is copied to a
-		// mirror in its own encoder first and the shader reads the mirror
-		// (REALISATION.md, "The depth/stencil-as-texture cluster").  The bounds test
-		// compares that stored value, not the fragment's own depth.
-		frame.depth_input = {};
-		if (((m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE) ||
-			m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled) && frame.attachments.has_depth())
-		{
-			const MTL::ResourceID mirror = frame.attachments.depth()->mirror_depth(frame.recorder);
-			// C-8: the read is a `texelFetch`, so no sampler is needed.  Requiring
-			// one could leave slot 50 unbound while the shader still emitted the
-			// fetch, which reads unit 0 or zero.
-			if (mirror._impl)
-			{
-				MTL::SamplerState* sampler = frame.samplers.get(stencil_mirror_sampler());
-				frame.depth_input = { mirror, sampler ? sampler->gpuResourceID() : MTL::ResourceID{} };
-			}
-		}
-
 		// C3: a draw cannot sample an attachment the open encoder is still rendering.
 		// Metal has no feedback primitive and a stage barrier cannot make tile memory
 		// samplable, so the encoder closes first.  The store plus the recorder's
@@ -2441,6 +2420,52 @@ u32 diagnostic_sampled_count = 0;
 			static_cast<MTL4::CommandEncoder*>(frame.encoder) != frame.recorder.current_encoder())
 		{
 			frame.encoder = nullptr;
+		}
+
+		// The emulated depth compare and the emulated depth-bounds test (M-12) both
+		// read the depth surface, which this pass also holds as its depth attachment.
+		// A render pass cannot read its own attachment, so the surface is copied to a
+		// mirror in its own encoder first and the shader reads the mirror
+		// (REALISATION.md, "The depth/stencil-as-texture cluster").  The bounds test
+		// compares that stored value, not the fragment's own depth.
+		//
+		// PF-5: the copy runs before this draw's pass opens and is keyed on the
+		// pass, so a depth-writing draw inside a pass does not split it again.  A
+		// copy on a draw that could have joined the open pass closes that pass and
+		// makes this draw open the next one, which is why the target serial is the
+		// next pass in that case.
+		frame.depth_input = {};
+		if (((m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE) ||
+			m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled) && frame.attachments.has_depth())
+		{
+			mtl::surface* depth_surface = frame.attachments.depth();
+			const u32 current_pass = frame.recorder.pass_serial();
+			const bool encoder_owned =
+				frame.encoder && static_cast<MTL4::CommandEncoder*>(frame.encoder) == frame.recorder.current_encoder();
+			const bool candidate_join = encoder_owned && frame.attachments.can_absorb() && !samples_open_pass();
+			const bool will_copy = !depth_surface->depth_mirror_is_current() &&
+				!(depth_surface->depth_mirror_pass() == current_pass && depth_surface->depth_mirror_ready());
+			// A copy closes the current encoder, so the pass that follows is the
+			// next serial; a draw that joins the open pass keeps the current one.
+			const u32 target_pass = (candidate_join && !will_copy) ? current_pass : current_pass + 1;
+
+			const MTL::ResourceID mirror = depth_surface->mirror_depth(frame.recorder, target_pass);
+
+			// C-8: the read is a `texelFetch`, so no sampler is needed.  Requiring
+			// one could leave slot 50 unbound while the shader still emitted the
+			// fetch, which reads unit 0 or zero.
+			if (mirror._impl)
+			{
+				MTL::SamplerState* sampler = frame.samplers.get(stencil_mirror_sampler());
+				frame.depth_input = { mirror, sampler ? sampler->gpuResourceID() : MTL::ResourceID{} };
+			}
+
+			// The copy ran in its own encoder, so the open pass (if any) is gone.
+			if (frame.encoder &&
+				static_cast<MTL4::CommandEncoder*>(frame.encoder) != frame.recorder.current_encoder())
+			{
+				frame.encoder = nullptr;
+			}
 		}
 
 		pass_graph::batch_key policy;

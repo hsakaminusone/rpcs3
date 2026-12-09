@@ -252,7 +252,7 @@ namespace mtl
 		return m_resolve_stencil_view.get();
 	}
 
-	MTL::ResourceID surface::mirror_depth(command_recorder& cmd)
+	MTL::ResourceID surface::mirror_depth(command_recorder& cmd, u32 pass_serial)
 	{
 		texture* mirror = depth_mirror();
 		if (!mirror)
@@ -261,10 +261,19 @@ namespace mtl
 		}
 
 		// The mirror is only stale when something wrote the depth surface since
-		// the copy.  Several draws in one pass share one mirror; a depth-writing
-		// draw or a clear bumps the generation and the next depth-bounds draw
-		// copies again (C-2).
-		if (m_depth_mirror_serial == m_depth_generation && m_depth_mirror_id._impl)
+		// the copy (C-2).  It still belongs to the pass being prepared: recording
+		// that lets a depth write inside the pass skip a second copy.
+		if (depth_mirror_is_current())
+		{
+			m_depth_mirror_pass = pass_serial;
+			return m_depth_mirror_id;
+		}
+
+		// PF-5: once the pass has its mirror, a depth write inside the pass must
+		// not copy it again.  The pass cannot sample its own depth attachment, so
+		// a fresh copy would only split the pass and read the tile it is about to
+		// overwrite.
+		if (m_depth_mirror_pass == pass_serial && m_depth_mirror_id._impl)
 		{
 			return m_depth_mirror_id;
 		}
@@ -283,6 +292,7 @@ namespace mtl
 			mirror->value(), 0, 0, MTL::Origin::Make(0, 0, 0));
 
 		m_depth_mirror_serial = m_depth_generation;
+		m_depth_mirror_pass = pass_serial;
 		m_depth_mirror_id = mirror->resource_id();
 		return m_depth_mirror_id;
 	}

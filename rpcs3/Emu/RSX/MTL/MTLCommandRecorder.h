@@ -16,6 +16,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28,8 +29,9 @@ namespace mtl
 
 	// B-8: an access set must name the resource a view aliases.  A stencil or
 	// format view is a separate MTL::Texture object, so its raw pointer never
-	// matches the image the other command touched; rootResource() names the
-	// owning image for both.
+	// matches the image the other command touched; parentTexture() names the
+	// owning image for both.  C-12: rootResource() is the storage owner (a heap
+	// for a heap-allocated texture), which would merge every image in one heap.
 	inline const void* root_texture_resource(const MTL::Texture* texture)
 	{
 		if (!texture)
@@ -37,9 +39,9 @@ namespace mtl
 			return nullptr;
 		}
 
-		if (MTL::Resource* root = texture->rootResource())
+		if (MTL::Texture* parent = texture->parentTexture())
 		{
-			return root;
+			return parent;
 		}
 
 		return texture;
@@ -386,6 +388,19 @@ namespace mtl
 		// order bytes as host-order.
 		bool swap_bytes(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer, u64 offset, u64 size, u32 element_size);
 
+		// PF-6: the same exchange for several disjoint ranges, fenced once.  An
+		// upload of N subresources used to dispatch N swaps, each with its own
+		// Blit -> Dispatch -> Blit edges.  The ranges are disjoint and the
+		// dispatches write different bytes, so one pair of edges covers them.
+		struct swap_range
+		{
+			u64 offset = 0;
+			u64 size = 0;
+			u32 element_size = 0;
+		};
+		bool swap_bytes_batch(MTL4::ComputeCommandEncoder* encoder, MTL::Buffer* buffer,
+			std::span<const swap_range> ranges);
+
 		// C-16: whether swap_bytes can run at all on this device.  A caller that
 		// has not encoded its fill yet asks first, because encoding the GPU copy
 		// and then discovering the kernel is refused would leave the CPU path
@@ -494,6 +509,11 @@ namespace mtl
 		// that a new encoder resets (visibility-result mode, for one) is keyed on
 		// this instead of the pointer.
 		u32 encoder_generation() const { return m_encoder_generation; }
+
+		// PF-5: a serial for render passes, bumped whenever a render encoder opens.
+		// The depth mirror is refreshed once per pass: a pass that writes depth and
+		// then needs the mirror again must not split itself on every draw.
+		u32 pass_serial() const { return m_pass_serial; }
 
 		// EXCISE-BEGIN encoder-provenance allow-control-flow: the provenance arm returns before the encoder is opened
 		// TODO(excise): level 1; the encoder state machine's transitions.  A fault
@@ -751,10 +771,22 @@ namespace mtl
 			const void* resource = nullptr;
 			u64 offset = 0;
 			u64 size = 0;
+			// PF-6: the stages that wrote this range.  The write table is keyed on
+			// the root resource, so an intra-encoder edge can name just the stages
+			// that produced the range a later command touches instead of blocking
+			// both blits and dispatches.  A range noted by more than one command
+			// keeps the union.
+			MTL::Stages stages = MTL::StageBlit | MTL::StageDispatch;
 		};
 
 		bool copy_writes_overlap(const void* resource, u64 offset, u64 size) const;
-		void note_copy_write(const void* resource, u64 offset, u64 size);
+		void note_copy_write(const void* resource, u64 offset, u64 size,
+			MTL::Stages stages = MTL::StageBlit | MTL::StageDispatch);
+
+		// PF-6: the stages of the earlier writes that overlap this range.  The
+		// union is what a consumer has to wait for; a missing entry or an
+		// overflowed table returns both copy stages, which is the safe answer.
+		MTL::Stages copy_write_stages(const void* resource, u64 offset, u64 size) const;
 
 		// B-8: a write to a resource an earlier command in the same encoder read
 		// needs the edge too.  Reads are tracked separately and both sets are
@@ -1057,6 +1089,7 @@ namespace mtl
 		u32 m_table_generation = 0;
 		MTL4::CommandEncoder* m_encoder = nullptr;
 		u32 m_encoder_generation = 0;
+		u32 m_pass_serial = 0;
 		MTL4::ComputeCommandEncoder* m_compute_encoder = nullptr;
 
 		// A-5: the segment's pass graph and the pass that will open next.  The
