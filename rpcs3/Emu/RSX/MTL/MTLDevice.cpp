@@ -296,6 +296,7 @@ namespace mtl
 
 		release(m_window.buffer);
 		m_window.gpu_address = 0;
+		m_window_counted = 0;
 
 		// A replaced queue is released only here, so a feedback block that
 		// was delivered from it has finished by the time the device goes.
@@ -1131,10 +1132,18 @@ namespace mtl
 #endif
 
 		const u64 allocated_after = m_device->currentAllocatedSize();
-		rsx_log.notice("Metal 4: guest window accounting: allocated %llu before, %llu after a %llu byte import",
+
+		// The import's share of the driver's total, as the driver reports it: zero
+		// when a no-copy import is free, the address space when it is not.  Every
+		// budget comparison subtracts this, so the answer is used instead of being
+		// logged and then guessed at.
+		m_window_counted = allocated_after > allocated_before ? allocated_after - allocated_before : 0;
+
+		rsx_log.notice("Metal 4: guest window accounting: allocated %llu before, %llu after a %llu byte import (%llu counted)",
 			static_cast<unsigned long long>(allocated_before),
 			static_cast<unsigned long long>(allocated_after),
-			static_cast<unsigned long long>(guest_address_space));
+			static_cast<unsigned long long>(guest_address_space),
+			static_cast<unsigned long long>(m_window_counted));
 
 		m_window.gpu_address = m_window.buffer->gpuAddress();
 		return true;
@@ -1157,7 +1166,7 @@ namespace mtl
 		// counts idle heap reservations (which a trim just emptied but the
 		// 120-frame release has not taken yet) and the no-copy guest import,
 		// neither of which a trim can return, so the ratio would never fall.
-		const u64 allocated = live_bytes ? live_bytes : m_device->currentAllocatedSize();
+		const u64 allocated = live_bytes ? live_bytes : accounted_bytes();
 
 		if (!budget || !allocated)
 		{
@@ -1210,7 +1219,11 @@ namespace mtl
 			return false;
 		}
 
-		return allocation_fits_working_set(m_device->currentAllocatedSize(),
+		// The no-copy guest import is not this backend's allocation and cannot be
+		// reclaimed, so it comes out of the total before the budget is compared:
+		// counting it would let the import alone consume a small part's whole
+		// working set and refuse every heap.
+		return allocation_fits_working_set(accounted_bytes(),
 			m_device->recommendedMaxWorkingSetSize(), bytes);
 	}
 

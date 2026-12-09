@@ -902,6 +902,16 @@ namespace mtl
 
 		open_frame();
 
+		// A frame that did not open has no command buffer of its own: every
+		// encoder this flip would record is reset by the next begin_frame without
+		// being committed.  Report the flip as not presented, which is the same
+		// answer the checks above give for a device that cannot present.
+		if (!m_frame_open)
+		{
+			MTL_PERF_COUNT(1, "present/flip/frame did not open", 1);
+			return false;
+		}
+
 		m_profiler.start();
 
 		// The capture window is one presented frame, so the trace starts before

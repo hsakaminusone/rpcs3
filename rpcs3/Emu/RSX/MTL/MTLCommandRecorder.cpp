@@ -60,7 +60,7 @@ namespace mtl
 	// commit; a revoked/removed device or an allocation failure is final.  The
 	// top-level error code alone cannot tell a hang from an ignored queue: both
 	// arrive as a timeout, so the underlying error is read too.
-	enum class gpu_fault : u8 { none, hang, ignored, access_revoked, removed, oom, other };
+	enum class gpu_fault : u8 { none, other, wait_timeout, hang, ignored, access_revoked, removed, oom };
 
 	static gpu_fault classify_gpu_fault(NS::Error* error, std::string& detail)
 	{
@@ -111,11 +111,12 @@ namespace mtl
 		{
 		case gpu_fault::none: return 0;
 		case gpu_fault::other: return 1;
-		case gpu_fault::hang: return 2;
-		case gpu_fault::ignored: return 3;
-		case gpu_fault::oom: return 4;
-		case gpu_fault::access_revoked: return 5;
-		case gpu_fault::removed: return 6;
+		case gpu_fault::wait_timeout: return 2;
+		case gpu_fault::hang: return 3;
+		case gpu_fault::ignored: return 4;
+		case gpu_fault::oom: return 5;
+		case gpu_fault::access_revoked: return 6;
+		case gpu_fault::removed: return 7;
 		}
 
 		return 0;
@@ -4814,10 +4815,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				barrier_spec{ producers, consumer_stages, MTL4::VisibilityOptionDevice, true });
 
 			// The next pass may be empty, and Metal drops a barrier into an empty pass,
-			// so its close must re-emit this encoder's writes.  What this encoder
-			// inherited is already ordered if this encoder did any work.
+			// so its close must re-emit this encoder's writes.  An inherited producer
+			// is ordered only if this encoder ran the same stage, so the stage mask
+			// travels, not a bool: a blit encoder does not order what a draw wrote.
 			m_carried_producers = carried_producers_after_close(m_encoder_writes, m_carried_producers,
-				m_encoder_used != 0, next_is_render_pass);
+				m_encoder_used, next_is_render_pass);
 			m_encoder_used = 0;
 
 			if (m_debug_group_open)
@@ -5243,8 +5245,37 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// object was valid; the classification and its underlying text travel in
 			// the mailbox.  A GPU fault is never deferred.
 			const std::string underlying_detail = record.underlying;
-			const gpu_fault fault = static_cast<gpu_fault>(record.fault);
-			static constexpr const char* fault_names[] = { "none", "hang", "ignored", "revoked", "removed", "oom", "other" };
+			gpu_fault fault = static_cast<gpu_fault>(record.fault);
+
+			// A cross-queue wait that outlives the driver's patience fails the
+			// dependent commit with the same timeout a hang reports, so the code
+			// alone cannot tell them apart.  The wait record can: if this commit was
+			// waiting for a value the event has still not reached, the driver gave up
+			// on the edge, and what ran was unsynchronised work rather than hung
+			// work.  Measured on an A18 Pro, the error arrives at 5.001 s, so a
+			// merely slow present would otherwise be reported as a GPU hang and
+			// rebuild the queue.
+			if (fault == gpu_fault::hang && recent)
+			{
+				const u64 wait = recent->wait_value.load(std::memory_order_relaxed);
+				MTL::SharedEvent* const waited = recent->wait_event.load(std::memory_order_relaxed);
+
+				if (wait && waited && waited->signaledValue() < wait)
+				{
+					fault = gpu_fault::wait_timeout;
+					recent->unsynchronised.store(1, std::memory_order_relaxed);
+					const u32 count = m_unsynchronised_commits.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+					if (count == 1)
+					{
+						rsx_log.error("Metal 4: a cross-queue wait timed out (waiting for %llu, event at %llu); the dependent commit is unsynchronised, not hung",
+							static_cast<unsigned long long>(wait),
+							static_cast<unsigned long long>(waited->signaledValue()));
+					}
+				}
+			}
+
+			static constexpr const char* fault_names[] = { "none", "other", "wait-timeout", "hang", "ignored", "revoked", "removed", "oom" };
 			const char* fault_name = fault_names[static_cast<u32>(fault)];
 
 			// A GPU error is a lost device, not a completed commit.  The
@@ -5401,6 +5432,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				rsx_log.error("%s", reason.c_str());
 				break;
 			}
+			case gpu_fault::wait_timeout:
+				// The queue is healthy; the wait expired, not the GPU.  Advance the
+				// completion past the dropped commit because it never signalled, and
+				// leave the queue and its hang window alone: this is the unsynchronised
+				// case already recorded on the submit, not a fault to recover from.
+				advance_completion(completion);
+				rsx_log.error("%s", reason.c_str());
+				break;
 			case gpu_fault::ignored:
 				advance_completion(completion);
 				m_queue_fault.store(queue_fault::ignored, std::memory_order_release);

@@ -26,7 +26,11 @@
 #include "Emu/System.h"
 #include "MTLTimeline.h"
 
+#include "util/logs.hpp"
+
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <list>
 #include <mutex>
 #include <thread>
@@ -35,6 +39,17 @@ namespace mtl
 {
 	struct MTLGSRender::flush_queue
 	{
+		// What happened to a queued flush.  A word rather than a bool so the wait
+		// engine can block on it, and a status rather than a bool because the two
+		// ways it can finish are not the same answer to the faulting thread: one
+		// says the guest bytes are in memory, the other says they never will be.
+		enum class request_status : u32
+		{
+			pending = 0,   // nothing has serviced it yet
+			serviced = 1,  // the flush ran and the guest bytes are canonical
+			abandoned = 2  // no frame could open, so nothing was recorded
+		};
+
 		struct request
 		{
 			texture_cache::thrashed_set sections;
@@ -45,7 +60,7 @@ namespace mtl
 			// `processed` is a word rather than a bool so the wait engine can
 			// block on it and wake the instant the RSX thread services the
 			// request: the engine's wait needs a 4-byte value.
-			atomic_t<u32> processed = 0;
+			atomic_t<u32> processed = static_cast<u32>(request_status::pending);
 			atomic_t<bool> received = false;
 
 			// Wait for the RSX thread to service the flush.  The common case
@@ -55,9 +70,14 @@ namespace mtl
 			// a stopping emulator must not leave the guest thread asleep, so
 			// either ends the wait and the caller takes its fault path instead
 			// of retrying into a page that stays protected.
+			//
+			// True only when the flush actually ran.  A request the RSX thread
+			// abandoned because no frame could open is not a success: the guest
+			// bytes are not in memory, and the caller has to know that rather
+			// than retry an access over data the GPU still owns.
 			bool producer_wait(const std::atomic<bool>& lost)
 			{
-				for (u32 spin = 0; spin < 4096 && !processed.load(); ++spin)
+				for (u32 spin = 0; spin < 4096 && processed.load() == static_cast<u32>(request_status::pending); ++spin)
 				{
 					if (lost.load(std::memory_order_relaxed) || Emu.IsStopped())
 					{
@@ -67,11 +87,11 @@ namespace mtl
 					utils::pause();
 				}
 
-				if (!processed.load())
+				if (processed.load() == static_cast<u32>(request_status::pending))
 				{
 					const wait_backend backend
 					{
-						[this] { return processed.load() ? 1u : 0u; },
+						[this] { return processed.load() != static_cast<u32>(request_status::pending) ? 1u : 0u; },
 						[this](u64, u64 timeout_ms)
 						{
 							processed.wait(0, atomic_wait_timeout{timeout_ms * 1'000'000});
@@ -81,6 +101,11 @@ namespace mtl
 						[] { return std::chrono::steady_clock::now(); },
 						nullptr
 					};
+
+					u32 timeouts = 0;
+					u32 escalations = 0;
+					const auto wait_start = std::chrono::steady_clock::now();
+					constexpr u32 escalation_seconds[] = { 10, 30, 60 };
 
 					while (true)
 					{
@@ -94,9 +119,26 @@ namespace mtl
 							return false;
 
 						case wait_status::timeout:
-							// Only loss or emulator stop ends the wait; a merely
-							// slow service renews the slice.
+						{
+							// Only loss or emulator stop ends the wait; a merely slow
+							// service renews the slice.  A request that is never drained
+							// leaves the guest thread asleep with no line saying so, so the
+							// wait escalates on the same 10/30/60 s schedule as the commit
+							// waits instead of renewing in silence.
+							++timeouts;
+
+							const f64 elapsed = std::chrono::duration<f64>(std::chrono::steady_clock::now() - wait_start).count();
+							const u32 limit = static_cast<u32>(std::min<f64>(elapsed, 3600.0));
+
+							while (escalations < std::size(escalation_seconds) && limit >= escalation_seconds[escalations])
+							{
+								rsx_log.warning("Metal 4: a texture flush has waited %u s for the RSX thread (%u sections, %u slices)",
+									escalation_seconds[escalations], static_cast<u32>(sections.sections_to_flush.size()), timeouts);
+								++escalations;
+							}
+
 							continue;
+						}
 						}
 
 						break;
@@ -104,7 +146,7 @@ namespace mtl
 				}
 
 				received.store(true);
-				return true;
+				return processed.load() == static_cast<u32>(request_status::serviced);
 			}
 		};
 

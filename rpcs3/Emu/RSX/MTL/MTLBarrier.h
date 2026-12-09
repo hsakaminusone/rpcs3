@@ -39,19 +39,22 @@ namespace mtl
 	// The producers to carry past an encoder close.  The next pass may be empty,
 	// and Metal drops a barrier aimed at a pass with no work for the consumer
 	// stage, so a render successor's close must re-emit the writes it follows.
-	// What the closing encoder inherited is already ordered if it did any work,
-	// so a used encoder carries only its own writes; an unused one carries the
-	// accumulated set.  A non-render successor is covered by the StageAll
-	// backstop at this close, so nothing carries.
+	//
+	// The test is per stage, not per encoder.  An inherited producer is ordered
+	// only when the closing encoder actually ran that same stage: a blit encoder
+	// orders nothing a draw wrote, and a vertex-only pass orders nothing the
+	// fragment stage wrote, so those producers still have to travel.  A
+	//  -render successor is covered by the StageAll backstop at this close, so
+	// nothing carries.
 	inline MTL::Stages carried_producers_after_close(MTL::Stages encoder_writes, MTL::Stages carried_in,
-		bool encoder_used, bool next_is_render_pass)
+		MTL::Stages encoder_used, bool next_is_render_pass)
 	{
 		if (!next_is_render_pass)
 		{
 			return 0;
 		}
 
-		return encoder_used ? encoder_writes : (encoder_writes | carried_in);
+		return encoder_writes | (carried_in & ~encoder_used);
 	}
 
 	// The single barrier chokepoint.  Every barrier in the backend is

@@ -289,6 +289,23 @@ namespace mtl
 		MTL4::CompilerTaskOptions* m_task_options = nullptr;
 		features m_features{};
 		guest_window m_window{};
+
+		// How much of the driver's currentAllocatedSize() the no-copy guest import
+		// accounts for, measured when the import was made.  The driver may count it
+		// or may not, and an allocator that assumes either way is off by the whole
+		// 4 GiB address space: too much and every heap is refused on a small part,
+		// too little and a trim is asked for memory it can never recover.  Measured
+		// rather than assumed, and subtracted wherever the total stands in for
+		// "bytes this backend allocated".
+		u64 m_window_counted = 0;
+
+		// The driver total with the no-copy import removed: what this backend can
+		// actually reclaim.
+		u64 accounted_bytes() const
+		{
+			const u64 total = m_device ? m_device->currentAllocatedSize() : 0;
+			return total > m_window_counted ? total - m_window_counted : 0;
+		}
 		device_lifecycle m_lifecycle;
 		std::atomic<bool> m_lost{false};
 		NS::Object* m_removal_observer = nullptr;

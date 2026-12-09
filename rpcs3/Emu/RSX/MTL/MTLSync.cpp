@@ -270,6 +270,21 @@ namespace mtl
 					open_frame();
 				}
 
+				// The frame may have refused to open: a lost device, a hang the
+				// queue survived, or a slot that never completed.  The recorder has
+				// no command buffer of this frame's then, so a flush recorded now
+				// would be reset by the next begin_frame without ever committing,
+				// and the faulting thread would be told its bytes are in memory and
+				// retry an access over data the GPU still owns.  Release the
+				// request as abandoned so the waiter takes its fault path.
+				if (!m_frame_open)
+				{
+					rsx_log.error("Metal 4: a texture flush could not open a frame; the request is abandoned, guest memory is left as the GPU has it");
+					request.processed.store(static_cast<u32>(flush_queue::request_status::abandoned));
+					request.processed.notify_all();
+					continue;
+				}
+
 				{
 					// TODO(excise): level 1; block timer.
 					MTL_PERF_SCOPE(1, "local task/drain/flush all");
@@ -291,7 +306,7 @@ namespace mtl
 
 				// Wake the faulting thread at once: it blocks on this flag, and
 				// the page it faulted on is writable again now.
-				request.processed.store(1);
+				request.processed.store(static_cast<u32>(flush_queue::request_status::serviced));
 				request.processed.notify_all();
 			}
 		}
@@ -638,7 +653,16 @@ namespace mtl
 			// completes.
 			// TODO(excise): level 1; block timer.
 			MTL_PERF_SCOPE(1, "fault/producer wait");
-			request->producer_wait(m_device->lost_flag());
+
+			if (!request->producer_wait(m_device->lost_flag()))
+			{
+				// The flush never ran (lost device, emulator stop, or a frame that
+				// could not open).  The guest bytes are not in memory and the page
+				// is still owned by the GPU, so this fault was not handled: say so
+				// instead of retrying into it.
+				rsx_log.error("Metal 4: a deferred texture flush was not serviced; the access is not retried");
+				return false;
+			}
 		}
 		// EXCISE-BEGIN fault-not-waited
 		else

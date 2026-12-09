@@ -1247,6 +1247,15 @@ namespace mtl
 
 		open_frame();
 
+		// No frame means no recorder buffer: binding attachments would
+		// record loads into a buffer the next begin_frame resets without
+		// committing, and the surfaces would be marked ready over images nothing
+		// filled.  The draw path already refuses to open a pass in that state.
+		if (!m_frame_open)
+		{
+			return false;
+		}
+
 		// The core calls this hook even when the layout did not change,
 		// and a blit into a bound target can set require_unresolve without changing
 		// the registers.  end_draw tests that flag on every draw before the pass
