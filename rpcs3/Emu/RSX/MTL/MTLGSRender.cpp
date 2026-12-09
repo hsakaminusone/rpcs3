@@ -988,15 +988,13 @@ namespace mtl
 			return;
 		}
 
-		// C-21: both recorders' feedback rings are drained here, on the thread that
-		// owns them.  A failure is classified and latched before the fault below is
+		// The RSX recorder's feedback ring is drained here, on the thread that
+		// owns it; the present recorder drains its own ring on the present
+		// thread.  A failure is classified and latched before the fault below is
 		// read, so a lost device stops the frame at its start and not mid-pass.
+		// A present-queue loss reaches this thread through the shared device
+		// loss flag, with no drain needed.
 		m_frame_resources->recorder.drain_feedback();
-
-		if (m_present_resources)
-		{
-			m_present_resources->recorder.drain_feedback();
-		}
 
 		// Evicted samplers whose last recording commit has completed can go now.
 		m_frame_resources->samplers.collect();

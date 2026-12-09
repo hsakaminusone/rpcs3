@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1006,6 +1007,10 @@ namespace mtl
 		feedback_record m_feedback_records[feedback_record_count]{};
 		std::atomic<u32> m_feedback_head{0};
 		std::atomic<u32> m_feedback_tail{0};
+		// The ring is single-consumer: the first thread to drain it owns it, and
+		// a second drainer would process records twice.  Debug builds assert the
+		// owner (set in drain_feedback).
+		std::thread::id m_feedback_owner{};
 		void post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion);
 		void process_feedback(const feedback_record& record);
 

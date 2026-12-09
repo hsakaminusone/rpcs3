@@ -4801,6 +4801,15 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	void command_recorder::drain_feedback()
 	{
+#ifndef NDEBUG
+		const auto self = std::this_thread::get_id();
+		if (m_feedback_owner == std::thread::id{})
+		{
+			m_feedback_owner = self;
+		}
+		ensure(m_feedback_owner == self, "Metal 4: feedback ring drained from two threads");
+#endif
+
 		u32 tail = m_feedback_tail.load(std::memory_order_relaxed);
 		u32 head = m_feedback_head.load(std::memory_order_acquire);
 
