@@ -51,6 +51,23 @@
 #endif
 #endif
 
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+
+// On XNU, sched_yield can depress the thread towards priority 0 for
+// milliseconds, which stalls the SPU thread that holds a reservation or a
+// channel wait.  A Mach thread switch hands the core over without giving
+// the priority class up.  Other platforms keep the standard yield.
+inline void spu_yield_cpu()
+{
+#ifdef __APPLE__
+	thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0);
+#else
+	std::this_thread::yield();
+#endif
+}
+
 // LUTs for SPU instructions
 
 const u32 spu_frest_fraction_lut[32] =
@@ -577,7 +594,7 @@ namespace spu
 						if (remaining >= native_jiffy_duration_us)
 							std::this_thread::sleep_for(1ms);
 						else
-							std::this_thread::yield();
+							spu_yield_cpu();
 
 						const auto now = get_system_time();
 						const auto elapsed = now - start;
@@ -1466,7 +1483,7 @@ void spu_thread::cpu_return()
 			// Wait for terminators manually if needed (ensuring they quit before value-wrapping)
 			while (last_stop == umax && group->wait_term_count)
 			{
-				std::this_thread::yield();
+				busy_wait(2000);
 			}
 		}
 		else if (status_npc.load().status >> 16 == SYS_SPU_THREAD_STOP_THREAD_EXIT)
@@ -2041,7 +2058,7 @@ void spu_thread::push_snr(u32 number, u32 value)
 		{
 			for (u64 time = get_system_time(), current = time; state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(this->pc) && current - time < 500; current = get_system_time())
 			{
-				std::this_thread::yield();
+				busy_wait(300);
 			}
 		}
 	}
@@ -2104,7 +2121,7 @@ void spu_thread::push_in_mbox(u32 value)
 		{
 			for (u64 time = get_system_time(), current = time; state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(this->pc) && current - time < 500; current = get_system_time())
 			{
-				std::this_thread::yield();
+				busy_wait(300);
 			}
 		}
 	}
@@ -2324,7 +2341,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				else
 				{
 					_cpu->state += cpu_flag::wait + cpu_flag::temp;
-					std::this_thread::yield();
+					spu_yield_cpu();
 					_cpu->check_state();
 				}
 			}())
@@ -3846,7 +3863,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx)
 					}
 					else
 					{
-						std::this_thread::yield();
+						spu_yield_cpu();
 					}
 				}
 
@@ -3863,7 +3880,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx)
 			}
 			else
 			{
-				std::this_thread::yield();
+				spu_yield_cpu();
 			}
 		}
 
@@ -4814,7 +4831,7 @@ bool spu_thread::process_mfc_cmd()
 			else
 			{
 				state += cpu_flag::wait + cpu_flag::temp;
-				std::this_thread::yield();
+				spu_yield_cpu();
 				static_cast<void>(check_state());
 			}
 		}())
@@ -5839,7 +5856,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 		if (g_cfg.core.spu_loop_detection && out > spu::scheduler::native_jiffy_duration_us)
 		{
 			state += cpu_flag::wait;
-			std::this_thread::yield();
+			spu_yield_cpu();
 		}
 
 		return out;
