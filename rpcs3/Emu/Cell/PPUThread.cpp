@@ -6208,22 +6208,26 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #else
 		{
 #endif
-			// CPU-7: resolving relocations writes executable memory.  The guard
-			// restores execute mode before the resolvers are called below.
-			jit_write_guard _jit_guard;
-
-			if (is_first)
 			{
-				ppu_log.notice("Resolving %u symbol resolver functions", jit_mod.symbol_resolvers.size());
+				// CPU-7: resolving relocations writes executable memory, so the
+				// instantiation happens inside a write window.  The scope ends
+				// before the resolvers run: on Apple the thread is in write mode
+				// while the guard is alive, and entering JIT code then faults.
+				jit_write_guard _jit_guard;
 
-				for (auto& sim : jit_mod.symbol_resolvers)
+				if (is_first)
 				{
-					index++;
+					ppu_log.notice("Resolving %u symbol resolver functions", jit_mod.symbol_resolvers.size());
 
-					ensure(!sim);
-					sim = ensure(reinterpret_cast<void(*)(u8*, u64)>(jits[index]->get("__resolve_symbols")));
+					for (auto& sim : jit_mod.symbol_resolvers)
+					{
+						index++;
 
-					ppu_log.notice("Resolved symbol resolver function #%u", index);
+						ensure(!sim);
+						sim = ensure(reinterpret_cast<void(*)(u8*, u64)>(jits[index]->get("__resolve_symbols")));
+
+						ppu_log.notice("Resolved symbol resolver function #%u", index);
+					}
 				}
 			}
 
