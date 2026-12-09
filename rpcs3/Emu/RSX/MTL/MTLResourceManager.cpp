@@ -618,7 +618,7 @@ namespace mtl
 		return m_published.count(allocation) != 0;
 	}
 
-	void resource_manager::init(const device& dev, u32 /*frame_count*/, MTL4::CommandQueue* queue)
+	void resource_manager::init(const device& dev, u32 /*frame_count*/, MTL4::CommandQueue* queue, bool present_profile)
 	{
 		m_device = dev.dev();
 		m_owner_device = &dev;
@@ -628,8 +628,13 @@ namespace mtl
 		// TODO(excise): level 2; the compression capability decides the DXT path.
 		MTL_NOTE(2, "Metal 4: BC texture compression is %s", m_supports_bc ? "available" : "unavailable");
 
-		m_shared.init(m_device, MTL::StorageModeShared, shared_block_size, &dev);
-		m_private.init(m_device, MTL::StorageModePrivate, private_block_size, &dev);
+		// The present side's working set is overlays and flip snapshots, so
+		// its blocks are a sixteenth of the draw path's private reservation;
+		// anything larger than half a block takes a dedicated heap either
+		// way, and idle blocks release after the same grace period.
+		constexpr u64 present_block_size = 8u * 1024u * 1024u;
+		m_shared.init(m_device, MTL::StorageModeShared, present_profile ? present_block_size : shared_block_size, &dev);
+		m_private.init(m_device, MTL::StorageModePrivate, present_profile ? present_block_size : private_block_size, &dev);
 		m_residency.init(m_device, queue ? queue : dev.queue());
 
 		// Every heap the pools create is published to the persistent set, so heap

@@ -187,7 +187,11 @@ namespace mtl
 	public:
 		// `queue` is the queue the resources are committed on.  The present side has
 		// its own, so its residency set must be attached to that queue.
-		void init(const device& dev, u32 frame_count, MTL4::CommandQueue* queue = nullptr);
+		// `present_profile` sizes the pools for the present thread: its
+		// allocations are overlay buffers and flip snapshots, so 8 MB blocks
+		// replace the draw path's 32/128 MB reservations.  Sharing the draw
+		// pools instead would put two threads into one suballocator.
+		void init(const device& dev, u32 frame_count, MTL4::CommandQueue* queue = nullptr, bool present_profile = false);
 		void shutdown();
 
 		// True once since the last call when the working-set cap refused an

@@ -538,7 +538,9 @@ namespace mtl
 		// commit.  The recorder below is used whether the composition runs on the
 		// present thread or inline on the RSX thread.
 		MTL4::CommandQueue* const present_queue = m_device->present_queue();
-		m_present_resources->resources.init(*m_device, active_frame_slot_count(), present_queue);
+		// The present profile: 8 MB blocks for overlays and flip snapshots
+		// instead of a second copy of the draw path's 32/128 MB arena.
+		m_present_resources->resources.init(*m_device, active_frame_slot_count(), present_queue, true);
 
 		if (!m_present_resources->recorder.init(*m_device, m_present_resources->resources, present_queue))
 		{
