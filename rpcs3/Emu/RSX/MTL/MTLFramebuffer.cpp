@@ -20,6 +20,12 @@
 
 namespace mtl
 {
+	// A depth-only pipeline key carries the eight-bit guest format, whose
+	// host mapping is the dummy format above, so the pipeline descriptor
+	// declares the same attachment the pass binds.  The mapping itself is
+	// the format switch's business; the bind-time check in the pass opener
+	// is what catches the two drifting apart.
+
 	bool same_framebuffer(const rsx::framebuffer_layout& a, const rsx::framebuffer_layout& b)
 	{
 		return a.width == b.width
@@ -265,9 +271,10 @@ namespace mtl
 
 		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
 		descriptor->setTextureType(samples > 1 ? MTL::TextureType2DMultisample : MTL::TextureType2D);
-		// Any renderable colour format works; the guest has no colour target in
-		// this pass, so no byte of it is ever read.
-		descriptor->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
+		// The shared dummy format: no byte of it is ever read, but a depth-only
+		// pipeline declares this same format for attachment zero, so the two
+		// sides must not drift apart.
+		descriptor->setPixelFormat(k_dummy_color_format);
 		descriptor->setWidth(alloc_width);
 		descriptor->setHeight(alloc_height);
 		descriptor->setSampleCount(samples);
@@ -375,14 +382,18 @@ namespace mtl
 		// A depth/stencil-only pass needs a colour
 		// attachment for Metal to honour the fragment stage's [[sample_mask]]
 		// write.  The target is transient and DontCare on both sides; it is not
-		// added to m_color_count, so pipelines and blend state still see the
-		// guest's zero colour targets.
+		// added to m_color_count, and the pipelines drawn into this pass
+		// declare it as a write-nothing attachment in the same format.
 		if (m_color_count == 0 && m_depth)
 		{
 			ensure_dummy_color(cmd, m_sample_count);
 
 			if (m_dummy_color)
 			{
+#ifndef NDEBUG
+				ensure(m_dummy_color->pixelFormat() == k_dummy_color_format,
+					"Metal 4: dummy colour attachment format drifted from the format depth-only pipelines declare");
+#endif
 				MTL::RenderPassColorAttachmentDescriptor* attachment = descriptor->colorAttachments()->object(0);
 				attachment->setTexture(m_dummy_color);
 				attachment->setLoadAction(MTL::LoadActionDontCare);

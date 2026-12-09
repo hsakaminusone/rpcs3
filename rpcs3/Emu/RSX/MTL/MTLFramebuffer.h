@@ -11,6 +11,14 @@
 
 namespace mtl
 {
+	// The single format of the transient colour target a depth-only pass
+	// carries so the fragment stage's sample-mask write takes effect.  A
+	// depth-only pipeline declares this same format for its one attachment
+	// with no writes and no blending, so the pass and the pipeline always
+	// agree on attachment zero; the guest surface format the draw captured
+	// is not consulted for this attachment.
+	constexpr MTL::PixelFormat k_dummy_color_format = MTL::PixelFormatR8Unorm;
+
 	// The attachment set of the current RSX framebuffer.  The store owns the
 	// surfaces; this unit owns the pass that draws into them.  Metal has no
 	// framebuffer object, so the set *is* the pass descriptor, rebuilt for each pass
@@ -100,8 +108,9 @@ namespace mtl
 		// pass that relies on the guest sample mask silently loses its coverage.
 		// A memoryless colour target with DontCare load and store costs no memory
 		// and makes the write take effect.  The image is not a guest surface and
-		// never enters the logical colour count, so pipelines and blend state are
-		// unchanged.
+		// never enters the logical colour count; a depth-only pipeline declares
+		// the same format for a write-nothing attachment instead (see the
+		// constant above), which is what keeps the two in agreement.
 		void ensure_dummy_color(command_recorder& cmd, u8 samples);
 
 		std::array<surface*, 4> m_color{};

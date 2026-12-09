@@ -537,6 +537,20 @@ namespace mtl
 				properties.write_mask[index] = capture_color_write_mask(ctx.draw_state.blend.color_mask[index]);
 			}
 
+			// A depth-only pass binds a transient dummy colour target so the
+			// fragment stage's sample-mask write takes effect, and the
+			// pipeline must declare that same attachment: one attachment in
+			// the dummy format (the eight-bit guest format maps to it), with
+			// no colour writes and no blending.  Without the declaration the
+			// pass and the pipeline disagree on attachment zero.
+			if (properties.attachment_count == 0 && surface.zeta.address != 0)
+			{
+				properties.attachment_count = 1;
+				properties.color_format = rsx::surface_color_format::b8;
+				properties.write_mask[0] = MTL::ColorWriteMaskNone;
+				properties.blend.enable_mask &= ~1u;
+			}
+
 			return properties;
 		}
 	}
