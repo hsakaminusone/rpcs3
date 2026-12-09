@@ -72,6 +72,21 @@ namespace mtl
 		m_device = nullptr;
 	}
 
+	u64 heap_pool::live_span_bytes() const
+	{
+		u64 live = 0;
+
+		for (const block& entry : m_blocks)
+		{
+			if (entry.heap)
+			{
+				live += live_span_of(entry.heap->size(), entry.free_spans);
+			}
+		}
+
+		return live;
+	}
+
 	void heap_pool::garbage_collect()
 	{
 		// Release a pooled block that has been completely free for 120 frames.

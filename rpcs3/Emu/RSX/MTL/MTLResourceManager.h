@@ -9,6 +9,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -53,6 +54,27 @@ namespace mtl
 		// The renderer's frame serial, so a pooled block empty for long enough
 		// can be released.  Called once per frame on the RSX thread.
 		void set_frame(u64 frame) { m_frame = frame; }
+
+		// Live bytes in this pool: heap capacity minus free spans, over the
+		// heaps that exist.  Released pooled blocks and retired dedicated
+		// heaps contribute nothing, so the metric falls when a trim frees
+		// spans even though their reservations are still committed.
+		u64 live_span_bytes() const;
+
+		// One heap's live bytes from its capacity and free spans.  Alignment
+		// gaps the suballocator skipped count as live, which is the safe
+		// direction for a pressure metric.
+		static u64 live_span_of(u64 capacity, std::span<const std::pair<u64, u64>> free_spans)
+		{
+			u64 free_bytes = 0;
+
+			for (const auto& span : free_spans)
+			{
+				free_bytes += span.second;
+			}
+
+			return capacity > free_bytes ? capacity - free_bytes : 0;
+		}
 
 	private:
 		struct block
@@ -345,6 +367,12 @@ namespace mtl
 		void collect_releases(u64 signaled_value);
 
 		void garbage_collect();
+
+		// Live span bytes across both pools: dedicated heaps included, the
+		// no-copy guest window (never pooled) excluded.  This is the number
+		// a trim can actually move, unlike the driver total that also counts
+		// idle heap reservations.
+		u64 live_span_bytes() const { return m_shared.live_span_bytes() + m_private.live_span_bytes(); }
 
 	private:
 		// The external fence. The event and its value are one tuple.  Storing

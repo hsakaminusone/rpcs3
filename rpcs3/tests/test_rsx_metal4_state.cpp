@@ -3167,6 +3167,28 @@ TEST(MTLContract, ReadbackPoolPickChoosesTheSmallestFit)
 	EXPECT_EQ(mtl::readback_pool_pick(std::span<const u64>{}, 1), 0u);
 }
 
+TEST(MTLContract, HeapLiveSpanCountsCapacityMinusFree)
+{
+	const std::array<std::pair<u64, u64>, 2> spans{{{0, 4096}, {8192, 2048}}};
+
+	EXPECT_EQ(mtl::heap_pool::live_span_of(16384, spans), 10240u);
+	EXPECT_EQ(mtl::heap_pool::live_span_of(6144, spans), 0u);
+	EXPECT_EQ(mtl::heap_pool::live_span_of(16384, std::span<const std::pair<u64, u64>>{}), 16384u);
+}
+
+TEST(MTLContract, FatalEscalationNeedsTwoWeakTrimsAndSystemCritical)
+{
+	EXPECT_FALSE(mtl::trim_freed_little(100, 1000));
+	EXPECT_TRUE(mtl::trim_freed_little(49, 1000));
+	EXPECT_TRUE(mtl::trim_freed_little(0, 0));
+
+	EXPECT_FALSE(mtl::pressure_escalation_warranted(1, true));
+	EXPECT_FALSE(mtl::pressure_escalation_warranted(2, false));
+	EXPECT_FALSE(mtl::pressure_escalation_warranted(0, false));
+	EXPECT_TRUE(mtl::pressure_escalation_warranted(2, true));
+	EXPECT_TRUE(mtl::pressure_escalation_warranted(5, true));
+}
+
 TEST(MTLContract, DepthMirrorIdleExpiryNeedsTheFullAge)
 {
 	// A mirror sampled this frame, or one short of the age limit, is kept;

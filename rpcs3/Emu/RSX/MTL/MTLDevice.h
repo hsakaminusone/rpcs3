@@ -102,6 +102,24 @@ namespace mtl
 		return allocated + bytes <= cap;
 	}
 
+	// Whether a trim freed less than five percent of what the cache held.
+	// A trim that frees that little twice in a row is not converging, which
+	// is the state the fatal escalation exists for.
+	inline bool trim_freed_little(u64 freed, u64 before)
+	{
+		return before == 0 || freed * 20 < before;
+	}
+
+	// Whether fatal pressure may escalate to a destructive sweep: the trim
+	// has already failed to converge twice, and the operating system itself
+	// reports critical pressure.  Either condition alone keeps the ordinary
+	// trim cadence, because a steady scene above budget would otherwise
+	// re-upload its sections every check.
+	inline bool pressure_escalation_warranted(u32 low_yield_fatal_trims, bool system_critical)
+	{
+		return low_yield_fatal_trims >= 2 && system_critical;
+	}
+
 	// One MTL::Device + one MTL4::CommandQueue + one MTL4::Compiler
 	//
 	class device
@@ -173,7 +191,15 @@ namespace mtl
 		// reclaims the caches at these thresholds, and
 		// Metal has no allocator report of its own, so it uses what the device
 		// reports: allocated bytes against the recommended working set.
-		rsx::problem_severity memory_load_severity() const;
+		// When `live_bytes` is non-zero it replaces the driver total: the
+		// pool managers' live spans exclude heap reservations nobody is
+		// using and the no-copy guest import, both of which inflate the
+		// driver total without being memory a trim can return.
+		rsx::problem_severity memory_load_severity(u64 live_bytes = 0) const;
+
+		// True when the operating system's own memory-pressure source last
+		// reported the critical level.
+		bool system_memory_critical() const;
 
 		// True when `bytes` more can be allocated without passing 95% of the
 		// recommended working set.  The per-allocation hard cap: the severity
@@ -266,6 +292,10 @@ namespace mtl
 		device_lifecycle m_lifecycle;
 		std::atomic<bool> m_lost{false};
 		NS::Object* m_removal_observer = nullptr;
+		// The operating-system memory-pressure source, held opaque so the
+		// header needs no dispatch header.  Its handler writes a process
+		// atomic, never this object, so teardown cannot race it.
+		void* m_pressure_source = nullptr;
 	};
 
 } // namespace mtl

@@ -939,11 +939,18 @@ namespace mtl
 
 		if (allocation_refused || (m_present_frame_count % memory_check_period_frames) == 0)
 		{
-			const auto severity = allocation_refused ? rsx::problem_severity::fatal : m_device->memory_load_severity();
+			// Live spans, not the driver total: reservations a trim just
+			// emptied still count in the total until the idle release, so
+			// the ratio would stay fatal no matter what the trim freed.
+			const u64 live_bytes = m_frame_resources->resources.live_span_bytes() +
+				(m_present_resources ? m_present_resources->resources.live_span_bytes() : 0);
+			const auto severity = allocation_refused ? rsx::problem_severity::fatal : m_device->memory_load_severity(live_bytes);
 
 			if (severity > rsx::problem_severity::low)
 			{
 				mtl::stats::get().memory_pressure_events.fetch_add(1, std::memory_order_relaxed);
+
+				const u64 textures_before = m_frame_resources->textures.memory_in_use();
 
 				if (m_frame_resources->textures.handle_memory_pressure(severity))
 				{
@@ -955,12 +962,25 @@ namespace mtl
 				{
 					// "fatal" is a threshold, not an event.  A scene whose steady
 					// state sits above the budget would otherwise drop every eligible
-					// section every 30 frames and re-upload them all, so the sweep waits
-					// for two consecutive readings.  The shared sweep marks each section
-					// dirty and drops its host copy; the next draw that samples one
-					// uploads it again.  No texture is bound at a flip, so there is no
-					// exclusion list.
-					if (++m_fatal_memory_readings >= 2 &&
+					// section every 30 frames and re-upload them all.  The sweep is
+					// destructive (it marks each section dirty and drops its host
+					// copy, so the next draw uploads it again), so it escalates only
+					// when the trim has twice freed less than five percent and the
+					// operating system itself reports critical pressure.  No texture
+					// is bound at a flip, so there is no exclusion list.
+					const u64 textures_after = m_frame_resources->textures.memory_in_use();
+					const u64 freed = textures_after < textures_before ? textures_before - textures_after : 0;
+
+					if (mtl::trim_freed_little(freed, textures_before))
+					{
+						++m_fatal_memory_readings;
+					}
+					else
+					{
+						m_fatal_memory_readings = 0;
+					}
+
+					if (mtl::pressure_escalation_warranted(m_fatal_memory_readings, m_device->system_memory_critical()) &&
 						m_frame_resources->textures.evict_unused({}))
 					{
 						mtl::stats::get().section_evictions.fetch_add(1, std::memory_order_relaxed);
@@ -997,7 +1017,9 @@ namespace mtl
 			// is all this path can make.
 			const auto reclaim = [this]()
 			{
-				const auto severity = m_device->memory_load_severity();
+				const u64 live_bytes = m_frame_resources->resources.live_span_bytes() +
+					(m_present_resources ? m_present_resources->resources.live_span_bytes() : 0);
+				const auto severity = m_device->memory_load_severity(live_bytes);
 
 				if (severity > rsx::problem_severity::low)
 				{

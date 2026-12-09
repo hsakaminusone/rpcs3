@@ -15,6 +15,8 @@
 #include "util/vm.hpp"
 #include "Utilities/File.h"
 
+#include <dispatch/dispatch.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
@@ -42,6 +44,23 @@ namespace mtl
 	}
 
 	std::atomic<bool> g_abandoned_worker{false};
+
+	// The operating system's memory-pressure level: 0 normal, 1 warning,
+	// 2 critical.  Written by the dispatch source the device creates, read
+	// by the present thread's pressure check.  A process atomic rather than
+	// device state, so a handler that runs during teardown touches nothing
+	// that is being destroyed.
+	std::atomic<u32> g_system_pressure_level{0};
+
+	// The source is its own context, so the handler needs no object pointer.
+	void system_pressure_handler(void* context)
+	{
+		const u64 data = dispatch_source_get_data(static_cast<dispatch_source_t>(context));
+
+		g_system_pressure_level.store(
+			(data & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2u : (data & DISPATCH_MEMORYPRESSURE_WARN) ? 1u : 0u,
+			std::memory_order_release);
+	}
 
 	u32 msl_math_mode_id()
 	{
@@ -229,6 +248,14 @@ namespace mtl
 
 	device::~device()
 	{
+		if (m_pressure_source)
+		{
+			dispatch_source_t source = static_cast<dispatch_source_t>(m_pressure_source);
+			dispatch_source_cancel(source);
+			dispatch_release(source);
+			m_pressure_source = nullptr;
+		}
+
 		// The archive writer owns every serializer it was handed, so it must
 		// finish before the generations and the device are released.
 		stop_flush_worker();
@@ -408,6 +435,24 @@ namespace mtl
 		{
 			rsx_log.error("No usable Metal device was found.");
 			return false;
+		}
+
+		// The operating system's own pressure reading, beside the device
+		// totals: the budget ratio alone cannot tell a steady scene that
+		// fits from a machine that is actually out of memory, and only the
+		// second may drive the destructive escalation.
+		{
+			dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+				DISPATCH_MEMORYPRESSURE_CRITICAL | DISPATCH_MEMORYPRESSURE_WARN,
+				dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+
+			if (source)
+			{
+				dispatch_set_context(source, source);
+				dispatch_source_set_event_handler_f(source, &system_pressure_handler);
+				dispatch_resume(source);
+				m_pressure_source = source;
+			}
 		}
 
 		if (!m_device->supportsFamily(MTL::GPUFamily::GPUFamilyMetal4))
@@ -1096,7 +1141,12 @@ namespace mtl
 		return true;
 	}
 
-	rsx::problem_severity device::memory_load_severity() const
+	bool device::system_memory_critical() const
+	{
+		return g_system_pressure_level.load(std::memory_order_acquire) >= 2;
+	}
+
+	rsx::problem_severity device::memory_load_severity(u64 live_bytes) const
 	{
 		// A user budget of zero means "auto", which is the device's own
 		// recommendation; a non-zero budget caps it, so a title can be kept below
@@ -1104,7 +1154,11 @@ namespace mtl
 		const u64 recommended = m_device->recommendedMaxWorkingSetSize();
 		const u64 configured = static_cast<u64>(g_cfg.video.metal_memory_budget_mb.get()) * 0x100000;
 		const u64 budget = configured ? (recommended ? std::min(configured, recommended) : configured) : recommended;
-		const u64 allocated = m_device->currentAllocatedSize();
+		// The live spans when the caller has them: the driver total also
+		// counts idle heap reservations (which a trim just emptied but the
+		// 120-frame release has not taken yet) and the no-copy guest import,
+		// neither of which a trim can return, so the ratio would never fall.
+		const u64 allocated = live_bytes ? live_bytes : m_device->currentAllocatedSize();
 
 		if (!budget || !allocated)
 		{

@@ -498,6 +498,10 @@ namespace mtl
 			m_readback_pool_alive = false;
 		}
 
+		// Bytes the section storage currently holds, for the pressure
+		// handler's freed-fraction measurement.
+		u64 memory_in_use() const { return m_storage.memory_in_use(); }
+
 		// A cached read-back image of the requested shape, created on first use.
 		// The section's read-back runs on the RSX thread and the images are only
 		// named by copies on that queue, so reuse is ordered.
