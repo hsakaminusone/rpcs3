@@ -833,7 +833,7 @@ namespace mtl
 		// which publishes the shared device loss flag, then CPU teardown.
 		if (m_frame_resources)
 		{
-			m_frame_resources->recorder.mark_device_lost("queue recovery budget exhausted", 0, loss_source::gpu_feedback);
+			m_frame_resources->recorder.declare_device_lost("queue recovery budget exhausted");
 		}
 
 		release_cpu_state_on_loss();

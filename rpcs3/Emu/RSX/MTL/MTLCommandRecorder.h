@@ -210,6 +210,13 @@ namespace mtl
 			return m_lost && m_lost->load(std::memory_order_acquire);
 		}
 
+		// Latch device loss from the renderer (the queue-recovery budget in
+		// MTLGSRender, which owns the recovery policy but not the loss latch).
+		void declare_device_lost(const char* why)
+		{
+			mark_device_lost(why, 0, loss_source::gpu_feedback);
+		}
+
 		// ST-3: a GPU fault the queue can survive.  A hang kills one commit; an
 		// ignored queue fails every later commit in microseconds.  Neither is a
 		// lost device: the renderer recreates the queue and keeps playing.  The
