@@ -1032,10 +1032,28 @@ namespace mtl
 		// Evicted samplers whose last recording commit has completed can go now.
 		m_frame_resources->samplers.collect();
 
-		// A GPU fault that the queue can survive is recovered here, on the
-		// thread that owns the queue and the surface cache, before any new work is
-		// recorded against a queue the driver stopped accepting.
-		if (m_frame_resources->recorder.take_queue_fault() != command_recorder::queue_fault::none)
+		// A GPU fault that the queue can survive is handled here, on the
+		// thread that owns the queue and the surface cache, before any new work
+		// is recorded.  A single hang kills one commit but leaves the queue
+		// accepting work, so it is kept and the frame dropped; only the
+		// escalated fault, where the queue now ignores every commit, rebuilds
+		// the queue.
+		const command_recorder::queue_fault rsx_fault = m_frame_resources->recorder.take_queue_fault();
+
+		if (rsx_fault == command_recorder::queue_fault::hang)
+		{
+			rsx_log.error("Metal 4: keeping the RSX queue after a single hang; the frame is dropped");
+
+			// The dropped commit's writes are gone, and a surface it
+			// half-wrote would otherwise be read as complete.  Erasing the
+			// whole set makes each surface reload from guest memory, which
+			// is the content the title itself would observe.
+			m_frame_resources->cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
+			m_frame_resources->attachments.reset();
+			return;
+		}
+
+		if (rsx_fault == command_recorder::queue_fault::ignored)
 		{
 			recover_gpu_queue();
 
@@ -1045,9 +1063,18 @@ namespace mtl
 			}
 		}
 
-		if (m_present_resources && m_present_resources->recorder.take_queue_fault() != command_recorder::queue_fault::none)
+		if (m_present_resources)
 		{
-			recover_present_queue();
+			const command_recorder::queue_fault present_fault = m_present_resources->recorder.take_queue_fault();
+
+			if (present_fault == command_recorder::queue_fault::ignored)
+			{
+				recover_present_queue();
+			}
+			else if (present_fault == command_recorder::queue_fault::hang)
+			{
+				rsx_log.error("Metal 4: keeping the present queue after a single hang; that composition is dropped");
+			}
 		}
 
 		// The present side runs on its own queue, so the RSX queue must

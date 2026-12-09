@@ -2565,6 +2565,20 @@ TEST(MTLTimeline, FeedbackEpochMustBeCurrent)
 	EXPECT_FALSE(mtl::feedback_from_current_epoch(2, 1));
 }
 
+TEST(MTLTimeline, OnlyARepeatHangInsideTheWindowRebuildsTheQueue)
+{
+	// No previous hang, a hang outside the window, and a clock that did not
+	// advance all keep the queue; a second hang inside the window is the
+	// driver's escalation to ignoring submissions and rebuilds it.
+	constexpr u64 window_ns = 5'000'000'000ull;
+	constexpr u64 first_ns = 10'000'000'000ull;
+
+	EXPECT_FALSE(mtl::hang_is_a_repeat(0, first_ns, window_ns));
+	EXPECT_FALSE(mtl::hang_is_a_repeat(first_ns, first_ns + window_ns + 1, window_ns));
+	EXPECT_FALSE(mtl::hang_is_a_repeat(first_ns, first_ns, window_ns));
+	EXPECT_TRUE(mtl::hang_is_a_repeat(first_ns, first_ns + window_ns - 1, window_ns));
+}
+
 TEST(MTLTimeline, DependencyAlreadyReachedRunsInline)
 {
 	mtl::dependency_timeline timeline;

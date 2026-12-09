@@ -5298,7 +5298,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 					std::chrono::steady_clock::now().time_since_epoch()).count());
 				const u64 previous = m_last_hang_ns.exchange(now_ns, std::memory_order_acq_rel);
 				constexpr u64 repeat_window_ns = 5'000'000'000ull;
-				const bool repeated = previous && now_ns > previous && (now_ns - previous) < repeat_window_ns;
+				const bool repeated = hang_is_a_repeat(previous, now_ns, repeat_window_ns);
 
 				advance_completion(completion);
 				m_queue_fault.store(repeated ? queue_fault::ignored : queue_fault::hang, std::memory_order_release);

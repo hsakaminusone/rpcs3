@@ -217,11 +217,13 @@ namespace mtl
 			mark_device_lost(why, 0, loss_source::gpu_feedback);
 		}
 
-		// A GPU fault the queue can survive.  A hang kills one commit; an
-		// ignored queue fails every later commit in microseconds.  Neither is a
-		// lost device: the renderer recreates the queue and keeps playing.  The
-		// fault is raised from the feedback thread and consumed on the RSX thread,
-		// which owns the queue and the surface cache.
+		// A GPU fault the queue can survive.  A hang kills one commit and the
+		// queue accepts work again, so the renderer keeps it and drops the
+		// frame; a repeated hang arrives classified as ignored, because the
+		// queue now fails every later commit in microseconds and has to be
+		// recreated.  Neither is a lost device.  The fault is raised from the
+		// feedback thread and consumed on the RSX thread, which owns the queue
+		// and the surface cache.
 		enum class queue_fault : u8 { none, hang, ignored };
 
 		queue_fault take_queue_fault()

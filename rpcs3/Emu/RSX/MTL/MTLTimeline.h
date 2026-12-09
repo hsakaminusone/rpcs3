@@ -128,6 +128,16 @@ namespace mtl
 		u32 m_count = 0;
 	};
 
+	// Whether a hang repeats an earlier one closely enough that its queue
+	// must be treated as ignoring submissions.  A single hang kills one
+	// commit and the queue accepts work again, so it is kept and only the
+	// frame dropped; the driver stops accepting work only after repeated
+	// hangs, so a second hang inside the window rebuilds the queue instead.
+	inline bool hang_is_a_repeat(u64 previous_ns, u64 now_ns, u64 window_ns)
+	{
+		return previous_ns && now_ns > previous_ns && (now_ns - previous_ns) < window_ns;
+	}
+
 	// The CPU-visible dependency queue.  A dependency is a value, an optional
 	// callback to run once the GPU reaches it, and an optional deadline by which
 	// the commit that reaches the value must be in flight.  A dependency that is
