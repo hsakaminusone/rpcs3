@@ -1,5 +1,6 @@
 #include "MTLSamplerState.h"
 #include "MTLInstrumentation.h"
+#include "MTLResourceManager.h"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -439,6 +440,9 @@ namespace mtl
 		m_cache.clear();
 		m_order.clear();
 
+		// At shutdown the device has idled, so retired samplers can go too.
+		m_retired.release_all([](MTL::SamplerState* object) { object->release(); });
+
 		if (m_fallback)
 		{
 			m_fallback->release();
@@ -446,6 +450,19 @@ namespace mtl
 		}
 
 		m_device = nullptr;
+		m_resources = nullptr;
+	}
+
+	void sampler_cache::collect()
+	{
+		if (!m_resources)
+		{
+			return;
+		}
+
+		m_retired.collect(
+			[this](u64 value) { return m_resources->rsx_complete(value); },
+			[](MTL::SamplerState* object) { object->release(); });
 	}
 
 	MTL::SamplerState* sampler_cache::get(const sampler_state& state)
@@ -470,7 +487,22 @@ namespace mtl
 
 			if (victim_it != m_cache.end())
 			{
-				victim_it->second.object->release();
+				// A command buffer holds no strong reference to a sampler it
+				// binds, so the object must survive until every commit that can
+				// name it has signalled.  Retire it on the completion timeline
+				// instead of releasing it under a possibly in-flight command.
+				const u64 value = m_resources ? m_resources->open_commit_value() : 0;
+
+				if (value == 0)
+				{
+					// No commit is open, so nothing recorded can name this sampler.
+					victim_it->second.object->release();
+				}
+				else
+				{
+					m_retired.push(victim_it->second.object, value);
+				}
+
 				m_cache.erase(victim_it);
 			}
 

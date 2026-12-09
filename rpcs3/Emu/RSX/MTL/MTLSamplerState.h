@@ -10,6 +10,8 @@
 #include "Emu/RSX/Utils/color_utils.hpp"
 
 #include <cmath>
+#include <deque>
+#include <functional>
 #include <list>
 #include <unordered_map>
 
@@ -136,13 +138,64 @@ namespace mtl
 	// device's sampler count is finite (~2048), past which newSamplerState returns
 	// nil and the unit silently reads nothing.  The cache is now an LRU capped well
 	// below that, and a nil build falls back to a default sampler.
+	class resource_manager;
+
+	// Objects evicted from a cache whose users are GPU commands already
+	// recorded.  Commit values are monotone, so only the front needs checking:
+	// once it has completed, everything behind it has too.  Templated on the
+	// object type so the retire logic is testable without a Metal device.
+	template <typename Object>
+	class retire_queue
+	{
+	public:
+		void push(Object* object, u64 commit_value)
+		{
+			m_queue.push_back({ object, commit_value });
+		}
+
+		bool empty() const { return m_queue.empty(); }
+		usz size() const { return m_queue.size(); }
+
+		// Release every entry whose commit has completed.
+		void collect(const std::function<bool(u64)>& complete, const std::function<void(Object*)>& release)
+		{
+			while (!m_queue.empty() && complete(m_queue.front().commit_value))
+			{
+				release(m_queue.front().object);
+				m_queue.pop_front();
+			}
+		}
+
+		void release_all(const std::function<void(Object*)>& release)
+		{
+			for (const auto& entry : m_queue)
+			{
+				release(entry.object);
+			}
+
+			m_queue.clear();
+		}
+
+	private:
+		struct entry
+		{
+			Object* object = nullptr;
+			u64 commit_value = 0; // the RSX commit that was recording when it was evicted
+		};
+
+		std::deque<entry> m_queue;
+	};
+
 	class sampler_cache
 	{
 	public:
-		void init(MTL::Device* device) { m_device = device; }
+		void init(MTL::Device* device, resource_manager* resources) { m_device = device; m_resources = resources; }
 		void shutdown();
 
 		MTL::SamplerState* get(const sampler_state& state);
+
+		// Free evicted samplers whose last possible use has completed on the GPU.
+		void collect();
 
 	private:
 		static constexpr usz max_samplers = 1024;
@@ -159,6 +212,8 @@ namespace mtl
 		};
 
 		MTL::Device* m_device = nullptr;
+		resource_manager* m_resources = nullptr;
+		retire_queue<MTL::SamplerState> m_retired;
 		MTL::SamplerState* m_fallback = nullptr;
 		bool m_failure_logged = false;
 		std::list<sampler_state> m_order;

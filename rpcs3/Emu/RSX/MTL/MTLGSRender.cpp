@@ -469,7 +469,7 @@ namespace mtl
 		m_frame_resources->blit.init(*m_device, m_frame_resources->resources);
 		m_frame_resources->constants.init(m_frame_resources->resources, frame_slot_count);
 		m_frame_resources->depth_cache.init(m_device->dev());
-		m_frame_resources->samplers.init(m_device->dev());
+		m_frame_resources->samplers.init(m_device->dev(), &m_frame_resources->resources);
 
 		// C30: the device reports how many compilations it can run at once.  The
 		// user's Shader Compiler Threads setting overrides it when non-zero, which
@@ -997,6 +997,9 @@ namespace mtl
 		{
 			m_present_resources->recorder.drain_feedback();
 		}
+
+		// Evicted samplers whose last recording commit has completed can go now.
+		m_frame_resources->samplers.collect();
 
 		// ST-3: a GPU fault that the queue can survive is recovered here, on the
 		// thread that owns the queue and the surface cache, before any new work is

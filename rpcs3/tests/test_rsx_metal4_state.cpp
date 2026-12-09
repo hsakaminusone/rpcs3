@@ -1682,6 +1682,51 @@ TEST(MTLSamplerMapping, LatchHashTracksEveryField)
 	}
 }
 
+TEST(MTLSamplerRetire, EvictionDuringOpenCommitDefersRelease)
+{
+	// A sampler evicted while a commit is recording may still be named by that
+	// commit, and a Metal 4 command buffer holds no strong reference to it.
+	// The retire queue releases it only once its commit has completed; commit
+	// values are monotone, so completion is decided from the front.
+	mtl::retire_queue<int> queue;
+	int a = 1, b = 2, c = 3;
+	queue.push(&a, 7);
+	queue.push(&b, 9);
+	queue.push(&c, 8);
+
+	std::vector<int> released;
+	const auto release = [&released](int* object) { released.push_back(*object); };
+
+	// Nothing completes at value 7 yet: no releases.
+	queue.collect([](u64 value) { return value <= 6; }, release);
+	EXPECT_TRUE(released.empty());
+	EXPECT_EQ(queue.size(), 3u);
+
+	// The commit recording at eviction time completes: the front goes, and
+	// only the front (the next entry's commit 9 is still in flight).
+	queue.collect([](u64 value) { return value <= 7; }, release);
+	EXPECT_EQ(released, std::vector<int>{1});
+	EXPECT_EQ(queue.size(), 2u);
+
+	queue.collect([](u64 value) { return value <= 9; }, release);
+	EXPECT_EQ(released, std::vector<int>({1, 2, 3}));
+	EXPECT_TRUE(queue.empty());
+}
+
+TEST(MTLSamplerRetire, ReleaseAllFreesEverything)
+{
+	mtl::retire_queue<int> queue;
+	int a = 1, b = 2;
+	queue.push(&a, 5);
+	queue.push(&b, 6);
+
+	std::vector<int> released;
+	queue.release_all([&released](int* object) { released.push_back(*object); });
+
+	EXPECT_EQ(released, std::vector<int>({1, 2}));
+	EXPECT_TRUE(queue.empty());
+}
+
 // =============================================================================
 // 14. The depth-stencil latch, its equality and its hash
 //      (MTLDepthStencil.cpp:15-259; LLD-depth-rop §3.1)
