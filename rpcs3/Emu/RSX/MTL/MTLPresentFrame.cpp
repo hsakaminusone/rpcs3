@@ -1630,7 +1630,7 @@ namespace mtl
 				m_stats_log_deadline = now + std::chrono::seconds(1);
 				mtl::stats& counters = mtl::stats::get();
 				rsx_log.notice("Metal 4 stats: renders %llu, computes %llu, commits %llu, waits %llu (%llu us), restarts %llu, "
-							   "ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B, readback %llu B, "
+							   "ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B (tex %llu surf %llu clear %llu conv %llu), readback %llu B, "
 							   "pressure %llu evictions %llu, freed surfaces %llu, allocated %llu B, "
 							   "pool waits %llu, readback commits %llu, hint commits %llu, "
 							   "deferred faults %llu, readbacks %llu, unknown formats %llu/%llu",
@@ -1646,6 +1646,10 @@ namespace mtl
 					static_cast<unsigned long long>(counters.interpreter_refusals.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.latched_failures.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.upload_bytes.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.upload_tag_bytes[0].load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.upload_tag_bytes[1].load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.upload_tag_bytes[2].load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(counters.upload_tag_bytes[3].load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.readback_bytes.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.memory_pressure_events.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.section_evictions.load(std::memory_order_relaxed)),

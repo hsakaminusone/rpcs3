@@ -254,7 +254,7 @@ namespace mtl
 
 		// One block from the slot's upload ring, not a fresh buffer per
 		// upload.  The block lives until the slot is recycled.
-		const command_recorder::upload_allocation staging = cmd.alloc_upload(total_size);
+		const command_recorder::upload_allocation staging = cmd.alloc_upload(total_size, 16, command_recorder::upload_tag::texture);
 		if (!staging.data)
 		{
 			// A failed allocation skips the upload rather than faulting: the
@@ -539,7 +539,7 @@ namespace mtl
 				const u32 plane_pitch = layout.width_in_texel * 4;
 				const u32 plane_rows = layout.height_in_texel * layout.depth;
 				const command_recorder::upload_allocation plane =
-					cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows);
+					cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows, 16, command_recorder::upload_tag::texture);
 				if (!plane.data)
 				{
 					// A failed allocation skips the remaining uploads rather than
@@ -564,7 +564,7 @@ namespace mtl
 				// without that the uploaded texture keeps whatever its
 				// allocation held, which a later blit or read-back would expose.
 				const command_recorder::upload_allocation stencil =
-					want_stencil ? cmd.alloc_upload(static_cast<u64>(stencil_pitch) * plane_rows)
+					want_stencil ? cmd.alloc_upload(static_cast<u64>(stencil_pitch) * plane_rows, 16, command_recorder::upload_tag::texture)
 						: command_recorder::upload_allocation{};
 
 				if (want_stencil && !stencil.data)
@@ -693,7 +693,7 @@ namespace mtl
 			// block comes from the slot's upload ring. A zero clear is a
 			// GPU fill, so the common case does not memset the ring on the CPU;
 			// only a non-zero poison pattern still needs the word loop.
-			const command_recorder::upload_allocation staging = cmd.alloc_upload(size, 4);
+			const command_recorder::upload_allocation staging = cmd.alloc_upload(size, 4, command_recorder::upload_tag::clear);
 			if (!staging.data)
 			{
 				return;

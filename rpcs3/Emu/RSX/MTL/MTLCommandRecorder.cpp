@@ -4288,7 +4288,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		return encoder;
 	}
 
-	command_recorder::upload_allocation command_recorder::alloc_upload(u64 size, u64 alignment)
+	command_recorder::upload_allocation command_recorder::alloc_upload(u64 size, u64 alignment, upload_tag tag)
 	{
 		upload_allocation result{};
 
@@ -4362,6 +4362,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			slot.spill_offset = spill_offset + needed;
 			slot.frame_upload_bytes += needed;
+			stats::get().upload_tag_bytes[static_cast<usz>(tag)].fetch_add(needed, std::memory_order_relaxed);
 			spilled.buffer = slot.spill_buffer;
 			spilled.offset = spill_offset;
 			spilled.data = static_cast<u8*>(slot.spill_buffer->contents()) + spill_offset;
@@ -4419,6 +4420,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		slot.upload_offset = offset + size;
 		slot.frame_upload_bytes += size;
+		stats::get().upload_tag_bytes[static_cast<usz>(tag)].fetch_add(size, std::memory_order_relaxed);
 		result.buffer = slot.upload_buffer;
 		result.offset = offset;
 		result.data = data;

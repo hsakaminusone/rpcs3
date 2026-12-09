@@ -995,7 +995,7 @@ namespace mtl
 		{
 			const u32 plane_pitch = target_w * 4;
 			const command_recorder::upload_allocation staging =
-				cmd.alloc_upload(static_cast<u64>(plane_pitch) * target_h, 4);
+				cmd.alloc_upload(static_cast<u64>(plane_pitch) * target_h, 4, command_recorder::upload_tag::surface);
 			if (!staging.data)
 			{
 				rsx_log.error("Metal 4: the depth background staging buffer could not be created");
@@ -1026,7 +1026,7 @@ namespace mtl
 				// hazards, so the depth copy is ordered before the stencil copy.
 				const u32 stencil_pitch = target_w;
 				const command_recorder::upload_allocation stencil_staging =
-					cmd.alloc_upload(static_cast<u64>(stencil_pitch) * target_h, 4);
+					cmd.alloc_upload(static_cast<u64>(stencil_pitch) * target_h, 4, command_recorder::upload_tag::surface);
 				if (!stencil_staging.data)
 				{
 					rsx_log.error("Metal 4: the stencil background staging buffer could not be created");
@@ -1065,7 +1065,7 @@ namespace mtl
 			// buffer, then fill the image from it.
 			const u32 plane_pitch = target_w * 2;
 			const command_recorder::upload_allocation staging =
-				cmd.alloc_upload(static_cast<u64>(plane_pitch) * target_h, 4);
+				cmd.alloc_upload(static_cast<u64>(plane_pitch) * target_h, 4, command_recorder::upload_tag::surface);
 
 			if (!staging.data)
 			{
@@ -1102,7 +1102,7 @@ namespace mtl
 				// to back.  A GPU swap in the staging buffer avoids dispatching on
 				// guest memory, and avoids touching the window from the CPU.
 				const u64 staging_size = static_cast<u64>(rsx_pitch) * target_h;
-				const command_recorder::upload_allocation staging = cmd.alloc_upload(staging_size, 4);
+				const command_recorder::upload_allocation staging = cmd.alloc_upload(staging_size, 4, command_recorder::upload_tag::surface);
 
 				if (!staging.data)
 				{

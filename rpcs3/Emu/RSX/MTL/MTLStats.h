@@ -4,6 +4,7 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+#include <array>
 #include <atomic>
 
 namespace mtl
@@ -47,6 +48,9 @@ namespace mtl
 		std::atomic<u64> interpreter_refusals{0};
 		std::atomic<u64> latched_failures{0};
 		std::atomic<u64> upload_bytes{0};
+		// Upload-ring bytes by allocation tag ([texture, surface, clear,
+		// convert]).  The split is what attributes a heavy frame.
+		std::array<std::atomic<u64>, 4> upload_tag_bytes{};
 		std::atomic<u64> readback_bytes{0};
 		// The per-draw CPU work a release build can count without the
 		// diagnostics: ring fills, encoder-state applications and argument-table
@@ -85,6 +89,11 @@ namespace mtl
 					 &pool_waits, &readback_commits, &hint_commits, &deferred_faults, &readbacks})
 			{
 				counter->store(0, std::memory_order_relaxed);
+			}
+
+			for (auto& counter : upload_tag_bytes)
+			{
+				counter.store(0, std::memory_order_relaxed);
 			}
 		}
 	};

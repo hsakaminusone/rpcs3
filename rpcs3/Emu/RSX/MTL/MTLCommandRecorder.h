@@ -390,7 +390,19 @@ namespace mtl
 			u64 offset = 0;
 			void* data = nullptr;
 		};
-		upload_allocation alloc_upload(u64 size, u64 alignment = 16);
+
+		// What an upload-ring allocation is for.  The per-tag byte counters
+		// turn the upload attribution from inference into measurement: a
+		// frame that moves 190 MB shows which of the four streams carried it.
+		enum class upload_tag : u8
+		{
+			texture,   // guest texture uploads and their depth planes
+			surface,   // surface background reloads (load_background)
+			clear,     // clear_texture staging fills
+			convert,   // typeless/depth/index conversion working buffers
+			count
+		};
+		upload_allocation alloc_upload(u64 size, u64 alignment = 16, upload_tag tag = upload_tag::convert);
 
 		// The compute encoder that is already open, or null.  A caller that
 		// only wants to emit a producer barrier uses this instead of open_compute(),
