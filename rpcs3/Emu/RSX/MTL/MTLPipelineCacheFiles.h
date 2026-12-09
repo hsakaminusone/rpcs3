@@ -1,5 +1,7 @@
 #pragma once
 
+#include "MTLAvailability.h"
+
 #ifdef RSX_ENABLE_METAL4
 
 #include "util/types.hpp"
