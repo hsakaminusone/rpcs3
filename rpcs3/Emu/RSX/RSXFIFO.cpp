@@ -149,11 +149,16 @@ namespace rsx
 				}
 
 				// C-35: `put` can sit behind the cache base after the ring wraps.
-				// The unsigned subtraction would then wrap to nearly 4 GiB and the
-				// min() would clamp it to the whole cache, reading past the data the
-				// guest has actually published.  Treat that as an empty span; the
-				// trim below only runs when put is inside the cached range.
-				const u32 span = put >= m_cache_addr ? (put | 0x7f) - m_cache_addr : 0;
+				// The guest publishes the jump that closes the previous lap at
+				// `put`, so the bytes between the base and that jump are still
+				// valid even though the live PUT has moved to the next lap: the
+				// subtraction would wrap to nearly 4 GiB and read far past them.
+				// A wrapped PUT therefore bounds the span by the line the puller
+				// is about to read, and the command scan below trims it again at
+				// the jump; the next lap is reached through that jump.
+				const u32 span = put >= m_cache_addr
+					? (put | 0x7f) - m_cache_addr
+					: (addr | 0x7f) - m_cache_addr;
 				m_cache_size = std::min<u32>(span, u32{sizeof(m_cache)} - 1) + 1;
 
 				if (0x100000 - (m_cache_addr & 0xfffff) < m_cache_size)
