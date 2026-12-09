@@ -1915,6 +1915,27 @@ def cmd_verify(root: Path, build_cmd: str | None) -> int:
                 print(f"development cache flavour survives: {rel}:{idx}: {line.strip()[:120]}")
                 bad = 1
 
+    # Line endings: a file that is CRLF at HEAD must stay CRLF in the scrubbed
+    # tree.  The write path preserves endings per file; this gate proves it on
+    # the real tree, so a whole-file LF rewrite cannot slip into a release cut
+    # (which would make every later upstream merge conflict on every line).
+    changed = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-only", "-z", "HEAD"],
+        capture_output=True)
+    if changed.returncode == 0:
+        for rel in changed.stdout.decode("utf-8", "surrogateescape").split("\0"):
+            if not rel:
+                continue
+            p = root / rel
+            if not p.is_file():
+                continue
+            head_blob = subprocess.run(
+                ["git", "-C", str(root), "show", f"HEAD:{rel}"], capture_output=True)
+            if head_blob.returncode == 0 and b"\r\n" in head_blob.stdout and \
+                    b"\r\n" not in p.read_bytes():
+                print(f"line endings rewritten (CRLF at HEAD, LF now): {rel}")
+                bad = 1
+
     # RE-6: the preset has to resolve the diagnostic macros to zero.  The
     # umbrella header is deleted, so what remains is the option itself.
     cmake = (root / "CMakeLists.txt")
@@ -2140,6 +2161,21 @@ int b;
         "{}",
     )
 
+    # CRLF files keep CRLF through a read/modify/write round trip: upstream
+    # stores several shared files with CRLF endings, and rewriting them as LF
+    # turns every later merge and PR into whole-file churn.
+    with tempfile.TemporaryDirectory() as td:
+        fixture = Path(td) / "crlf.cpp"
+        fixture.write_bytes(b"int a;\r\nint b;\r\n")
+        text, crlf = read_text(fixture)
+        check("crlf detected", str(crlf), "True")
+        write_text(fixture, text.replace("int b;", "int c;"), crlf)
+        check("crlf preserved", repr(fixture.read_bytes()), repr(b"int a;\r\nint c;\r\n"))
+
+        fixture.write_bytes(b"int a;\nint b;\n")
+        text, crlf = read_text(fixture)
+        write_text(fixture, text.replace("int b;", "int c;"), crlf)
+        check("lf preserved", repr(fixture.read_bytes()), repr(b"int a;\nint c;\n"))
 
     if failures:
         print(f"{failures} self-test failure(s)")
