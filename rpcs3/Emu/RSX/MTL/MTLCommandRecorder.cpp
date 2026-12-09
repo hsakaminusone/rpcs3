@@ -102,6 +102,25 @@ namespace mtl
 		return top == MTL4::CommandQueueErrorTimeout ? gpu_fault::hang : gpu_fault::other;
 	}
 
+	// How much a dropped fault matters, for keeping the worst one when the
+	// feedback ring overflows.  The enum order is not a severity order:
+	// "other" is the least informative fault, not the worst.
+	static u32 gpu_fault_severity(gpu_fault fault)
+	{
+		switch (fault)
+		{
+		case gpu_fault::none: return 0;
+		case gpu_fault::other: return 1;
+		case gpu_fault::hang: return 2;
+		case gpu_fault::ignored: return 3;
+		case gpu_fault::oom: return 4;
+		case gpu_fault::access_revoked: return 5;
+		case gpu_fault::removed: return 6;
+		}
+
+		return 0;
+	}
+
 #if MTL_DIAGNOSTICS
 	// TODO(excise): level 1; the wall clock the commit feedback is measured against.
 	// The level-1 feedback gauges need it, so it sits under the wider switch.
@@ -2716,6 +2735,22 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				release_slot(slot);
 			}
 
+			// Objects a replaced queue may still have named, retired by
+			// adopt_queue; the recorder is drained, so they can finally go.
+			for (MTL::Buffer* buffer : m_graveyard_buffers)
+			{
+				buffer->release();
+			}
+
+			m_graveyard_buffers.clear();
+
+			for (NS::Object* object : m_graveyard_retained)
+			{
+				object->release();
+			}
+
+			m_graveyard_retained.clear();
+
 			// The staging buffer is read by the GPU, so it goes with the slots.
 			if (m_label_staging)
 			{
@@ -3035,6 +3070,34 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
+		// The slots are about to be reset for the new queue, but the old one
+		// may still be running their last commits: resetting the upload
+		// offsets would hand the GPU's buffers back for reuse underneath it.
+		// Wait, bounded, for the last committed value first.  A lost device
+		// (a removed or revoked queue latches the loss, and recovery is never
+		// entered for one) cannot signal, so the wait is skipped then.
+		bool old_work_done = true;
+
+		if (m_completion_event && !device_lost())
+		{
+			const u64 last = last_committed_value();
+
+			if (last)
+			{
+				const wait_backend backend
+				{
+					[this] { return static_cast<u64>(m_completion_event->signaledValue()); },
+					[this](u64 target, u64 timeout_ms) { m_completion_event->waitUntilSignaledValue(target, timeout_ms); },
+					[this] { return device_lost(); },
+					[] { return Emu.IsStopped(); },
+					[] { return std::chrono::steady_clock::now(); },
+					{},
+				};
+
+				old_work_done = wait_for_value(backend, last, 2) == wait_status::signaled;
+			}
+		}
+
 		m_queue = queue;
 
 		// Late feedback from the old queue now reads as a previous epoch.
@@ -3062,8 +3125,37 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		for (frame_slot& slot : m_slots)
 		{
+			if (!old_work_done)
+			{
+				// The old queue never confirmed it stopped reading this slot.
+				// Leak its transient objects to the graveyard (freed at
+				// shutdown) rather than freeing memory the GPU may touch;
+				// clearing the lists keeps a later recycle from releasing
+				// them a second time.  spill_total deliberately stays: the
+				// chunks are still held, so this slot's spill cap must keep
+				// counting them until the slot recycles.
+				m_graveyard_buffers.insert(m_graveyard_buffers.end(),
+					slot.transient_uploads.begin(), slot.transient_uploads.end());
+				slot.transient_uploads.clear();
+
+				if (slot.spill_buffer)
+				{
+					m_graveyard_buffers.push_back(slot.spill_buffer);
+					slot.spill_buffer = nullptr;
+					slot.spill_capacity = 0;
+					slot.spill_offset = 0;
+				}
+
+				m_graveyard_retained.insert(m_graveyard_retained.end(),
+					slot.retained_pipelines.begin(), slot.retained_pipelines.end());
+				slot.retained_pipelines.clear();
+				slot.last_retained = nullptr;
+
+				rsx_log.warning("Metal 4: %s queue replaced before its last commit signalled; "
+					"slot transients retired to the graveyard until shutdown", m_debug_name);
+			}
+
 			// The failed commit never ran and every older one is on the dead queue.
-			// Nothing in flight can still be referencing the slot's rings.
 			slot.completion_value = 0;
 			slot.buffer_index = 0;
 			slot.upload_offset = 0;
@@ -4797,10 +4889,35 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		if (next == m_feedback_tail.load(std::memory_order_acquire))
 		{
-			// The RSX thread has not drained a whole ring.  A dropped record costs a
-			// diagnostic line, not a result, and the frame ring is already stopped;
-			// one line says why the witness is incomplete.
+			// The RSX thread has not drained a whole ring.  A dropped success
+			// record costs only a diagnostic line, but a dropped fault record
+			// can be the one that advances completion and ends a wait: losing
+			// it silently would strand that waiter until the long timeout.
+			// Remember the most severe dropped fault; drain_feedback
+			// classifies it as if its record had arrived.
 			rsx_log.error("Metal 4: %s recorder feedback ring overflowed; one commit feedback was dropped", m_debug_name);
+
+			if (NS::Error* const error = feedback->error())
+			{
+				std::string detail;
+				const gpu_fault fault = classify_gpu_fault(error, detail);
+
+				if (fault != gpu_fault::none)
+				{
+					const u32 worst = m_worst_error.load(std::memory_order_acquire);
+
+					if (gpu_fault_severity(fault) > gpu_fault_severity(static_cast<gpu_fault>(worst)))
+					{
+						m_worst_index.store(index, std::memory_order_relaxed);
+						m_worst_epoch.store(epoch, std::memory_order_relaxed);
+						m_worst_completion.store(completion, std::memory_order_relaxed);
+						m_worst_code.store(error->code(), std::memory_order_relaxed);
+						m_worst_error.store(static_cast<u32>(fault), std::memory_order_release);
+					}
+				}
+			}
+
+			m_feedback_overflow.store(true, std::memory_order_release);
 			return;
 		}
 
@@ -4858,6 +4975,31 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			tail = (tail + 1) % feedback_record_count;
 			m_feedback_tail.store(tail, std::memory_order_release);
 			head = m_feedback_head.load(std::memory_order_acquire);
+		}
+
+		// Faults dropped while the ring was full never got a record.  Classify
+		// the worst of them now, under the epoch it was submitted in, so the
+		// usual stale-epoch guard still applies and a waiter on its commit is
+		// released instead of waiting out the long timeout.
+		if (m_feedback_overflow.exchange(false, std::memory_order_acq_rel))
+		{
+			const u32 worst = m_worst_error.exchange(0, std::memory_order_acq_rel);
+
+			if (worst != static_cast<u32>(gpu_fault::none))
+			{
+				feedback_record dropped{};
+				dropped.index = m_worst_index.load(std::memory_order_relaxed);
+				dropped.epoch = m_worst_epoch.load(std::memory_order_relaxed);
+				dropped.fault = worst;
+				dropped.value = m_worst_completion.load(std::memory_order_relaxed);
+				dropped.code = m_worst_code.load(std::memory_order_relaxed);
+				dropped.what = "dropped-feedback";
+				std::snprintf(dropped.message, sizeof(dropped.message), "%s",
+					"feedback ring overflowed and this fault record was dropped; classified from the worst dropped error");
+
+				rsx_log.error("Metal 4: %s recorder classifying the worst fault dropped by a feedback ring overflow", m_debug_name);
+				process_feedback(dropped);
+			}
 		}
 	}
 

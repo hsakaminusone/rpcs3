@@ -116,6 +116,13 @@ namespace mtl
 		// committed at encode time, so the map waits for this copy alone rather
 		// than for every draw the open buffer holds after it.
 		u64 m_readback_value = 0;
+		// The queue epoch the copy was recorded in.  A queue recovery advances
+		// the completion event past the dropped commit, so the value alone
+		// cannot tell a finished copy from a discarded one; an epoch mismatch
+		// at flush time means the copy never ran.
+		u32 m_readback_epoch = 0;
+		// One stale-read-back line per recorded copy.
+		bool m_readback_stale_logged = false;
 		// PF-1: the copy is in the open buffer and no commit has happened since it
 		// was recorded.  A speculative read-back that no map follows never commits.
 		bool m_readback_committed = false;
@@ -326,6 +333,8 @@ namespace mtl
 			{
 				m_readback_cmd = nullptr;
 				m_readback_value = 0;
+				m_readback_epoch = 0;
+				m_readback_stale_logged = false;
 				m_readback_committed = false;
 				m_readback_encode = readback_encode::none;
 				m_readback_plane.reset();

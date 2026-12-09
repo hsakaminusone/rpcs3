@@ -1282,6 +1282,8 @@ namespace mtl
 		// split the frame; `ensure_readback_committed` commits at the map.
 		m_readback_cmd = &cmd;
 		m_readback_value = cmd.open_commit_value();
+		m_readback_epoch = cmd.queue_epoch();
+		m_readback_stale_logged = false;
 		m_readback_committed = false;
 	}
 
@@ -1313,31 +1315,55 @@ namespace mtl
 	{
 		if (m_readback_cmd)
 		{
+			// A queue recovery since the copy was recorded discarded it, and
+			// advanced the completion event past its value to release its
+			// waiters: waiting would report success over a staging plane the
+			// GPU never wrote.  The epoch check is what tells the two apart.
+			const bool stale = m_readback_cmd->queue_epoch() != m_readback_epoch ||
+				m_readback_cmd->device_lost();
+
 			// PF-1: a speculative copy was recorded but never committed; commit it
 			// now, then wait for the copy and the work before it, never the draws
 			// encoded after it.  A value that a later commit already passes is a
 			// read of the event and costs nothing.
-			ensure_readback_committed();
+			if (!stale)
+			{
+				ensure_readback_committed();
+			}
 
-			if (!m_readback_cmd->await_readback_value(m_readback_value, "readback"))
+			if (stale || !m_readback_cmd->await_readback_value(m_readback_value, "readback"))
 			{
 				// C-6: a timeout or a lost device leaves the staging plane
 				// undefined.  Applying the CPU transform or handing the bytes to
 				// the guest would publish stale memory, so drop the transaction
 				// and report the failure to the caller.
-				rsx_log.error("Metal 4: read-back for 0x%x timed out; guest memory left unchanged",
-					get_section_base());
+				if (stale)
+				{
+					if (!m_readback_stale_logged)
+					{
+						m_readback_stale_logged = true;
+						rsx_log.error("Metal 4: read-back for 0x%x was recorded on a replaced queue epoch %u (current %u); guest memory left unchanged",
+							get_section_base(), m_readback_epoch, m_readback_cmd->queue_epoch());
+					}
+				}
+				else
+				{
+					rsx_log.error("Metal 4: read-back for 0x%x timed out; guest memory left unchanged",
+						get_section_base());
+				}
 				// The deferred CPU transform must not run against a plane the GPU
 				// never filled.
 				m_readback_encode = readback_encode::none;
 				m_readback_cmd = nullptr;
 				m_readback_value = 0;
+				m_readback_epoch = 0;
 				m_readback_committed = false;
 				return false;
 			}
 
 			m_readback_cmd = nullptr;
 			m_readback_value = 0;
+			m_readback_epoch = 0;
 			m_readback_committed = false;
 		}
 

@@ -274,6 +274,11 @@ namespace mtl
 		MTL::SharedEvent* completion_event() const { return m_completion_event; }
 		u64 last_committed_value() const { return m_completion_sequence; }
 
+		// The epoch of the queue the open buffer is recording against.
+		// Bumped when adopt_queue replaces the queue, so work recorded
+		// before a recovery can be told apart from work recorded after it.
+		u32 queue_epoch() const { return m_queue_epoch; }
+
 		// Queue a wait for `event` to reach `value` before this queue's later
 		// commits execute.  The present side calls it at the start of a composition;
 		// a no-op event or value means there is nothing to order against.
@@ -1029,6 +1034,25 @@ namespace mtl
 		// Bumped by adopt_queue, so feedback from commits on the previous
 		// queue reads as stale instead of retriggering recovery.
 		u32 m_queue_epoch = 0;
+
+		// A record dropped because the ring was full is not lost silently:
+		// the flag and the most severe dropped fault (a gpu_fault value) let
+		// drain_feedback classify it as if its record had arrived, so a
+		// dropped fault cannot strand a waiter until the long timeout.  The
+		// remaining fields describe that worst dropped commit.
+		std::atomic<bool> m_feedback_overflow{false};
+		std::atomic<u32> m_worst_error{0};
+		std::atomic<u32> m_worst_index{0};
+		std::atomic<u32> m_worst_epoch{0};
+		std::atomic<u64> m_worst_completion{0};
+		std::atomic<s64> m_worst_code{0};
+
+		// Slot objects whose last wait on the replaced queue timed out: the
+		// old queue may still touch them, so they are not released on the
+		// timeline.  adopt_queue moves them here instead of freeing them,
+		// and shutdown releases them once the recorder has drained.
+		std::vector<MTL::Buffer*> m_graveyard_buffers;
+		std::vector<NS::Object*> m_graveyard_retained;
 
 		void post_feedback(u32 index, MTL4::CommitFeedback* feedback, const char* what, u64 completion, u32 epoch);
 		void process_feedback(const feedback_record& record);
