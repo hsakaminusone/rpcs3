@@ -1892,12 +1892,16 @@ u32 diagnostic_sampled_count = 0;
 		// the frame or two the link takes, exactly as plain async does.
 		const bool compile_async = shadermode != shader_mode::recompiler;
 
-		// Metal has no depth-bounds or sample-mask pipeline field, so the fragment
-		// stage emulates them.  Both cost hidden-surface removal, so the draw's
-		// program key carries a bit for each only when this draw needs it (N4).
-		// The copy is the cache key; the shared guest program is left untouched.
+		// Metal has no depth-bounds pipeline field before GPU family Apple10, so
+		// the fragment stage emulates the test there; from Apple10 the encoder has
+		// the native setter and the emulation (and its depth mirror) is skipped
+		// (PF-5/K-9).  The sample mask has no native form at all and is always
+		// emulated.  Both cost hidden-surface removal, so the draw's program key
+		// carries a bit for each only when this draw needs it (N4).  The copy is
+		// the cache key; the shared guest program is left untouched.
 		RSXFragmentProgram fragment_key = m_ctx->program.fragment_program;
-		if (m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled && frame.attachments.has_depth())
+		if (!m_device->f().native_depth_bounds &&
+			m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled && frame.attachments.has_depth())
 		{
 			// M-12: the emulated test reads the *stored* depth from the depth mirror,
 			// so the draw needs a depth attachment to mirror.  With none the hardware
@@ -2436,7 +2440,8 @@ u32 diagnostic_sampled_count = 0;
 		// next pass in that case.
 		frame.depth_input = {};
 		if (((m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE) ||
-			m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled) && frame.attachments.has_depth())
+			(m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled && !m_device->f().native_depth_bounds)) &&
+			frame.attachments.has_depth())
 		{
 			mtl::surface* depth_surface = frame.attachments.depth();
 			const u32 current_pass = frame.recorder.pass_serial();
