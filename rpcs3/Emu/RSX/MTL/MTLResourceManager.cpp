@@ -1136,15 +1136,6 @@ namespace mtl
 		// and DontCare store may use it.
 		descriptor->setStorageMode(MTL::StorageModeMemoryless);
 
-		const u64 bytes = m_device->heapTextureSizeAndAlign(descriptor).size;
-
-		if (m_owner_device && !m_owner_device->can_allocate(bytes))
-		{
-			rsx_log.warning("Metal 4: transient texture of %llu bytes refused, past 95%% of the working set", bytes);
-			m_allocation_refused.store(true, std::memory_order_release);
-			return nullptr;
-		}
-
 		MTL::Texture* texture = m_device->newTexture(descriptor);
 		if (!texture)
 		{
