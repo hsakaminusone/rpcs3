@@ -107,29 +107,38 @@ namespace mtl::draw
 	struct tile_input
 	{
 		bool interpreter = false;
-		bool single_draw = false;
 		u32 width = 0;
 		u32 height = 0;
+		// The most steps one fragment of this program can issue.  A
+		// flow-control program is charged the interpreter's whole step bound;
+		// a straight-line program its instruction count.  The default is the
+		// bound itself, which reproduces the fixed pixel budget this replaces.
+		u32 cost_per_fragment = 4096;
 	};
 
 	// Only the interpreter is tiled.  A compiled fragment program is bounded by
-	// its own instruction count, and the draw whose clause is already issued per
-	// range is not one long submission.
+	// its own instruction count, so the tiling is driven by the interpreted
+	// program's cost, not by which clauses a draw arrived in: a subrange draw
+	// can cover the whole target just as a single draw can.
 	inline tile_plan plan_tiles(const tile_input& in)
 	{
 		tile_plan out;
 
-		if (!in.interpreter || !in.single_draw)
+		if (!in.interpreter)
 		{
 			return out;
 		}
 
-		// Aim each tile at roughly half a million fragments.  The interpreter
-		// walks a switch per fragment with no scheduling, so a full target at a
-		// raised scale can run long enough to trip the driver's per-draw
-		// execution bound; a smaller budget keeps every tile well clear of it
-		// while the extra vertex work stays negligible for the geometry involved.
-		constexpr u64 tile_pixels = 1u << 19;
+		// Bound each tile by executed fragment steps rather than pixels: the
+		// interpreter walks a switch per fragment with no scheduling, so a
+		// submission's cost is its fragment count times the program's
+		// per-fragment step cost.  The budget below is calibrated so a
+		// worst-case program (cost 4096) keeps the half-million-fragment
+		// tiles this plan used before, while a cheap program tiles less and
+		// an expensive one more, on any GPU.
+		constexpr u64 budget_steps = u64{ 1 } << 31;
+		const u64 cost = std::max<u64>(in.cost_per_fragment, 1);
+		const u64 tile_pixels = std::max<u64>(budget_steps / cost, 1);
 		const u64 area = static_cast<u64>(in.width) * in.height;
 
 		if (area <= tile_pixels)

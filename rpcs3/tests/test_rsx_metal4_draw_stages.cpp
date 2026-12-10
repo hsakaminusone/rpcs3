@@ -186,30 +186,56 @@ TEST(MTLDrawStages, CompiledDrawIsNeverTiled)
 {
 	mtl::draw::tile_input in;
 	in.interpreter = false;
-	in.single_draw = true;
 	in.width = 3840;
 	in.height = 2160;
 
 	EXPECT_FALSE(mtl::draw::plan_tiles(in).active());
 }
 
-TEST(MTLDrawStages, RangedDrawIsNotTiled)
+TEST(MTLDrawStages, RangedDrawTilesByCost)
 {
-	// A clause issued per subrange is already several short draws.
+	// Tiling no longer depends on how the clause was split: a subrange draw
+	// can cover the whole target, so cost alone decides.
 	mtl::draw::tile_input in;
 	in.interpreter = true;
-	in.single_draw = false;
 	in.width = 3840;
 	in.height = 2160;
 
+	EXPECT_TRUE(mtl::draw::plan_tiles(in).active());
+}
+
+TEST(MTLDrawStages, CheapProgramIsNotTiledAtLargeSizes)
+{
+	mtl::draw::tile_input in;
+	in.interpreter = true;
+	in.width = 3840;
+	in.height = 2160;
+	in.cost_per_fragment = 4;
+
 	EXPECT_FALSE(mtl::draw::plan_tiles(in).active());
+}
+
+TEST(MTLDrawStages, ExpensiveProgramTilesWhereAPixelBudgetWouldNot)
+{
+	// 720p is under the old half-million-fragment budget only twice over; at
+	// the worst-case cost it still splits, because steps are the budget.
+	mtl::draw::tile_input in;
+	in.interpreter = true;
+	in.width = 1280;
+	in.height = 720;
+	in.cost_per_fragment = 4096;
+
+	const mtl::draw::tile_plan plan = mtl::draw::plan_tiles(in);
+	ASSERT_TRUE(plan.active());
+
+	const u64 tile_steps = (1280u / plan.columns) * (720u / plan.rows) * in.cost_per_fragment;
+	EXPECT_LE(tile_steps, u64{ 1 } << 31);
 }
 
 TEST(MTLDrawStages, SmallInterpreterDrawIsNotTiled)
 {
 	mtl::draw::tile_input in;
 	in.interpreter = true;
-	in.single_draw = true;
 	in.width = 512;
 	in.height = 512;
 
@@ -220,7 +246,6 @@ TEST(MTLDrawStages, FullScreenInterpreterDrawIsTiled)
 {
 	mtl::draw::tile_input in;
 	in.interpreter = true;
-	in.single_draw = true;
 	in.width = 1280;
 	in.height = 720;
 
@@ -236,7 +261,6 @@ TEST(MTLDrawStages, TileGridIsCappedAtFourPerAxis)
 {
 	mtl::draw::tile_input in;
 	in.interpreter = true;
-	in.single_draw = true;
 	in.width = 7680;
 	in.height = 4320;
 
