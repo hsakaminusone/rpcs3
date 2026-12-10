@@ -385,6 +385,7 @@ namespace mtl
 
 	void surface::flush_old_contents(command_recorder& cmd, rsx::surface_access access)
 	{
+		cmd.note_surface_write(memory_range);
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "surface/flush old");
 		// TODO(excise): level 2; the surface write-back stream (area G).
@@ -827,6 +828,7 @@ namespace mtl
 
 	void surface::initialize_memory(command_recorder& cmd, rsx::surface_access access)
 	{
+		cmd.note_surface_write(memory_range);
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "surface/init memory");
 		if (needs_cpu_upload())
@@ -876,6 +878,7 @@ namespace mtl
 
 	void surface::clear_memory(command_recorder& cmd, texture* target)
 	{
+		cmd.note_surface_write(memory_range);
 		MTL4::RenderPassDescriptor* descriptor = MTL4::RenderPassDescriptor::alloc()->init();
 		descriptor->setRenderTargetWidth(target->value()->width());
 		descriptor->setRenderTargetHeight(target->value()->height());
@@ -923,6 +926,7 @@ namespace mtl
 
 	bool surface::load_background(command_recorder& cmd)
 	{
+		cmd.note_surface_write(memory_range);
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "surface/load background");
 		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute();
@@ -1307,6 +1311,7 @@ namespace mtl
 
 	bool surface::resolve(command_recorder& cmd)
 	{
+		cmd.note_surface_write(memory_range);
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "surface/resolve");
 		if (sample_count() == 1 || !resolve_surface || !(msaa_flags & rsx::surface_state_flags::require_resolve))
@@ -1356,6 +1361,7 @@ namespace mtl
 
 	bool surface::unresolve(command_recorder& cmd)
 	{
+		cmd.note_surface_write(memory_range);
 		if (sample_count() == 1 || !resolve_surface || !(msaa_flags & rsx::surface_state_flags::require_unresolve))
 		{
 			return false;

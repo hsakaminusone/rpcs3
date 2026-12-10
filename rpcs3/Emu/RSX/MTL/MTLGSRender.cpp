@@ -823,7 +823,30 @@ namespace mtl
 		rsx::mm_flush();
 	}
 
-	bool MTLGSRender::queue_recovery_exhausted()
+	namespace
+{
+	// Erase the surfaces the dropped commit wrote.  Falls back to the whole
+	// address space when nothing was tracked for that commit, which is the
+	// safe answer for a write path the tracker does not name.
+	void invalidate_dropped_commit_writes(command_recorder& recorder, surface_cache& cache)
+	{
+		const u64 hung = recorder.take_queue_fault_value();
+		const auto ranges = recorder.take_hang_invalidations(hung);
+
+		if (ranges.empty())
+		{
+			cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
+			return;
+		}
+
+		for (const utils::address_range32& range : ranges)
+		{
+			cache.invalidate_range(range);
+		}
+	}
+}
+
+bool MTLGSRender::queue_recovery_exhausted()
 	{
 		if (!m_queue_recovery_budget.note(std::chrono::steady_clock::now()))
 		{
@@ -873,6 +896,12 @@ namespace mtl
 		// move with the queue or each new allocation faults on first use.
 		frame.resources.replace_residency_queue(old_queue, queue);
 
+		// The dropped commit's writes are gone, and a surface it half-wrote would
+		// otherwise be read as complete.  Erase only the ranges the dropped
+		// commits wrote; surfaces from completed commits keep their contents.
+		// This runs before adopt_queue, which clears the tracking.
+		invalidate_dropped_commit_writes(frame.recorder, frame.cache);
+
 		// Drops the encoders and command buffers the dead queue will never run.
 		frame.recorder.adopt_queue(queue);
 
@@ -891,11 +920,6 @@ namespace mtl
 			frame.present.adopt_queue(queue);
 		}
 
-		// The dropped commit's writes are gone, and a surface it half-wrote would
-		// otherwise be read as complete.  Marking the whole surface set
-		// erase-on-next-use makes each surface reload from guest memory, which is
-		// the content the title itself would observe.
-		frame.cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
 		frame.attachments.reset();
 
 		// The frame was never opened on the new queue, and the present side may hold
@@ -1049,10 +1073,10 @@ namespace mtl
 			rsx_log.error("Metal 4: keeping the RSX queue after a single hang; the frame is dropped");
 
 			// The dropped commit's writes are gone, and a surface it
-			// half-wrote would otherwise be read as complete.  Erasing the
-			// whole set makes each surface reload from guest memory, which
-			// is the content the title itself would observe.
-			m_frame_resources->cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
+			// half-wrote would otherwise be read as complete.  Erase only
+			// the ranges that commit wrote; surfaces completed earlier
+			// keep the contents no other copy holds.
+			invalidate_dropped_commit_writes(m_frame_resources->recorder, m_frame_resources->cache);
 			m_frame_resources->attachments.reset();
 			return;
 		}

@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -229,6 +230,52 @@ namespace mtl
 		queue_fault take_queue_fault()
 		{
 			return m_queue_fault.exchange(queue_fault::none, std::memory_order_acq_rel);
+		}
+
+		// The completion value of the commit the taken fault names.  The
+		// feedback thread stores it before publishing the fault, so a consumer
+		// that took the fault can read it back.
+		u64 take_queue_fault_value()
+		{
+			return m_queue_fault_value.exchange(0, std::memory_order_acq_rel);
+		}
+
+		// One commit's guest-surface writes, keyed by the completion value the
+		// commit signals.  A hang invalidates only the surfaces the dropped
+		// commit (and later, possibly dependent, ones) wrote.
+		struct commit_write_record
+		{
+			u64 completion = 0;
+			std::vector<utils::address_range32> writes;
+		};
+
+		// Note that the open commit writes the guest surface range.  Called on
+		// the recording thread when a pass opens on a surface or a blit/copy
+		// writes one.
+		void note_surface_write(const utils::address_range32& range);
+
+		// The ranges to erase after the commit at `hung_value` was dropped: the
+		// writes of every tracked commit from that value on.  Entries older
+		// than the hung commit completed and stay valid, so they are pruned.
+		// Empty when nothing is tracked, which the caller reads as "erase
+		// everything", the safe fallback.
+		std::vector<utils::address_range32> take_hang_invalidations(u64 hung_value);
+
+		// The union above, as a pure function of the tracked entries.
+		static std::vector<utils::address_range32> ranges_to_invalidate(
+			const std::deque<commit_write_record>& entries, u64 hung_value)
+		{
+			std::vector<utils::address_range32> out;
+
+			for (const commit_write_record& entry : entries)
+			{
+				if (entry.completion >= hung_value)
+				{
+					out.insert(out.end(), entry.writes.begin(), entry.writes.end());
+				}
+			}
+
+			return out;
 		}
 
 		// Process the commit feedback Metal's dispatch thread has published.
@@ -978,7 +1025,13 @@ namespace mtl
 		// reject everything (measured: after two to three hangs a queue commits in
 		// microseconds and runs nothing).
 		std::atomic<queue_fault> m_queue_fault{queue_fault::none};
+		std::atomic<u64> m_queue_fault_value{0};
 		std::atomic<u64> m_last_hang_ns{0};
+
+		// The tracked per-commit surface writes, oldest first.  Bounded to the
+		// slot count plus one, which covers every commit that can still be in
+		// flight; a commit older than that has completed.
+		std::deque<commit_write_record> m_commit_writes;
 
 		// Advance the completion event past a commit the GPU dropped, so a waiter
 		// on that value is released instead of waiting for ever.  Called from the

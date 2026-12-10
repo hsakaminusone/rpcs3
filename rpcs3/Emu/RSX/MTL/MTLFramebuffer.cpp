@@ -312,6 +312,22 @@ namespace mtl
 
 		// TODO(excise): level 2; the pass stream, its clear mask and its targets.
 		MTL_PROBE_LATCH(2, "framebuffer/pass opened");
+
+		// The pass writes these surfaces' guest ranges.  Tracked per commit so
+		// a later GPU hang erases only what the dropped commit wrote, instead
+		// of every cached surface.
+		for (u32 i = 0; i < m_color_count; ++i)
+		{
+			if (surface* target = color(i))
+			{
+				cmd.note_surface_write(target->memory_range);
+			}
+		}
+
+		if (m_depth)
+		{
+			cmd.note_surface_write(m_depth->memory_range);
+		}
 		MTL_PROBE_HISTOGRAM(2, "framebuffer pass clear", clear_mask & 0x7u, "clear mask bits");
 		MTL_PROBE_HISTOGRAM(2, "framebuffer pass colors", m_color_count, "color attachment count");
 		// TODO(excise): level 2; the depth-stencil feature of the pass (area I).

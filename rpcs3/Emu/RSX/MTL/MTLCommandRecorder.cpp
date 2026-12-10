@@ -2696,6 +2696,54 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.completion_value <= m_completion_event->signaledValue();
 	}
 
+	void command_recorder::note_surface_write(const utils::address_range32& range)
+	{
+		if (!range.valid())
+		{
+			return;
+		}
+
+		const u64 completion = m_completion_sequence + 1;
+
+		if (m_commit_writes.empty() || m_commit_writes.back().completion != completion)
+		{
+			m_commit_writes.push_back(commit_write_record{ completion, {} });
+
+			// Keep the slot count plus one entries: every commit older than
+			// that has completed, so its writes can no longer be the dropped
+			// commit a hang names.
+			const usz cap = m_slots.size() + 1;
+
+			while (m_commit_writes.size() > cap)
+			{
+				m_commit_writes.pop_front();
+			}
+		}
+
+		auto& writes = m_commit_writes.back().writes;
+
+		// One pass can open on the same surface repeatedly within a commit.
+		for (const utils::address_range32& known : writes)
+		{
+			if (known.start == range.start && known.end == range.end)
+			{
+				return;
+			}
+		}
+
+		writes.push_back(range);
+	}
+
+	std::vector<utils::address_range32> command_recorder::take_hang_invalidations(u64 hung_value)
+	{
+		std::vector<utils::address_range32> out = ranges_to_invalidate(m_commit_writes, hung_value);
+
+		// The extracted entries are spent whether they completed before the
+		// hung commit or were dropped with it, so the track starts fresh.
+		m_commit_writes.clear();
+		return out;
+	}
+
 	bool command_recorder::await_value(u64 value, const char* what, u32 timeout_seconds, u32 max_timeouts, wait_purpose purpose)
 	{
 		if (!value || !m_completion_event || m_completion_event->signaledValue() >= value)
@@ -3268,6 +3316,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		// Late feedback from the old queue now reads as a previous epoch.
 		++m_queue_epoch;
+
+		// Writes tracked against the old queue's commits can never complete
+		// there; the recovery path invalidates from the fault value before
+		// adopting, so nothing remains to track.
+		m_commit_writes.clear();
 
 		// Every encoder and command buffer of this frame belongs to the old queue,
 		// which will never run them.  They are dropped rather than closed: a
@@ -5446,6 +5499,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				const bool repeated = hang_is_a_repeat(previous, now_ns, repeat_window_ns);
 
 				advance_completion(completion);
+				m_queue_fault_value.store(completion, std::memory_order_release);
 				m_queue_fault.store(repeated ? queue_fault::ignored : queue_fault::hang, std::memory_order_release);
 				rsx_log.error("%s", reason.c_str());
 				break;
@@ -5460,7 +5514,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				break;
 			case gpu_fault::ignored:
 				advance_completion(completion);
-				m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
+				m_queue_fault_value.store(completion, std::memory_order_release);
+			m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
 				rsx_log.error("%s", reason.c_str());
 				break;
 			case gpu_fault::access_revoked:
@@ -5473,7 +5528,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				// An unclassified error is still a dropped commit and still leaves a
 				// waiter behind, so it takes the recoverable path.
 				advance_completion(completion);
-				m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
+				m_queue_fault_value.store(completion, std::memory_order_release);
+			m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
 				rsx_log.error("%s", reason.c_str());
 				break;
 			}

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "Emu/RSX/MTL/MTLBarrier.h"
+#include "Emu/RSX/MTL/MTLCommandRecorder.h"
 #include "Emu/RSX/MTL/MTLPassScheduler.h"
 #include "Emu/RSX/MTL/MTLTimeline.h"
 
@@ -2574,6 +2575,23 @@ TEST(MTLTimeline, StopPredicateIsEmptyForTeardown)
 {
 	EXPECT_FALSE(static_cast<bool>(mtl::stop_predicate_for(mtl::wait_purpose::teardown)));
 	EXPECT_TRUE(static_cast<bool>(mtl::stop_predicate_for(mtl::wait_purpose::frame)));
+}
+
+TEST(MTLTimeline, HangInvalidatesOnlyTheDroppedAndLaterCommits)
+{
+	using record = mtl::command_recorder::commit_write_record;
+
+	std::deque<record> entries{
+		record{ 1, { utils::address_range32::start_length(0x1000, 0x100) } },
+		record{ 2, { utils::address_range32::start_length(0x2000, 0x100) } },
+		record{ 3, { utils::address_range32::start_length(0x3000, 0x100) } },
+	};
+
+	const auto ranges = mtl::command_recorder::ranges_to_invalidate(entries, 2);
+
+	ASSERT_EQ(ranges.size(), 2u);
+	EXPECT_EQ(ranges[0].start, 0x2000u);
+	EXPECT_EQ(ranges[1].start, 0x3000u);
 }
 TEST(MTLTimeline, RecoveryBudgetExhaustsOnFourthFaultInWindow)
 {
