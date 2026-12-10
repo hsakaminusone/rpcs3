@@ -3315,7 +3315,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		m_queue = queue;
 
 		// Late feedback from the old queue now reads as a previous epoch.
-		++m_queue_epoch;
+		m_queue_epoch.fetch_add(1, std::memory_order_release);
 
 		// Writes tracked against the old queue's commits can never complete
 		// there; the recovery path invalidates from the fault value before
@@ -5020,7 +5020,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			if (owner)
 			{
 				owner->in_flight.fetch_add(1, std::memory_order_acq_rel);
-				options->addFeedbackHandler([owner, index, what, completion, epoch = m_queue_epoch](MTL4::CommitFeedback* feedback)
+				options->addFeedbackHandler([owner, index, what, completion, epoch = m_queue_epoch.load(std::memory_order_relaxed)](MTL4::CommitFeedback* feedback)
 					{
 						{
 							std::lock_guard lock(owner->lock);
@@ -5282,10 +5282,10 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		{
 			// Feedback from a queue a recovery already replaced must not
 			// classify as a new fault or retrigger recovery.
-			if (!feedback_from_current_epoch(record.epoch, m_queue_epoch))
+			if (!feedback_from_current_epoch(record.epoch, m_queue_epoch.load(std::memory_order_relaxed)))
 			{
 				rsx_log.notice("Metal 4: ignoring fault feedback from queue epoch %u (current %u) for the %s commit on slot %u",
-					record.epoch, m_queue_epoch, what && *what ? what : "unnamed", index);
+					record.epoch, m_queue_epoch.load(std::memory_order_relaxed), what && *what ? what : "unnamed", index);
 				return;
 			}
 

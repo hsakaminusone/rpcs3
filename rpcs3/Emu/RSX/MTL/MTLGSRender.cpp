@@ -908,17 +908,13 @@ bool MTLGSRender::queue_recovery_exhausted()
 
 		// When the present queue fell back to the RSX queue, the replacement
 		// is the present queue too.  The presenter, the present ring and the
-		// present manager's own residency set all name the old object, so they move
-		// with it or the next flip commits to a dead queue.
-		if (m_device->present_queue() == queue)
+		// present manager's own residency set all name the old object, so they
+		// move with it or the next flip commits to a dead queue.  The present
+		// thread owns its recorder and the presenter, so the adoption is
+		// handed over and happens there, never from this thread.
+		if (m_device->present_queue() == queue && m_present_resources)
 		{
-			if (m_present_resources)
-			{
-				m_present_resources->resources.replace_residency_queue(old_queue, queue);
-				m_present_resources->recorder.adopt_queue(queue);
-			}
-
-			frame.present.adopt_queue(queue);
+			m_present_resources->pending_queue.store(queue, std::memory_order_release);
 		}
 
 		frame.attachments.reset();
@@ -956,16 +952,14 @@ bool MTLGSRender::queue_recovery_exhausted()
 		rsx_log.error("Metal 4: the present queue stopped accepting submissions; rebuilt it (old %p, new %p)",
 			static_cast<void*>(old_queue), static_cast<void*>(queue));
 
-		m_present_resources->resources.replace_residency_queue(old_queue, queue);
-		m_present_resources->recorder.adopt_queue(queue);
+		// The present thread owns its recorder and the presenter, so their
+		// adoption is handed over to it; this thread only stores the queue.
+		m_present_resources->pending_queue.store(queue, std::memory_order_release);
 
 		// The RSX manager's persistent set is attached to the present queue
 		// as well (the composition samples the RSX surfaces), so it has to move
 		// too, not only the present manager's own set.
 		m_frame_resources->resources.replace_residency_queue(old_queue, queue);
-
-		// The drawable residency set lives on the presenting queue.
-		m_frame_resources->present.adopt_queue(queue);
 	}
 
 	void MTLGSRender::release_cpu_state_on_loss()

@@ -326,7 +326,11 @@ namespace mtl
 		// The epoch of the queue the open buffer is recording against.
 		// Bumped when adopt_queue replaces the queue, so work recorded
 		// before a recovery can be told apart from work recorded after it.
-		u32 queue_epoch() const { return m_queue_epoch; }
+		u32 queue_epoch() const { return m_queue_epoch.load(std::memory_order_relaxed); }
+
+		// The queue the open buffer records against.  Read by the owning
+		// thread when a replacement queue is adopted.
+		MTL4::CommandQueue* queue() const { return m_queue; }
 
 		// Queue a wait for `event` to reach `value` before this queue's later
 		// commits execute.  The present side calls it at the start of a composition;
@@ -1157,8 +1161,9 @@ namespace mtl
 		// owner (set in drain_feedback).
 		std::thread::id m_feedback_owner{};
 		// Bumped by adopt_queue, so feedback from commits on the previous
-		// queue reads as stale instead of retriggering recovery.
-		u32 m_queue_epoch = 0;
+		// queue reads as stale instead of retriggering recovery.  Atomic
+		// because the feedback thread and the adopting thread can differ.
+		std::atomic<u32> m_queue_epoch{ 0 };
 
 		// A record dropped because the ring was full is not lost silently:
 		// the flag and the most severe dropped fault (a gpu_fault value) let

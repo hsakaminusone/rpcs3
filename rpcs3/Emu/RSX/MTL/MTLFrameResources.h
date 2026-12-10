@@ -47,6 +47,12 @@ namespace mtl
 		command_recorder recorder;
 		frame_output output;
 		constants_heap constants;
+
+		// A rebuilt queue handed over by the RSX thread's recovery path.  The
+		// present thread adopts it at the top of its next iteration, because
+		// it owns the recorder and the presenter; the RSX thread never
+		// re-points them from underneath a composition.
+		std::atomic<MTL4::CommandQueue*> pending_queue{ nullptr };
 	};
 
 	struct MTLGSRender::frame_resources

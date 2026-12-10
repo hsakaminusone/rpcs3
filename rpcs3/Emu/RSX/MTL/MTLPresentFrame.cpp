@@ -1880,6 +1880,25 @@ namespace mtl
 			m_present_space.notify_one();
 			lock.unlock();
 
+			// Adopt a rebuilt queue handed over by the RSX thread's recovery.
+			// This thread owns the present recorder, so the swap happens here,
+			// between compositions, where no commit is in flight on it.
+			if (m_present_resources)
+			{
+				if (MTL4::CommandQueue* const rebuilt = m_present_resources->pending_queue.exchange(nullptr, std::memory_order_acq_rel))
+				{
+					MTL4::CommandQueue* const previous = m_present_resources->recorder.queue();
+					m_present_resources->recorder.adopt_queue(rebuilt);
+
+					{
+						std::lock_guard presenter_lock(m_presenter_mutex);
+						m_frame_resources->present.adopt_queue(rebuilt);
+					}
+
+					m_present_resources->resources.replace_residency_queue(previous, rebuilt);
+				}
+			}
+
 			// The composition calls into AppKit/CoreAnimation helpers, so it
 			// gets an autorelease pool, as the drawable fetch does.
 			{
