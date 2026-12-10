@@ -2582,6 +2582,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		slot.transient_uploads.clear();
 
+		if (slot.spill_refusals > 1)
+		{
+			rsx_log.warning("Metal 4: slot refused %u uploads past the spill budget last cycle", slot.spill_refusals);
+		}
+		slot.spill_refusals = 0;
+
 		if (slot.spill_buffer)
 		{
 			m_resources->defer_release(slot.spill_buffer);
@@ -3646,6 +3652,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		slot.transient_uploads.clear();
 
 		// The spill chunk is retired with the slot that referenced it.
+		if (slot.spill_refusals > 1)
+		{
+			rsx_log.warning("Metal 4: slot refused %u uploads past the spill budget last cycle", slot.spill_refusals);
+		}
+		slot.spill_refusals = 0;
+
 		if (slot.spill_buffer)
 		{
 			m_resources->defer_release(slot.spill_buffer);
@@ -4410,9 +4422,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				// reference earlier allocations are still open.
 				if (capacity > max_spill_per_slot || slot.spill_total > max_spill_per_slot - capacity)
 				{
-					rsx_log.error("Metal 4: upload spill refused: %llu bytes needs a %llu byte chunk past the %llu byte per-slot spill budget",
-						static_cast<unsigned long long>(needed), static_cast<unsigned long long>(capacity),
-						static_cast<unsigned long long>(max_spill_per_slot));
+					if (slot.spill_refusals++ == 0)
+					{
+						rsx_log.error("Metal 4: upload spill refused: %llu bytes needs a %llu byte chunk past the %llu byte per-slot spill budget (further refusals this cycle are counted, not logged)",
+							static_cast<unsigned long long>(needed), static_cast<unsigned long long>(capacity),
+							static_cast<unsigned long long>(max_spill_per_slot));
+					}
 					return spilled;
 				}
 

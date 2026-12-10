@@ -137,6 +137,9 @@ namespace mtl
 		// Capped per slot so one heavy frame cannot allocate spill without
 		// bound; reset when the slot recycles and releases the chunks.
 		u64 spill_total = 0;
+		// Refused uploads this slot turn.  Only the first refusal logs; the
+		// rest are this count, reported when the slot recycles.
+		u32 spill_refusals = 0;
 		// An MTL4 encoder does not retain the pipeline state it is set to.
 		// The program cache and the interpreter cache may evict or replace a
 		// pipeline while the frame's command buffers are still recorded, so the
