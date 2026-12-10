@@ -1164,9 +1164,12 @@ namespace mtl
 		const u64 budget = configured ? (recommended ? std::min(configured, recommended) : configured) : recommended;
 		// The live spans when the caller has them: the driver total also
 		// counts idle heap reservations (which a trim just emptied but the
-		// 120-frame release has not taken yet) and the no-copy guest import,
-		// neither of which a trim can return, so the ratio would never fall.
-		const u64 allocated = live_bytes ? live_bytes : accounted_bytes();
+		// 120-frame release has not taken yet), so the ratio would never fall
+		// on those alone.  The import stays in both numbers: it is part of
+		// the driver's total and of its working-set limit, and comparing a
+		// backend-only numerator against the whole budget would understate
+		// the pressure by the full 4 GiB the import accounts for.
+		const u64 allocated = live_bytes ? live_bytes + m_window_counted : m_device->currentAllocatedSize();
 
 		if (!budget || !allocated)
 		{
@@ -1219,11 +1222,12 @@ namespace mtl
 			return false;
 		}
 
-		// The no-copy guest import is not this backend's allocation and cannot be
-		// reclaimed, so it comes out of the total before the budget is compared:
-		// counting it would let the import alone consume a small part's whole
-		// working set and refuse every heap.
-		return allocation_fits_working_set(accounted_bytes(),
+		// The driver total, import included: the 95% cap mirrors the driver's
+		// own working-set limit, and the import counts against that limit
+		// whether this backend allocated it or not.  Subtracting it here
+		// would raise the refusal threshold past the driver's limit and turn
+		// graceful refusals into hard out-of-memory commit failures.
+		return allocation_fits_working_set(m_device->currentAllocatedSize(),
 			m_device->recommendedMaxWorkingSetSize(), bytes);
 	}
 

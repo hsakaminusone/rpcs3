@@ -92,6 +92,11 @@ namespace mtl
 					return gpu_fault::ignored;
 				}
 
+				if (underlying->code() == 8 || detail.find("OutOfMemory") != std::string::npos)
+				{
+					return gpu_fault::oom;
+				}
+
 				if (detail.find("Hang") != std::string::npos)
 				{
 					return gpu_fault::hang;
