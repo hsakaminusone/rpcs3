@@ -84,7 +84,7 @@ namespace mtl
 	// Bump when a shader-control bit or the generated program key changes shape,
 	// so a stale shaders_cache/metal cannot keep an incompatible program.
 	// Bump whenever any shader generator (MSL emitter, GLSL decompilers, interpreters) changes its output.
-	constexpr u32 MTL_GENERATOR_VERSION = 7;
+	constexpr u32 MTL_GENERATOR_VERSION = 8;
 
 	// The part of a cache key that changes the generated code: the generator
 	// version, the math mode, and whether vertex position invariance is on.  A

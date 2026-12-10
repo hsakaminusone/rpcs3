@@ -96,6 +96,11 @@ namespace mtl
 			// disabled its CPU skip.
 			out << "#define _METAL_INTERPRETER 1\n\n";
 
+			// 544 instructions, each reachable eight times through nested loops,
+			// bounds every legitimate vertex program; past that the vertex is
+			// clipped instead of running into the GPU watchdog.
+			out << "#define MTL_INTERPRETER_MAX_VP_STEPS 4352u\n\n";
+
 			// The interpreter body writes this payload, and the fragment interpreter
 			// reads it.  The RSX unit array occupies locations 0..15, so the payload
 			// is location 16.

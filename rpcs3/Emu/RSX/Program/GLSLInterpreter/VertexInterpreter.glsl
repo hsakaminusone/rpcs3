@@ -466,13 +466,11 @@ void main()
 
 	d3.end = false;
 
-	// ST-2: the address bound alone does not terminate a guest branch cycle
-	// (BRA/CAL can revisit the same instructions).  4352 is 544 x 8, enough for
-	// the largest program with every branch taken; a vertex that exceeds it is
-	// clipped instead of hanging the GPU.  Like the fragment step cap, this is
-	// opt-in per backend: only a backend that defines
-	// MTL_INTERPRETER_MAX_STEPS (today only Metal) gets the cap, so Vulkan and
-	// OpenGL keep their previous behaviour.
+	// The address bound alone does not terminate a guest branch cycle (BRA/CAL
+	// can revisit the same instructions).  A backend that defines
+	// MTL_INTERPRETER_MAX_VP_STEPS gets a step cap; a vertex past it is clipped
+	// instead of hanging the GPU.  Vulkan and OpenGL define neither, so their
+	// behaviour is unchanged.
 	uint vp_steps = 0u;
 
 	while (current_instruction >= 0 && current_instruction < 544) // NOTE: CEX can hold upto 544 instructions
@@ -482,8 +480,8 @@ void main()
 			break;
 		}
 
-#ifdef MTL_INTERPRETER_MAX_STEPS
-		if (++vp_steps > 4352u)
+#ifdef MTL_INTERPRETER_MAX_VP_STEPS
+		if (++vp_steps > MTL_INTERPRETER_MAX_VP_STEPS)
 		{
 			gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
 			return;

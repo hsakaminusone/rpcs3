@@ -109,6 +109,24 @@ TEST(MTLInterpreter, StepCapIsMetalOnly)
 	EXPECT_NE(glsl.find("++instruction_guard > MTL_INTERPRETER_MAX_STEPS"), std::string::npos);
 }
 
+TEST(MTLInterpreter, VertexStepCapIsMetalOnly)
+{
+	// The vertex cap is opt-in through its own macro, because the vertex budget
+	// (544 instructions, each reachable eight times) differs from the fragment
+	// one.  Only Metal defines it; the shared body compiles unchanged for
+	// Vulkan and OpenGL.
+	const std::string shared = program_common::interpreter::get_vertex_interpreter();
+	EXPECT_NE(shared.find("#ifdef MTL_INTERPRETER_MAX_VP_STEPS"), std::string::npos);
+	EXPECT_EQ(shared.find("#define MTL_INTERPRETER_MAX_VP_STEPS"), std::string::npos);
+
+	const std::string glsl = mtl::interpreter_cache::build_vertex_source(0);
+	EXPECT_NE(glsl.find("#define MTL_INTERPRETER_MAX_VP_STEPS 4352u"), std::string::npos);
+	EXPECT_NE(glsl.find("vp_steps > MTL_INTERPRETER_MAX_VP_STEPS"), std::string::npos);
+
+	const std::string msl = compile_to_msl(glsl, true);
+	EXPECT_FALSE(msl.empty());
+}
+
 TEST(MTLInterpreter, FragmentSourceWithoutRasteriserControlsOmitsThem)
 {
 	// A discard or a [[sample_mask]] write disables hidden-surface removal and
@@ -443,7 +461,7 @@ TEST(MTLInterpreter, GeneratorOutputHashPinsTheGeneratorVersion)
 	// generator's output changes without a bump, stale archived shaders are
 	// served silently, so the combined output of the generators is pinned
 	// here: a mismatch means the output changed and the version must move.
-	constexpr u64 kExpectedGeneratorHash = 15464462243419554715ull;
+	constexpr u64 kExpectedGeneratorHash = 3304567243098625086ull;
 
 	const auto fnv1a = [](u64 hash, std::string_view text)
 	{
