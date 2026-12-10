@@ -209,6 +209,33 @@ namespace mtl::draw
 		const u32 remaining = (index_length - byte_offset) / type_size;
 		return std::min(::get_index_count(clause_primitive, guest_count), remaining);
 	}
+
+	// The span one guest subrange draws from, and whether it must first be
+	// copied to a 4-byte-aligned span.  The ring's allocations are at least
+	// 4-byte aligned on a page-aligned buffer, so a subrange starting at a
+	// 2-byte offset is the unaligned case.  A copied subrange is bounded by
+	// the copy itself (`count * type_size`); an uncopied one runs to the end
+	// of the uploaded index array.
+	struct subrange_span
+	{
+		bool needs_copy = false;
+		u32 length = 0;
+	};
+
+	inline subrange_span aligned_subrange(u32 byte_offset, u32 count, u32 type_size, u32 index_length)
+	{
+		if (!type_size || byte_offset >= index_length)
+		{
+			return {};
+		}
+
+		if ((byte_offset & 3u) != 0)
+		{
+			return { true, count * type_size };
+		}
+
+		return { false, index_length - byte_offset };
+	}
 }
 
 #endif // RSX_ENABLE_METAL4

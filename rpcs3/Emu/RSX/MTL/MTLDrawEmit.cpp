@@ -390,6 +390,7 @@ namespace mtl
 					result.has_index_buffer = true;
 					result.index_type = rsx::index_array_type::u32;
 					result.index_offset = offset;
+					result.index_cpu = static_cast<const u8*>(dst);
 					// The declared length is the ring reservation, not the written
 					// prefix: the shared subrange draw advances by get_index_count,
 					// which can over-count when restart indices are dropped.
@@ -526,6 +527,7 @@ namespace mtl
 					result.has_index_buffer = true;
 					result.index_type = rsx::index_array_type::u32;
 					result.index_offset = list_offset;
+					result.index_cpu = static_cast<const u8*>(list_dst);
 					result.index_length = list_length;
 					result.converted_to_list = true;
 					// The converted values already include the base: they are the
@@ -587,6 +589,7 @@ namespace mtl
 						result.has_index_buffer = true;
 						result.index_type = widen ? rsx::index_array_type::u32 : type;
 						result.index_offset = offset;
+						result.index_cpu = static_cast<const u8*>(dst);
 						result.index_length = length;
 
 						if (min_index > max_index || (min_index == max_index && clause.primitive != rsx::primitive_type::points))
@@ -722,6 +725,7 @@ namespace mtl
 				result.has_index_buffer = true;
 				result.index_type = widen ? rsx::index_array_type::u32 : type;
 				result.index_offset = offset;
+				result.index_cpu = static_cast<const u8*>(dst);
 				result.index_length = length;
 
 				if (min_index > max_index || (min_index == max_index && clause.primitive != rsx::primitive_type::points))
@@ -781,6 +785,7 @@ namespace mtl
 					result.has_index_buffer = true;
 					result.index_type = rsx::index_array_type::u32;
 					result.index_offset = offset;
+					result.index_cpu = static_cast<const u8*>(dst);
 					// The declared length is the ring reservation, not the written
 					// prefix: the shared subrange draw advances by get_index_count,
 					// which can over-count when restart indices are dropped.
@@ -1520,7 +1525,8 @@ namespace mtl
 						}
 
 						MTL::GPUAddress subrange_address = index_buffer_address + byte_offset;
-						const u32 subrange_length = input.index_length - byte_offset;
+						const auto span = draw::aligned_subrange(byte_offset, count, type_size, input.index_length);
+						u32 subrange_length = span.length;
 
 						// A 16-bit subrange after an odd-count subrange starts at a
 						// 2-byte offset (the restart-enabled case the widen path
@@ -1529,30 +1535,19 @@ namespace mtl
 						// so copy just this subrange to an aligned ring span.  The
 						// allocation may grow the ring and retire the buffer the
 						// source bytes live in; that buffer stays valid until the
-						// ring recycles, and the pointer comparison finds it.
-						if ((subrange_address & 3u) != 0)
+						// ring recycles, and `index_cpu` names it directly.
+						if (span.needs_copy)
 						{
 							auto& ring = frame.constants.index_ring();
-							const void* contents_before = ring.data();
 							u32 aligned_offset = 0;
 							void* dst = ring.alloc(static_cast<u64>(count) * type_size, aligned_offset, 4);
 
-							if (!dst)
+							if (!dst || !input.index_cpu)
 							{
 								break;
 							}
 
-							const void* source_base = (ring.data() == contents_before || !contents_before)
-								? contents_before
-								: (ring.retired().empty() ? nullptr : ring.retired().back()->contents());
-							const auto* source = static_cast<const u8*>(source_base);
-
-							if (!source)
-							{
-								break;
-							}
-
-							std::memcpy(dst, source + input.index_offset + byte_offset,
+							std::memcpy(dst, input.index_cpu + byte_offset,
 								static_cast<usz>(count) * type_size);
 							subrange_address = ring.address() + aligned_offset;
 						}

@@ -51,6 +51,11 @@ namespace mtl
 		rsx::index_array_type index_type = rsx::index_array_type::u32;
 		u32 index_offset = 0;
 		u32 index_length = 0;
+		// The CPU pointer of the ring buffer generation `index_offset` was
+		// allocated in.  The ring can grow between subdraws and retire that
+		// buffer, so the live `ring.data()` is not necessarily the buffer the
+		// offset belongs to; a misaligned-subrange copy reads through this.
+		const u8* index_cpu = nullptr;
 
 		// A u32 strip with restart disabled that named 0xFFFFFFFF as a real
 		// vertex was converted to an independent list, so the draw is a list and

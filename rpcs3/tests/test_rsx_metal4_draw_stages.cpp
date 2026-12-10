@@ -245,4 +245,27 @@ TEST(MTLDrawStages, TileGridIsCappedAtFourPerAxis)
 	EXPECT_EQ(plan.rows, 4u);
 }
 
+TEST(MTLDrawStages, AlignedSubrangeRunsToTheBufferEnd)
+{
+	const auto span = mtl::draw::aligned_subrange(8, 5, 2, 20);
+	EXPECT_FALSE(span.needs_copy);
+	EXPECT_EQ(span.length, 12u);
+}
+
+TEST(MTLDrawStages, MisalignedSubrangeIsBoundedByItsCopy)
+{
+	// A 2-byte offset takes the copy path, and the draw's bound is the copy's
+	// own length, not the remainder of the original buffer.
+	const auto span = mtl::draw::aligned_subrange(2, 5, 2, 20);
+	EXPECT_TRUE(span.needs_copy);
+	EXPECT_EQ(span.length, 10u);
+}
+
+TEST(MTLDrawStages, SubrangePastTheBufferIsEmpty)
+{
+	const auto span = mtl::draw::aligned_subrange(20, 5, 2, 20);
+	EXPECT_FALSE(span.needs_copy);
+	EXPECT_EQ(span.length, 0u);
+}
+
 #endif // RSX_ENABLE_METAL4
