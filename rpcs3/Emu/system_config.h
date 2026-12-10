@@ -76,7 +76,7 @@ struct cfg_root : cfg::node
 		cfg::_bool ppu_set_vest{ this, "PPU Accurate Vector Estimates", false }; // Accuracy. Hardware exact vrefp and vrsqrtefp.
 		// Guard direct PPU accesses against a guest page unmapped inside a
 		// mapped host page. Off by default until it has run a title.
-		cfg::_bool ppu_subpage_guard{ this, "PPU Sub-Page Guard", false, true };
+		cfg::_bool ppu_subpage_guard{ this, "PPU Sub-Page Guard", false };
 
 		cfg::_bool debug_console_mode{ this, "Debug Console Mode", false }; // Debug console emulation, not recommended
 		cfg::_bool hook_functions{ this, "Hook static functions" };
