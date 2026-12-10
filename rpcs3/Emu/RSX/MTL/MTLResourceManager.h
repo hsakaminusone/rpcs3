@@ -341,9 +341,10 @@ namespace mtl
 
 		// A snapshot the present queue samples must survive the present
 		// timeline as well as the RSX one.  Only these releases take the present
-		// gate; a surface, a ring block or a retired view does not. With no
-		// composition queued, the release is stamped with the published present
-		// value and does not wait for a later presentation.
+		// gate; a surface, a ring block or a retired view does not.  The gate
+		// is the shared hold: the reading composition's value is unknown when
+		// the release is made, so the object retires once no hold is
+		// outstanding and the settled fence has been signalled.
 		void defer_release_present(MTL::Allocation* allocation);
 
 		// The value the commit that is recording will signal.  Zero means the
@@ -377,8 +378,8 @@ namespace mtl
 
 		// Release every queued object whose stamp the completion timeline has
 		// reached.  Called by the recorder after a commit and at a frame begin.
-		// An entry stamped with a present value waits for that value only; one
-		// queued while a composition was outstanding waits for the shared hold.
+		// A present-gated entry additionally waits for the shared hold to
+		// clear and the settled present fence to be signalled.
 		void collect_releases(u64 signaled_value);
 
 		void garbage_collect();

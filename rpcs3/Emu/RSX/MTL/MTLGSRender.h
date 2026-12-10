@@ -225,7 +225,9 @@ namespace mtl
 
 		// Copy the resolved source into textures that belong to the
 		// request.  The composition then reads pixels no later frame can rewrite,
-		// so the flip never waits for it.
+		// so the flip never waits for it.  Takes the hand-over hold before
+		// deferring any snapshot release; the caller settles it through the
+		// request's release fence.
 		present_source snapshot_present_source(resource_manager& resources, command_recorder& recorder,
 			const present_source& source);
 

@@ -1304,35 +1304,23 @@ namespace mtl
 			return;
 		}
 
-		// Only a queued (or running) composition can still read the object
-		// without its value being known.  With no hold outstanding, every present
-		// timeline value that could name it is already published, so the release
-		// takes that fence as its present stamp and is collected as soon as the
-		// RSX timeline reaches its own value.  The old rule waited for the *next*
-		// presentation to finish, so a continuous present kept every snapshot
-		// pinned.
-		if (m_external_holds.load(std::memory_order_acquire) == 0)
+		if (!m_open_commit_value && m_external_holds.load(std::memory_order_acquire) == 0 &&
+			!load_external_fence().value)
 		{
-			const external_fence fence = load_external_fence();
-
-			if (!m_open_commit_value && !fence.value)
-			{
-				// Nothing can name it: no RSX commit is open and no present value
-				// has ever been published.
-				retire(allocation);
-				return;
-			}
-
-			// The present value is the stamp, not the event: collect() reads the
-			// published fence and never keeps a pointer to an event the present
-			// recorder owns.
-			m_pending_releases.push_back({ m_open_commit_value, allocation, nullptr, fence.value, fence.value != 0 });
+			// Nothing can name it: no RSX commit is open, no composition is
+			// outstanding and no present value has ever been published.
+			retire(allocation);
 			return;
 		}
 
-		// A composition is queued or running and will signal a value that is not
-		// known yet, so the entry keeps the external gate until that value is
-		// published.  This is the only case that needs it.
+		// The present value that will read this object is not known yet: it
+		// belongs to the composition this flip is about to queue, whose hold
+		// is taken before the submit collect below can retire anything.  The
+		// published fence names the *previous* composition, so stamping it
+		// here would free the object under the composition that reads it.
+		// The entry therefore keeps the shared external gate: collection
+		// resumes once no hold is outstanding and the fence the reading
+		// composition settled has been signalled.
 		m_pending_releases.push_back({ m_open_commit_value, allocation, nullptr, 0, true });
 	}
 
@@ -1405,19 +1393,11 @@ namespace mtl
 			{
 				present_done = !entry.event || entry.event->signaledValue() >= entry.event_value;
 			}
-			else if (entry.event_value)
-			{
-				// The release carries the present value current when it was
-				// queued, so it leaves as soon as that composition finished and does
-				// not wait for a later one.  A cleared fence means the present
-				// recorder has drained, so nothing can read the object any more.
-				const external_fence fence = load_external_fence();
-				present_done = !fence.event || fence.event->signaledValue() >= entry.event_value;
-			}
 			else
 			{
-				// A composition was queued when the release was made and its value
-				// was not known yet, so the shared hold is the only correct gate.
+				// The reading composition's value was not known when the
+				// release was made, so the shared hold is the only correct
+				// gate: no hold outstanding and the settled fence signalled.
 				present_done = external_ready;
 			}
 

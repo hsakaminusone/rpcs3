@@ -702,6 +702,13 @@ namespace mtl
 		// eye once, on the RSX recorder, and hand the copies to the request.  They
 		// are released through the hand-over's external fence, so they outlive the
 		// composition and the RSX thread never waits for it.
+		//
+		// The hold is taken here, before any snapshot release is deferred and
+		// before this flip's submit collect runs, and the caller settles it
+		// through the request.  Ring reuse is decided first, while the count
+		// still names only earlier compositions.
+		const bool ring_reusable = resources.external_fence_ready();
+		resources.hold_external();
 		const auto make_snapshot = [&](MTL::Texture* image) -> MTL::Texture*
 		{
 			MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
@@ -725,7 +732,7 @@ namespace mtl
 		const auto acquire_snapshot = [&](MTL::Texture* image, bool& transient) -> MTL::Texture*
 		{
 			transient = false;
-			const bool reusable = resources.external_fence_ready();
+			const bool reusable = ring_reusable;
 
 			auto lease = [&](MTL::Texture* snapshot) -> MTL::Texture*
 			{
@@ -1458,12 +1465,11 @@ namespace mtl
 		// can rewrite.  The snapshot is encoded here, in this frame's commit, and
 		// the request's wait value orders the composition behind it.
 		//
-		// The snapshot is a deferred release on the RSX timeline, so its one
-		// risky moment is the collect that follows this frame's submit below.  That
-		// collect tests the completion event, which this very commit has not yet
-		// signalled (the signal is queued behind the work), so the snapshot cannot
-		// be retired there.  Every later collect runs after the request's hold is
-		// taken in submit_present_request, and is gated by it.
+		// The snapshot took the hand-over hold before its releases were
+		// deferred, so the collect that follows this frame's submit below --
+		// and every later one -- is gated by that hold until the composition
+		// settles it.  The request carries the fence pointer so the worker
+		// settles exactly the hold the snapshot took.
 		const mtl::present_source handover_source =
 			snapshot_present_source(resources.resources, resources.recorder, source);
 
@@ -1489,6 +1495,7 @@ namespace mtl
 
 		mtl::present_request request{};
 		request.source = handover_source;
+		request.release_fence = &resources.resources;
 
 		// The composition draws this snapshot instead of reaching into the
 		// RSX overlay manager from the present thread.
@@ -1797,6 +1804,11 @@ namespace mtl
 		// release fence that nothing would settle.
 		if (!m_present_thread)
 		{
+			if (request.release_fence)
+			{
+				request.release_fence->abandon_external();
+			}
+
 			return false;
 		}
 		//
@@ -1832,9 +1844,11 @@ namespace mtl
 				// EXCISE-END present-drop-notice
 			}
 
-			// Hold the frame's releases from the moment the request is queued.
-			// The composition settles the hold with its own timeline value.
-			if (m_frame_resources)
+			// The snapshot already holds the hand-over (its ring decision
+			// needs the pre-hold fence); only a request that arrives
+			// without one takes it here.  The composition settles the hold
+			// with its own timeline value.
+			if (m_frame_resources && !request.release_fence)
 			{
 				request.release_fence = &m_frame_resources->resources;
 				request.release_fence->hold_external();
