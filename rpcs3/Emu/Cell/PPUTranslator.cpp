@@ -3916,18 +3916,70 @@ void PPUTranslator::LFDUX(ppu_opcode_t op)
 	SetGpr(op.ra, addr);
 }
 
+void PPUTranslator::emit_partial_vector_store(Value* block, Value* off, Value* vec, bool upward)
+{
+	const auto store_piece = [&](u32 bytes, Value* pos)
+	{
+		const auto lanes = 16 / bytes;
+		const auto view = m_ir->CreateBitCast(vec, llvm::FixedVectorType::get(m_ir->getIntNTy(bytes * 8), lanes));
+		const auto value = m_ir->CreateExtractElement(view, m_ir->CreateUDiv(pos, m_ir->getInt64(bytes)));
+		const auto ptr = GetMemory(m_ir->CreateAdd(block, pos));
+		m_ir->CreateAlignedStore(value, ptr, llvm::MaybeAlign{bytes});
+	};
+
+	const auto when = [&](Value* cond, auto&& body)
+	{
+		const auto then_bb = BasicBlock::Create(m_context, "__pvs_then", m_function);
+		const auto next_bb = BasicBlock::Create(m_context, "__pvs_next", m_function);
+		m_ir->CreateCondBr(cond, then_bb, next_bb);
+		m_ir->SetInsertPoint(then_bb);
+		body();
+		m_ir->CreateBr(next_bb);
+		m_ir->SetInsertPoint(next_bb);
+	};
+
+	if (upward)
+	{
+		// off == 0: the whole block.
+		when(m_ir->CreateICmpEQ(off, m_ir->getInt64(0)), [&]
+		{
+			m_ir->CreateAlignedStore(vec, GetMemory(block), llvm::MaybeAlign{16});
+		});
+
+		// pos advances through 1, 2, 4, 8 as each low bit is consumed.
+		Value* pos = off;
+		for (u32 bytes : {1u, 2u, 4u, 8u})
+		{
+			const auto bit = m_ir->CreateAnd(pos, m_ir->getInt64(bytes));
+			const auto pos_now = pos;
+			when(m_ir->CreateICmpNE(bit, m_ir->getInt64(0)), [&] { store_piece(bytes, pos_now); });
+			pos = m_ir->CreateAdd(pos, bit);
+		}
+	}
+	else
+	{
+		// [0, off): 8 at 0 if off&8, then 4 at off&8 if off&4, and so on.
+		Value* pos = m_ir->getInt64(0);
+		for (u32 bytes : {8u, 4u, 2u, 1u})
+		{
+			const auto bit = m_ir->CreateAnd(off, m_ir->getInt64(bytes));
+			const auto pos_now = pos;
+			when(m_ir->CreateICmpNE(bit, m_ir->getInt64(0)), [&] { store_piece(bytes, pos_now); });
+			pos = m_ir->CreateAdd(pos, bit);
+		}
+	}
+}
+
 void PPUTranslator::STVLX(ppu_opcode_t op)
 {
 	const auto addr = op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb);
 	const auto data = pshufb(get_vr<u8[16]>(op.vs), build<u8[16]>(127, 126, 125, 124, 123, 122, 121, 120, 119, 118, 117, 116, 115, 114, 113, 112) + vsplat<u8[16]>(trunc<u8>(value<u64>(addr) & 0xf)));
-	const auto mask = bitcast<bool[16]>(splat<u16>(0xffff) << trunc<u16>(value<u64>(addr) & 0xf));
-	// Merge-store: blend the shifted source into the 16-byte block and store
-	// it whole. The masked store this replaces lowers to many branches and
-	// stores; this form is one load, one select and one store, and the block
-	// cannot straddle two guest pages because it is 16-byte aligned.
-	const auto mem = GetMemory(m_ir->CreateAnd(addr, ~0xfull));
-	const auto old = m_ir->CreateAlignedLoad(GetType<u8[16]>(), mem, llvm::MaybeAlign{16});
-	m_ir->CreateAlignedStore(m_ir->CreateSelect(mask.eval(m_ir), data.eval(m_ir), old), mem, llvm::MaybeAlign{16});
+	const auto block = m_ir->CreateAnd(addr, ~0xfull);
+	const auto off = m_ir->CreateAnd(addr, m_ir->getInt64(0xf));
+
+	// Store-left writes [off, 16) of the aligned block and nothing else: a
+	// neighbouring byte may belong to another thread, an SPU DMA or RSX.
+	emit_partial_vector_store(block, off, data.eval(m_ir), /*upward=*/true);
 
 	// EXCISE-BEGIN fp-stage-store-watch
 	// TODO(excise): level 5; this store bypasses WriteMemory.  The whole
@@ -3965,28 +4017,12 @@ void PPUTranslator::STVRX(ppu_opcode_t op)
 {
 	const auto addr = op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb);
 	const auto data = pshufb(get_vr<u8[16]>(op.vs), build<u8[16]>(255, 254, 253, 252, 251, 250, 249, 248, 247, 246, 245, 244, 243, 242, 241, 240) + vsplat<u8[16]>(trunc<u8>(value<u64>(addr) & 0xf)));
-	const auto mask = bitcast<bool[16]>(trunc<u16>(splat<u64>(0xffff) << (value<u64>(addr) & 0xf) >> 16));
-	// Merge-store, as STVLX: store-right keeps the low bytes of the block and
-	// replaces the rest, so the untouched bytes have to be read back first.
-	//
-	// A 16-byte-aligned store-right stores nothing at all.  The merge-store
-	// form would still read and write the whole block, which is a write the
-	// guest never made: the write tracker reports it, the surface cache
-	// invalidates for it, and into an MMIO window it clobbers the neighbours.
-	// The aligned case therefore skips the block entirely.
-	const auto mem = GetMemory(m_ir->CreateAnd(addr, ~0xfull));
-	const auto offset = m_ir->CreateAnd(addr, m_ir->getInt64(0xf));
+	const auto block = m_ir->CreateAnd(addr, ~0xfull);
+	const auto off = m_ir->CreateAnd(addr, m_ir->getInt64(0xf));
 
-	const auto store_block = BasicBlock::Create(m_context, "__stvrx_store", m_function);
-	const auto store_done = BasicBlock::Create(m_context, "__stvrx_done", m_function);
-	m_ir->CreateCondBr(m_ir->CreateICmpNE(offset, m_ir->getInt64(0)), store_block, store_done);
-
-	m_ir->SetInsertPoint(store_block);
-	const auto old = m_ir->CreateAlignedLoad(GetType<u8[16]>(), mem, llvm::MaybeAlign{16});
-	m_ir->CreateAlignedStore(m_ir->CreateSelect(mask.eval(m_ir), data.eval(m_ir), old), mem, llvm::MaybeAlign{16});
-	m_ir->CreateBr(store_done);
-
-	m_ir->SetInsertPoint(store_done);
+	// Store-right writes [0, off) of the aligned block; off == 0 writes
+	// nothing, and bytes outside the range are never rewritten.
+	emit_partial_vector_store(block, off, data.eval(m_ir), /*upward=*/false);
 
 	// EXCISE-BEGIN fp-stage-store-watch
 	// TODO(excise): level 5; this store bypasses WriteMemory.  The whole
