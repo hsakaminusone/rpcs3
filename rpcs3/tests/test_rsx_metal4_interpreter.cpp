@@ -7,12 +7,16 @@
 #include "Emu/RSX/MTL/MTLShader.h"
 #include "Emu/RSX/MTL/MTLShaderInterpreter.h"
 #include "Emu/RSX/MTL/MTLProgramKey.h"
+#include "Emu/RSX/MTL/MTLProgramPipeline.h"
 #include "Emu/RSX/Program/GLSLCommon.h"
 #include "Emu/RSX/Program/ProgramStateCache.h"
 #include "Emu/RSX/Program/ShaderInterpreter.h"
 #include "Emu/RSX/Program/SPIRVCommon.h"
 
 #include <gtest/gtest.h>
+
+#include <thread>
+#include <vector>
 
 namespace
 {
@@ -306,6 +310,64 @@ TEST(MTLInterpreter, MixedTypeMappingPacksByDimension)
 	{
 		EXPECT_EQ(mapping.global_index(unit), unit);
 	}
+}
+
+TEST(MTLInterpreter, RegeneratedMslIsSafeUnderConcurrency)
+{
+	// After the retained text is dropped, several threads can ask for the
+	// text to compile at once.  Regeneration builds a local under the
+	// translation lock, so every caller sees the same complete text and no
+	// thread writes the shared member.  (Run under ThreadSanitizer this
+	// stays clean; the member-write version raced here.)
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	std::vector<u32> spv;
+	std::string source = mtl::interpreter_cache::build_fragment_source(key);
+	static const bool initialized = []
+	{
+		spirv::initialize_compiler_context();
+		return true;
+	}();
+	(void)initialized;
+	ASSERT_TRUE(spirv::compile_glsl_to_spv(spv, source,
+		glsl::glsl_fragment_program, glsl::glsl_rules_vulkan));
+	ASSERT_FALSE(spv.empty());
+
+	mtl::fragment_program program;
+	program.is_vertex = false;
+	program.spv = spv;
+	program.msl.clear();
+
+	const std::string want = program.msl_for_compile();
+	ASSERT_FALSE(want.empty());
+	EXPECT_EQ(program.msl_for_compile(), want);
+
+	std::atomic<u32> mismatches{ 0 };
+	std::vector<std::thread> workers;
+
+	for (u32 t = 0; t < 8; ++t)
+	{
+		workers.emplace_back([&]
+		{
+			for (u32 i = 0; i < 16; ++i)
+			{
+				if (program.msl_for_compile() != want)
+				{
+					mismatches.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		});
+	}
+
+	for (std::thread& worker : workers)
+	{
+		worker.join();
+	}
+
+	EXPECT_EQ(mismatches.load(std::memory_order_relaxed), 0u);
 }
 
 TEST(MTLInterpreter, VertexSourceCompiles)

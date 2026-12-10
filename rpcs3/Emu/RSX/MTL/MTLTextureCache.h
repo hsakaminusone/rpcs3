@@ -403,13 +403,16 @@ namespace mtl
 		u64 m_readback_pool_bytes = 0;
 		bool m_readback_pool_alive = true;
 		// Scaled by the device memory tier at renderer init (see the setter
-		// below); the base size is the small tier's.
+		// below); the base sizes are the small tier's.
 		u64 m_max_readback_pool_bytes = 32u << 20;
+		u64 m_max_cached_image_bytes = 64u << 20;
 
 	public:
 		void set_memory_tier_multiplier(u32 multiplier)
 		{
-			m_max_readback_pool_bytes = (32ull << 20) * std::max(multiplier, 1u);
+			multiplier = std::max(multiplier, 1u);
+			m_max_readback_pool_bytes = (32ull << 20) * multiplier;
+			m_max_cached_image_bytes = (64ull << 20) * multiplier;
 		}
 
 	private:
@@ -1162,14 +1165,13 @@ namespace mtl
 				return bytes;
 			};
 
-			constexpr u64 max_cached_image_bytes = 64u << 20;
 			u64 cached_bytes = temporary_bytes();
 			const u64 before_cached_bytes = cached_bytes;
 
-			if (m_temporary_surfaces.size() > max_cached_image_pool_size || cached_bytes > max_cached_image_bytes)
+			if (m_temporary_surfaces.size() > max_cached_image_pool_size || cached_bytes > m_max_cached_image_bytes)
 			{
 				for (auto it = m_temporary_surfaces.begin();
-					(m_temporary_surfaces.size() > max_cached_image_pool_size / 2 || cached_bytes > max_cached_image_bytes / 2) &&
+					(m_temporary_surfaces.size() > max_cached_image_pool_size / 2 || cached_bytes > m_max_cached_image_bytes / 2) &&
 					it != m_temporary_surfaces.end();)
 				{
 					if (!(*it)->has_refs())

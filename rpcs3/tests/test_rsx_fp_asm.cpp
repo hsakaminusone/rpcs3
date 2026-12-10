@@ -4,6 +4,7 @@
 #include "Emu/RSX/Program/Assembler/FPASM.h"
 #include "Emu/RSX/Program/Assembler/Passes/FP/RegisterAnnotationPass.h"
 #include "Emu/RSX/Program/Assembler/Passes/FP/RegisterDependencyPass.h"
+#include "Emu/RSX/Program/ProgramStateCache.h"
 #include "Emu/RSX/Program/RSXFragmentProgram.h"
 
 namespace rsx::assembler
@@ -757,5 +758,44 @@ namespace rsx::assembler
 		// Verify state after
 		EXPECT_EQ(get_graph_block(graph, 0)->instructions.size(), 6);
 		EXPECT_EQ(get_graph_block(graph, 0)->epilogue.size(), 0);
+	}
+
+	TEST(TestFPIR, WeightedInstructionCountMultipliesLoopBodies)
+	{
+		// A synthetic guest program, big-endian words as the analyser reads
+		// them: MOV, LOOP x4 { MOV, MOV }, MOV(end).  The loop body counts
+		// once per iteration, the header and the tail once.
+		// Words below are in the loader's representation (what the analyser's
+		// word swap reads): opcode low bits at 16, end at bit 8, the loop
+		// trip count at bits 10-17 of word 2, its end offset likewise in
+		// word 3, and opcode_hi at bit 23 of word 2.
+		const auto mov = [](bool end)
+		{
+			return std::array<u32, 4>{ (1u << 16) | (end ? (1u << 8) : 0u), 0u, 0u, 0u };
+		};
+
+		std::array<u32, 4> loop_word{};
+		loop_word[0] = (3u << 16);                    // LOOP opcode low 6 bits
+		loop_word[2] = (1u << 23) | (4u << 10);       // opcode_hi, rep_count = 4
+		loop_word[3] = (4u << 10);                    // end_offset 4 (<<2 in decoded space)
+
+		std::vector<std::array<u32, 4>> program{ mov(false), loop_word, mov(false), mov(false), mov(true) };
+
+		std::vector<u8> bytes;
+		for (const auto& inst : program)
+		{
+			for (const u32 word : inst)
+			{
+				bytes.push_back(static_cast<u8>(word));
+				bytes.push_back(static_cast<u8>(word >> 8));
+				bytes.push_back(static_cast<u8>(word >> 16));
+				bytes.push_back(static_cast<u8>(word >> 24));
+			}
+		}
+
+		const auto metadata = program_hash_util::fragment_program_utils::analyse_fragment_program(bytes.data());
+
+		EXPECT_TRUE(metadata.has_branch_instructions);
+		EXPECT_EQ(metadata.weighted_instruction_count, 11u);
 	}
 }

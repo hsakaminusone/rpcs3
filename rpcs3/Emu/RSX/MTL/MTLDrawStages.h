@@ -109,10 +109,10 @@ namespace mtl::draw
 		bool interpreter = false;
 		u32 width = 0;
 		u32 height = 0;
-		// The most steps one fragment of this program can issue.  A
-		// flow-control program is charged the interpreter's whole step bound;
-		// a straight-line program its instruction count.  The default is the
-		// bound itself, which reproduces the fixed pixel budget this replaces.
+		// The most steps one fragment of this program can issue: its weighted
+		// instruction count, loop bodies counted per iteration.  The default
+		// is the interpreter's whole step bound, which reproduces the fixed
+		// pixel budget this replaces.
 		u32 cost_per_fragment = 4096;
 	};
 
@@ -133,11 +133,13 @@ namespace mtl::draw
 		// interpreter walks a switch per fragment with no scheduling, so a
 		// submission's cost is its fragment count times the program's
 		// per-fragment step cost.  The budget below is calibrated so a
-		// worst-case program (cost 4096) keeps the half-million-fragment
-		// tiles this plan used before, while a cheap program tiles less and
-		// an expensive one more, on any GPU.
+		// worst-case program (cost at the interpreter's 4096-step bound)
+		// keeps the half-million-fragment tiles this plan used before, while
+		// a cheap program tiles less and an expensive one more, on any GPU.
+		// The cost is clamped to the step bound, so no tile is ever smaller
+		// than the old fixed budget's.
 		constexpr u64 budget_steps = u64{ 1 } << 31;
-		const u64 cost = std::max<u64>(in.cost_per_fragment, 1);
+		const u64 cost = std::clamp<u64>(in.cost_per_fragment, 1, 4096);
 		const u64 tile_pixels = std::max<u64>(budget_steps / cost, 1);
 		const u64 area = static_cast<u64>(in.width) * in.height;
 

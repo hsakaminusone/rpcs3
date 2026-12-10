@@ -156,7 +156,7 @@ namespace mtl
 		// Refuse past 95% of the recommended working set.  Sub-allocations
 		// inside existing heaps do not grow the committed size and stay allowed;
 		// only growing the committed set hits this cap.
-		if (m_owner_device && !m_owner_device->can_allocate(size))
+		if (allocation_counts_against_cap(m_storage) && m_owner_device && !m_owner_device->can_allocate(size))
 		{
 			rsx_log.warning("Metal 4: heap of %llu bytes refused, past 95%% of the working set", size);
 

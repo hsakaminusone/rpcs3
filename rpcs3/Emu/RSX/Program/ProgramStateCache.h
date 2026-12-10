@@ -69,6 +69,13 @@ namespace program_hash_util
 		{
 			u32 program_start_offset;
 			u32 program_ucode_length;
+			// Static execution cost: every instruction weighted by the product
+			// of its enclosing LOOP/REP trip counts (rep_count, from the
+			// instruction itself).  A straight-line program counts once per
+			// instruction; a loop body counts once per iteration.  Saturates
+			// at the caller's cap, so it is an estimate for scheduling, not
+			// a proof of termination.
+			u32 weighted_instruction_count = 0;
 			u32 program_constants_buffer_length;
 			u16 referenced_textures_mask;
 			u16 bx2_texture_reads_mask;

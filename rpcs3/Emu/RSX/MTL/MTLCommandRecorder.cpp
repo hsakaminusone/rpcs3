@@ -3642,12 +3642,13 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// The ring starts small and doubles; a frame that uploads more grows once
 		// rather than paying a heap search per upload.
 		static constexpr u64 initial_capacity = 1u << 20;
-		static constexpr u64 max_capacity = 64u << 20;
+		const u32 tier = m_resources ? m_resources->memory_tier_multiplier() : 1;
+		const u64 max_capacity = (64u << 20) * tier;
 		static constexpr u64 spill_chunk = 16u << 20;
 		// Per-slot spill budget: three slots at 128 MB worst case is acceptable
 		// on an 8 GB machine; unbounded chunks are not.  Larger memory tiers
 		// scale the budget with the machine (still under the working-set cap).
-		const u64 max_spill_per_slot = (128u << 20) * (m_resources ? m_resources->memory_tier_multiplier() : 1);
+		const u64 max_spill_per_slot = (128u << 20) * tier;
 
 		frame_slot& slot = m_slots[m_slot];
 		const u64 align = std::max<u64>(alignment ? alignment : 1u, 1u);

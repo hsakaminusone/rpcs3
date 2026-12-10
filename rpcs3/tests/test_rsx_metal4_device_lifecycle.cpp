@@ -164,6 +164,13 @@ TEST(MTLDeviceLifecycle, CpuTimeoutIsNeverALoss)
 	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::cpu_timeout, true, 0), mtl::loss_action::wait);
 }
 
+TEST(MTLDeviceAllocation, MemorylessStorageIsNotCapped)
+{
+	EXPECT_FALSE(mtl::allocation_counts_against_cap(MTL::StorageMode::StorageModeMemoryless));
+	EXPECT_TRUE(mtl::allocation_counts_against_cap(MTL::StorageMode::StorageModeShared));
+	EXPECT_TRUE(mtl::allocation_counts_against_cap(MTL::StorageMode::StorageModePrivate));
+}
+
 TEST(MTLDeviceAllocation, MemoryTierScalesWithWorkingSet)
 {
 	// The small tier keeps today's pool sizes exactly; larger machines scale up.
