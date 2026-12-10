@@ -1994,10 +1994,10 @@ def cmd_verify(root: Path, build_cmd: str | None, compile_commands: str | None =
     changed = subprocess.run(
         ["git", "-C", str(root), "diff", "--name-only", "-z", "HEAD"],
         capture_output=True)
+    changed_rels: list[str] = []
     if changed.returncode == 0:
-        for rel in changed.stdout.decode("utf-8", "surrogateescape").split("\0"):
-            if not rel:
-                continue
+        changed_rels = [rel for rel in changed.stdout.decode("utf-8", "surrogateescape").split("\0") if rel]
+        for rel in changed_rels:
             p = root / rel
             if not p.is_file():
                 continue
@@ -2030,10 +2030,20 @@ def cmd_verify(root: Path, build_cmd: str | None, compile_commands: str | None =
     # The syntax gate: every Metal unit of this tree must still compile with
     # the diagnostic macros off, using the dev build's commands.  CI passes
     # the dev tree's compile_commands.json here so a scrubbed tree that does
-    # not compile fails before any release cut can use it.
-    if compile_commands and compile_gate(root, compile_commands):
-        print("compile gate failed (see above)")
-        bad = 1
+    # not compile fails before any release cut can use it.  The shared files
+    # this tree changed are gated too: units directly, and a superset of the
+    # units that can include a changed header.
+    if compile_commands:
+        extra_units = {rel for rel in changed_rels if rel.endswith((".cpp", ".mm"))}
+        if any(rel.endswith((".h", ".hpp", ".hxx")) for rel in changed_rels):
+            extra_units |= {
+                rel for rel in files
+                if rel.startswith(("rpcs3/Emu/RSX/", "rpcs3/Emu/Cell/"))
+                and rel.endswith((".cpp", ".mm"))
+            }
+        if compile_gate(root, compile_commands, extra_units):
+            print("compile gate failed (see above)")
+            bad = 1
 
     return bad
 
@@ -2477,12 +2487,17 @@ def dead_settings(transformed: dict[str, str], deleted: set[str]) -> list[tuple[
 # ------------------------------------------------------- compile gate (RE-2)
 
 
-def compile_gate(root: Path, compile_commands: str) -> int:
-    """R-1/RE-2: syntax-check every Metal translation unit of the scrubbed tree.
+def compile_gate(root: Path, compile_commands: str, extra_units=()) -> int:
+    """Syntax-check every Metal translation unit of the scrubbed tree, plus
+    the shared units the scrubber touched.
 
     The commands come from the dev build, so the generated headers resolve; the
     scrubbed tree is put first on the include path, and the diagnostic macros
-    are forced off, which is what the release build sets.
+    are forced off, which is what the release build sets.  `extra_units` are
+    root-relative shared sources (and, for a touched header, a superset of the
+    units that can include it): the scrubber edits shared files too, and a
+    scrubbed shared file that no longer compiles must fail here, not only
+    files under the Metal directory.
     """
     try:
         entries = json.loads(Path(compile_commands).read_text())
@@ -2492,18 +2507,35 @@ def compile_gate(root: Path, compile_commands: str) -> int:
 
     failures = 0
     checked = 0
+    seen: set[Path] = set()
+    extra = {str(u) for u in extra_units}
 
     for entry in entries:
         source = entry.get("file", "")
-        marker = "rpcs3/Emu/RSX/MTL/"
-        if marker not in source or not source.endswith((".cpp", ".mm")):
+        if not source.endswith((".cpp", ".mm")):
             continue
 
-        rel = marker + source.split(marker, 1)[1]
+        marker = "rpcs3/Emu/RSX/MTL/"
+        rel = None
+        if marker in source:
+            rel = marker + source.split(marker, 1)[1]
+        else:
+            for candidate in extra:
+                if source.endswith("/" + candidate):
+                    rel = candidate
+                    break
+            if rel is None:
+                continue
+
         target = root / rel
         if not target.is_file():
             # The scrubber deleted this unit; there is nothing to compile.
             continue
+
+        resolved = target.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
 
         command = entry.get("command")
         if not command:
