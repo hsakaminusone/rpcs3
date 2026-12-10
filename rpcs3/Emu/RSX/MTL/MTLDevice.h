@@ -110,6 +110,25 @@ namespace mtl
 		return allocated + bytes <= cap;
 	}
 
+	// The pool-size multiplier for a device's recommended working set.  The
+	// small tier (the 8 GB class) keeps today's sizes exactly; larger tiers
+	// scale the heap blocks, spill budget and readback pool up with the
+	// machine.  Every scaled size stays under the allocation cap above.
+	inline u32 memory_tier_multiplier(u64 working_set_bytes)
+	{
+		if (working_set_bytes > (48ull << 30))
+		{
+			return 4;
+		}
+
+		if (working_set_bytes > (12ull << 30))
+		{
+			return 2;
+		}
+
+		return 1;
+	}
+
 	// Whether a trim freed less than five percent of what the cache held.
 	// A trim that frees that little twice in a row is not converging, which
 	// is the state the fatal escalation exists for.
@@ -215,6 +234,11 @@ namespace mtl
 		// able to overcommit between checks.
 		bool can_allocate(u64 bytes) const;
 
+		// The pool-size multiplier for this device's memory tier (see
+		// memory_tier_multiplier).  Latched at init from the recommended
+		// working set; 1 until the device exists.
+		u32 memory_tier_multiplier() const { return m_tier_multiplier; }
+
 	private:
 		device() = default;
 		bool init();
@@ -306,6 +330,7 @@ namespace mtl
 		// rather than assumed, and subtracted wherever the total stands in for
 		// "bytes this backend allocated".
 		u64 m_window_counted = 0;
+		u32 m_tier_multiplier = 1;
 
 		// The driver total with the no-copy import removed: what this backend can
 		// actually reclaim.

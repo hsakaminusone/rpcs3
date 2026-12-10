@@ -454,6 +454,7 @@ namespace mtl
 			mtl::note_guest_mapping_range(address, size);
 		});
 		m_frame_resources->textures.set_bc_texture_support(m_frame_resources->resources.supports_bc_texture_compression());
+		m_frame_resources->textures.set_memory_tier_multiplier(m_device->memory_tier_multiplier());
 		if (!m_frame_resources->recorder.init(*m_device, m_frame_resources->resources))
 		{
 			rsx_log.error("Metal 4: the frame command recorder could not be initialized");

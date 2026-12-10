@@ -439,6 +439,8 @@ namespace mtl
 			return false;
 		}
 
+		m_tier_multiplier = ::mtl::memory_tier_multiplier(m_device->recommendedMaxWorkingSetSize());
+
 		// The operating system's own pressure reading, beside the device
 		// totals: the budget ratio alone cannot tell a steady scene that
 		// fits from a machine that is actually out of memory, and only the

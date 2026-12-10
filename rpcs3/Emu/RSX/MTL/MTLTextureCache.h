@@ -439,7 +439,17 @@ namespace mtl
 		std::vector<std::unique_ptr<buffer>> m_readback_buffer_pool;
 		u64 m_readback_pool_bytes = 0;
 		bool m_readback_pool_alive = true;
-		static constexpr u64 max_readback_pool_bytes = 32u << 20;
+		// Scaled by the device memory tier at renderer init (see the setter
+		// below); the base size is the small tier's.
+		u64 m_max_readback_pool_bytes = 32u << 20;
+
+	public:
+		void set_memory_tier_multiplier(u32 multiplier)
+		{
+			m_max_readback_pool_bytes = (32ull << 20) * std::max(multiplier, 1u);
+		}
+
+	private:
 
 		// The pool is consulted for every temporary view, and a linear
 		// walk of up to 256 entries was paid per lookup.  The entries are indexed

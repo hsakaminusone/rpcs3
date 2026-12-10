@@ -257,6 +257,9 @@ namespace mtl
 		// owns the image and returns it through `defer_release`.
 		MTL::Texture* new_transient_texture(MTL::TextureDescriptor* descriptor);
 
+		// The pool-size multiplier for the owning device's memory tier.
+		u32 memory_tier_multiplier() const { return m_owner_device ? m_owner_device->memory_tier_multiplier() : 1; }
+
 		// The one no-copy buffer over the guest block.  A guest address
 		// is the offset into it, so a load needs no staging copy.
 		MTL::Buffer* guest_buffer() const { return m_guest; }

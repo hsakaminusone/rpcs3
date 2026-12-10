@@ -634,8 +634,9 @@ namespace mtl
 		// anything larger than half a block takes a dedicated heap either
 		// way, and idle blocks release after the same grace period.
 		constexpr u64 present_block_size = 8u * 1024u * 1024u;
-		m_shared.init(m_device, MTL::StorageModeShared, present_profile ? present_block_size : shared_block_size, &dev);
-		m_private.init(m_device, MTL::StorageModePrivate, present_profile ? present_block_size : private_block_size, &dev);
+		const u32 tier = dev.memory_tier_multiplier();
+		m_shared.init(m_device, MTL::StorageModeShared, present_profile ? present_block_size : shared_block_size * tier, &dev);
+		m_private.init(m_device, MTL::StorageModePrivate, present_profile ? present_block_size : private_block_size * tier, &dev);
 		m_residency.init(m_device, queue ? queue : dev.queue());
 
 		// Every heap the pools create is published to the persistent set, so heap

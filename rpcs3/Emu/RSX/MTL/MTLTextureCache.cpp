@@ -1395,7 +1395,7 @@ namespace mtl
 
 		const u64 length = staging->value()->length();
 
-		if (m_readback_pool_bytes + length > max_readback_pool_bytes)
+		if (m_readback_pool_bytes + length > m_max_readback_pool_bytes)
 		{
 			// Past the cap the buffer is released here; its handle defers the
 			// GPU-visible release to the completion timeline.

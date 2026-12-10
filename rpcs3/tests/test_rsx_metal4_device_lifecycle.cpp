@@ -164,6 +164,17 @@ TEST(MTLDeviceLifecycle, CpuTimeoutIsNeverALoss)
 	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::cpu_timeout, true, 0), mtl::loss_action::wait);
 }
 
+TEST(MTLDeviceAllocation, MemoryTierScalesWithWorkingSet)
+{
+	// The small tier keeps today's pool sizes exactly; larger machines scale up.
+	EXPECT_EQ(mtl::memory_tier_multiplier(8ull << 30), 1u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(12ull << 30), 1u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(16ull << 30), 2u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(48ull << 30), 2u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(64ull << 30), 4u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(192ull << 30), 4u);
+}
+
 TEST(MTLDeviceAllocation, FullWorkingSetDoesNotFit)
 {
 	// B-13: the cap is 95% of the real device's recommended working set, so the

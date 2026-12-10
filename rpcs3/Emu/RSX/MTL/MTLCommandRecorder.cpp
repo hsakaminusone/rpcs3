@@ -4395,8 +4395,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		static constexpr u64 max_capacity = 64u << 20;
 		static constexpr u64 spill_chunk = 16u << 20;
 		// Per-slot spill budget: three slots at 128 MB worst case is acceptable
-		// on an 8 GB machine; unbounded chunks are not.
-		static constexpr u64 max_spill_per_slot = 128u << 20;
+		// on an 8 GB machine; unbounded chunks are not.  Larger memory tiers
+		// scale the budget with the machine (still under the working-set cap).
+		const u64 max_spill_per_slot = (128u << 20) * (m_resources ? m_resources->memory_tier_multiplier() : 1);
 
 		frame_slot& slot = m_slots[m_slot];
 		const u64 align = std::max<u64>(alignment ? alignment : 1u, 1u);
