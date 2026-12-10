@@ -1580,14 +1580,11 @@ namespace mtl
 			}
 		};
 
-		// The cost of one interpreted fragment: a flow-control program is
-		// charged the interpreter's whole step bound, a straight-line program
-		// its instruction count.  The metadata is maintained by the graph
-		// engine per program, so this is two field reads, not a re-analysis.
-		const u32 fp_instructions = std::max(1u, m_ctx->program.fp_metadata.program_ucode_length / 16);
-		const u32 tile_cost = m_ctx->program.fp_metadata.has_branch_instructions
-			? 4096u
-			: std::min(fp_instructions, 4096u);
+		// The cost of one interpreted fragment: the program's weighted
+		// instruction count (loop bodies counted per iteration), maintained
+		// by the graph engine's per-program analysis.  Two field reads here,
+		// no re-analysis on the draw path.
+		const u32 tile_cost = m_ctx->program.fp_metadata.weighted_instruction_count;
 
 		const draw::tile_plan tiles = draw::plan_tiles({
 			frame.interpreter_active,

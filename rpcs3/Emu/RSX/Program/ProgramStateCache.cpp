@@ -522,12 +522,53 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 		index++;
 	}
 
+	// (program-relative end index, trip count) per enclosing LOOP/REP.
+	std::vector<std::pair<u32, u32>> loop_stack;
+
 	while (true)
 	{
 		const auto inst = v128::loadu(instBuffer, index);
 		const auto d0 = OPDEST::from_be32(inst._u32[0]);
 		const auto opcode_hi = (inst._u32[2] >> 23u) & 0x1u; //:from_be32(inst._u32[2]).opcode_hi
 		const auto opcode = static_cast<rsx::assembler::FP_opcode>(d0.opcode | (opcode_hi << 6));
+
+		// Weight this instruction by its enclosing loops.  A LOOP/REP carries
+		// its trip count and its end offset in src1/src2; the body runs
+		// between them, nested loops multiply.  The stack is popped by
+		// program-relative index, the same coordinates the end offset uses.
+		{
+			const u32 rel = static_cast<u32>(index - (result.program_start_offset / 16));
+
+			while (!loop_stack.empty() && loop_stack.back().first <= rel)
+			{
+				loop_stack.pop_back();
+			}
+
+			u64 multiplier = 1;
+
+			for (const auto& [end_rel, trips] : loop_stack)
+			{
+				multiplier = std::min<u64>(multiplier * trips, 4096);
+			}
+
+			if (result.weighted_instruction_count < (1u << 20))
+			{
+				result.weighted_instruction_count += static_cast<u32>(std::min<u64>(multiplier, (1u << 20) - result.weighted_instruction_count));
+			}
+
+			if (opcode == RSX_FP_OPCODE_LOOP || opcode == RSX_FP_OPCODE_REP)
+			{
+				const auto swap = [](u32 w) { return ((w & 0x00FF00FFu) << 8) | ((w & 0xFF00FF00u) >> 8); };
+				const SRC1 src1{ .HEX = swap(inst._u32[2]) };
+				const SRC2 src2{ .HEX = swap(inst._u32[3]) };
+				const u32 end_rel = src2.end_offset >> 2u;
+
+				if (end_rel > rel)
+				{
+					loop_stack.emplace_back(end_rel, std::max<u32>(src1.rep_count, 1));
+				}
+			}
+		}
 
 		switch (opcode)
 		{
