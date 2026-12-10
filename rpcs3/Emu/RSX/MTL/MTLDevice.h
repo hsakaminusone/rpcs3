@@ -86,6 +86,14 @@ namespace mtl
 	// Bump whenever any shader generator (MSL emitter, GLSL decompilers, interpreters) changes its output.
 	constexpr u32 MTL_GENERATOR_VERSION = 8;
 
+	// Source fingerprint of the generators, supplied by the build.  Parts of
+	// the key below that content hashes cannot see (the version literal above
+	// is bumped by hand) need this so a generator change always busts the
+	// archive, including in release builds that carry no commit hash.
+#ifndef MTL_GENERATOR_FP
+#define MTL_GENERATOR_FP "nogeneratedfp"
+#endif
+
 	// The part of a cache key that changes the generated code: the generator
 	// version, the math mode, and whether vertex position invariance is on.  A
 	// development build also folds in its commit, so an emitter change between

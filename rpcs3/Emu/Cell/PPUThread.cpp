@@ -5869,8 +5869,13 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			// whenever PPUTranslator's emitted code changes -- otherwise the old
 			// object is loaded from cache and the change never runs.  v12 removes
 			// the indirect-branch cache and writes unaligned vector stores as
-			// exact partial stores instead of a read-modify-write.
-			fmt::append(obj_name, "v12" RPCS3_CACHE_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			// exact partial stores instead of a read-modify-write.  The trailing
+			// fingerprint is the translator source hash from the build, so a
+			// later change busts the cache even if nobody bumps the literal.
+#ifndef PPU_TRANSLATOR_FP
+#define PPU_TRANSLATOR_FP "notranslatorfp"
+#endif
+			fmt::append(obj_name, "v12-" PPU_TRANSLATOR_FP RPCS3_CACHE_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())

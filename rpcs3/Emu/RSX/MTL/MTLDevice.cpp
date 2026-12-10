@@ -100,8 +100,10 @@ namespace mtl
 #else
 		// A release carries only the inputs a user can change, so an update that
 		// does not touch the generator keeps its warm cache.  The flavour tag
-		// keeps a dev archive out of a release cache.
-		return fmt::format("g%u-m%u-i%u%s", MTL_GENERATOR_VERSION, math, invariance, RPCS3_CACHE_FLAVOUR);
+		// keeps a dev archive out of a release cache.  The generator
+		// fingerprint changes whenever an emitter source changes.
+		return fmt::format("g%u-m%u-i%u-%s%s", MTL_GENERATOR_VERSION, math, invariance,
+			MTL_GENERATOR_FP, RPCS3_CACHE_FLAVOUR);
 #endif
 	}
 
