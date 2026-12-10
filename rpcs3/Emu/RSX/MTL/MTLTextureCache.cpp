@@ -548,9 +548,13 @@ namespace mtl
 						static_cast<unsigned long long>(plane_pitch) * plane_rows);
 
 					// Earlier layouts may already have written the destination.
-					if (surface* dst_surface = dynamic_cast<surface*>(dst); dst_surface && dst_surface->is_depth_surface())
+					if (surface* dst_surface = dynamic_cast<surface*>(dst); dst_surface)
 					{
-						dst_surface->note_depth_write();
+						cmd.note_surface_write(dst_surface->memory_range);
+						if (dst_surface->is_depth_surface())
+						{
+							dst_surface->note_depth_write();
+						}
 					}
 
 					return;
@@ -632,9 +636,13 @@ namespace mtl
 		}
 
 		// A destination that is a depth surface changed under its mirror.
-		if (surface* dst_surface = dynamic_cast<surface*>(dst); dst_surface && dst_surface->is_depth_surface())
+		if (surface* dst_surface = dynamic_cast<surface*>(dst); dst_surface)
 		{
-			dst_surface->note_depth_write();
+			cmd.note_surface_write(dst_surface->memory_range);
+			if (dst_surface->is_depth_surface())
+			{
+				dst_surface->note_depth_write();
+			}
 		}
 	}
 
@@ -1860,9 +1868,13 @@ namespace mtl
 				if (!encoder && !(encoder = cmd.open_compute()))
 				{
 					// Earlier regions may already have written the destination.
-					if (surface* dst_surface = dynamic_cast<surface*>(dst_image); dst_surface && dst_surface->is_depth_surface())
+					if (surface* dst_surface = dynamic_cast<surface*>(dst_image); dst_surface)
 					{
-						dst_surface->note_depth_write();
+						cmd.note_surface_write(dst_surface->memory_range);
+						if (dst_surface->is_depth_surface())
+						{
+							dst_surface->note_depth_write();
+						}
 					}
 
 					return;
@@ -1939,9 +1951,13 @@ namespace mtl
 		}
 
 		// A destination that is a depth surface changed under its mirror.
-		if (surface* dst_surface = dynamic_cast<surface*>(dst_image); dst_surface && dst_surface->is_depth_surface())
+		if (surface* dst_surface = dynamic_cast<surface*>(dst_image); dst_surface)
 		{
-			dst_surface->note_depth_write();
+			cmd.note_surface_write(dst_surface->memory_range);
+			if (dst_surface->is_depth_surface())
+			{
+				dst_surface->note_depth_write();
+			}
 		}
 	}
 
