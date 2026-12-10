@@ -1212,9 +1212,8 @@ void ppu_remove_hle_instructions(u32 addr, u32 size)
 		return;
 	}
 
-	// Guest code changed: bump the invalidation epoch so nothing cached over this
-	// range may be trusted, and keep the index's coverage so a recompile
-	// can find which compiled module it is replacing.
+	// Guest code changed: bump the invalidation epoch so nothing cached over
+	// this range may be trusted.
 	jit_page::note_invalidated(addr, size);
 
 	auto& jumps = g_fxo->get<ppu_far_jumps_t>();
@@ -3909,13 +3908,6 @@ struct jit_core_allocator
 namespace
 {
 	// Compiled PPU module info
-	// Identity of a compiled module for the page index. Stable within one process,
-	// which is all it needs: nothing persists it.
-	u64 module_key(std::string_view name)
-	{
-		return rpcs3::hash_array(name.data(), name.size());
-	}
-
 	struct jit_module
 	{
 		std::vector<void(*)(u8*, u64)> symbol_resolvers;
@@ -3990,13 +3982,11 @@ namespace
 			to_destroy.symbol_resolvers = std::move(found->second.symbol_resolvers);
 
 			bucket.map.erase(found);
-			jit_page::forget_module(module_key(name));
 
-			// The coverage is gone but the code is not freed until this function
-			// returns, and a link cell into it does not consult the coverage at
-			// all: it only compares the epoch.  Bump it here, before the module
-			// object releases the compiler, so no cached link can tail-call code
-			// that is already gone.
+			// The code is not freed until this function returns, and a link
+			// cell into it only compares the epoch.  Bump it here, before the
+			// module object releases the compiler, so no cached link can
+			// tail-call code that is already gone.
 			jit_page::note_invalidated_all();
 		}
 
@@ -5282,20 +5272,6 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	// Permanently loaded compiled PPU modules (name -> data)
 	const std::string module_name = cache_path + "_" + std::to_string(std::bit_cast<usz>(info.segs[0].ptr));
 	jit_module& jit_mod = g_fxo->get<jit_module_manager>().get(module_name);
-
-	// Record the pages this module covers, so a later code change can find it by
-	// page instead of dropping every module.  Every loaded segment is recorded:
-	// a module's code can sit in a segment after the first, and a change there
-	// has to find this module too.
-	const u64 compiled_key = module_key(module_name);
-
-	for (const auto& seg : info.segs)
-	{
-		if (seg.size)
-		{
-			jit_page::note_compiled(seg.addr, seg.size, compiled_key);
-		}
-	}
 
 	// Compiler instance (deferred initialization)
 	std::vector<std::shared_ptr<jit_compiler>>& jits = jit_mod.pjit;

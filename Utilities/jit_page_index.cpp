@@ -1,129 +1,29 @@
 #include "jit_page_index.h"
 
-#include "mutex.h"
-
-#include <algorithm>
-#include <unordered_map>
-
 namespace jit_page
 {
-	namespace
-	{
-		atomic_t<u64> g_epoch{1};
-
-		struct index_t
-		{
-			shared_mutex mutex;
-			std::unordered_map<page_t, std::vector<u64>> pages;
-
-			void for_each_page(u32 addr, u32 size, auto&& fn)
-			{
-				if (!size)
-				{
-					return;
-				}
-
-				const u64 end = static_cast<u64>(addr) + size - 1;
-				const page_t last = static_cast<page_t>(end >> 12);
-
-				for (page_t page = addr >> 12;; page++)
-				{
-					fn(page);
-
-					if (page == last)
-					{
-						break;
-					}
-				}
-			}
-		};
-
-		index_t& index()
-		{
-			static index_t s_index;
-			return s_index;
-		}
-	}
-
-	u64 epoch() noexcept
-	{
-		return g_epoch;
-	}
-
-	void note_compiled(u32 addr, u32 size, u64 module)
-	{
-		auto& idx = index();
-		std::lock_guard lock(idx.mutex);
-
-		idx.for_each_page(addr, size, [&](page_t page)
-		{
-			auto& modules = idx.pages[page];
-
-			if (std::find(modules.begin(), modules.end(), module) == modules.end())
-			{
-				modules.push_back(module);
-			}
-		});
-	}
-
-	u64 note_invalidated(u32 addr, u32 size)
-	{
-		// The epoch is the whole invalidation: the band is not used to clear
-		// anything, so there is no map to walk and no lock to take.  The pages
-		// keep their modules: the index is what a recompile consults to find the
-		// old implementation, and forget_module() is what removes one.
-		(void)addr;
-		(void)size;
-
-		return ++g_epoch;
-	}
-
-	u64 note_invalidated_all()
-	{
-		return ++g_epoch;
-	}
-
-	std::vector<u64> modules_over(page_t page)
-	{
-		auto& idx = index();
-		reader_lock lock(idx.mutex);
-
-		const auto found = idx.pages.find(page);
-
-		if (found == idx.pages.end())
-		{
-			return {};
-		}
-
-		return found->second;
-	}
-
-	void forget_module(u64 module)
-	{
-		auto& idx = index();
-		std::lock_guard lock(idx.mutex);
-
-		for (auto it = idx.pages.begin(); it != idx.pages.end();)
-		{
-			auto& modules = it->second;
-			modules.erase(std::remove(modules.begin(), modules.end(), module), modules.end());
-
-			if (modules.empty())
-			{
-				it = idx.pages.erase(it);
-				continue;
-			}
-
-			++it;
-		}
-	}
-
-	void reset()
-	{
-		auto& idx = index();
-		std::lock_guard lock(idx.mutex);
-
-		idx.pages.clear();
-		g_epoch = 1;
-	}
+namespace
+{
+	atomic_t<u64> g_epoch{ 1 };
 }
+
+u64 epoch() noexcept
+{
+	return g_epoch;
+}
+
+u64 note_invalidated(u32 /*addr*/, u32 /*size*/)
+{
+	return ++g_epoch;
+}
+
+u64 note_invalidated_all()
+{
+	return ++g_epoch;
+}
+
+void reset()
+{
+	g_epoch = 1;
+}
+} // namespace jit_page
