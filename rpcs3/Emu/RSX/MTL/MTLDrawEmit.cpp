@@ -1477,109 +1477,151 @@ namespace mtl
 		}
 		// EXCISE-END fault-witness-draw
 
-		if (input.has_index_buffer)
+		const auto emit_draw = [&]()
 		{
-			const MTL::IndexType index_type = get_index_type(input.index_type);
-			// The index ring can grow between subdraws; the address is the one this
-			// subdraw's offset belongs to.
-			const MTL::GPUAddress index_buffer_address = index_address + input.index_offset;
-			const u32 type_size = ::get_index_type_size(input.index_type);
-
-			if (draw_plan.mode == draw::encode_mode::instanced)
+			if (input.has_index_buffer)
 			{
-				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
-					index_buffer_address, input.index_length, draw_plan.instance_count, 0, 0);
+				const MTL::IndexType index_type = get_index_type(input.index_type);
+				// The index ring can grow between subdraws; the address is the one this
+				// subdraw's offset belongs to.
+				const MTL::GPUAddress index_buffer_address = index_address + input.index_offset;
+				const u32 type_size = ::get_index_type_size(input.index_type);
+
+				if (draw_plan.mode == draw::encode_mode::instanced)
+				{
+					encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
+						index_buffer_address, input.index_length, draw_plan.instance_count, 0, 0);
+				}
+				else if (draw_plan.mode == draw::encode_mode::single)
+				{
+					encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
+						index_buffer_address, input.index_length, 1, 0, 0);
+				}
+				else
+				{
+					// One draw per clause subrange: a primitive_restart_barrier inside
+					// the clause ends a strip, so the ranges must not join into one
+					// draw.
+					u32 index_offset = 0;
+
+					for (const auto& range : draw_call.get_subranges())
+					{
+						const u32 byte_offset = index_offset * type_size;
+
+						// The subrange comes from the guest, so it can name more indices
+						// than the index buffer still holds.  The resolve stage clamps it
+						// to the bytes that remain.
+						const u32 count = draw::clamped_index_count(
+							draw_call.primitive, range.count, input.index_length, byte_offset, type_size);
+
+						if (!count)
+						{
+							break;
+						}
+
+						MTL::GPUAddress subrange_address = index_buffer_address + byte_offset;
+						const u32 subrange_length = input.index_length - byte_offset;
+
+						// A 16-bit subrange after an odd-count subrange starts at a
+						// 2-byte offset (the restart-enabled case the widen path
+						// cannot take).  Apple's 16-bit out-of-bounds guarantee is
+						// not documented for an offset that is not 32-bit aligned,
+						// so copy just this subrange to an aligned ring span.  The
+						// allocation may grow the ring and retire the buffer the
+						// source bytes live in; that buffer stays valid until the
+						// ring recycles, and the pointer comparison finds it.
+						if ((subrange_address & 3u) != 0)
+						{
+							auto& ring = frame.constants.index_ring();
+							const void* contents_before = ring.data();
+							u32 aligned_offset = 0;
+							void* dst = ring.alloc(static_cast<u64>(count) * type_size, aligned_offset, 4);
+
+							if (!dst)
+							{
+								break;
+							}
+
+							const void* source_base = (ring.data() == contents_before || !contents_before)
+								? contents_before
+								: (ring.retired().empty() ? nullptr : ring.retired().back()->contents());
+							const auto* source = static_cast<const u8*>(source_base);
+
+							if (!source)
+							{
+								break;
+							}
+
+							std::memcpy(dst, source + input.index_offset + byte_offset,
+								static_cast<usz>(count) * type_size);
+							subrange_address = ring.address() + aligned_offset;
+						}
+
+						encoder->drawIndexedPrimitives(primitive, count, index_type, subrange_address,
+							subrange_length, 1, 0, 0);
+						index_offset += count;
+					}
+				}
+			}
+			else if (draw_plan.mode == draw::encode_mode::instanced)
+			{
+				encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, draw_plan.instance_count, 0);
 			}
 			else if (draw_plan.mode == draw::encode_mode::single)
 			{
-				encoder->drawIndexedPrimitives(primitive, input.vertex_draw_count, index_type,
-					index_buffer_address, input.index_length, 1, 0, 0);
+				encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, 1, 0);
 			}
 			else
 			{
-				// One draw per clause subrange: a primitive_restart_barrier inside
-				// the clause ends a strip, so the ranges must not join into one
-				// draw.
-				u32 index_offset = 0;
+				// The non-indexed sibling of the subrange split above
+				//
+				u32 vertex_offset = 0;
 
 				for (const auto& range : draw_call.get_subranges())
 				{
-					const u32 byte_offset = index_offset * type_size;
-
-					// The subrange comes from the guest, so it can name more indices
-					// than the index buffer still holds.  The resolve stage clamps it
-					// to the bytes that remain.
-					const u32 count = draw::clamped_index_count(
-						draw_call.primitive, range.count, input.index_length, byte_offset, type_size);
-
-					if (!count)
-					{
-						break;
-					}
-
-					MTL::GPUAddress subrange_address = index_buffer_address + byte_offset;
-					const u32 subrange_length = input.index_length - byte_offset;
-
-					// A 16-bit subrange after an odd-count subrange starts at a
-					// 2-byte offset (the restart-enabled case the widen path
-					// cannot take).  Apple's 16-bit out-of-bounds guarantee is
-					// not documented for an offset that is not 32-bit aligned,
-					// so copy just this subrange to an aligned ring span.  The
-					// allocation may grow the ring and retire the buffer the
-					// source bytes live in; that buffer stays valid until the
-					// ring recycles, and the pointer comparison finds it.
-					if ((subrange_address & 3u) != 0)
-					{
-						auto& ring = frame.constants.index_ring();
-						const void* contents_before = ring.data();
-						u32 aligned_offset = 0;
-						void* dst = ring.alloc(static_cast<u64>(count) * type_size, aligned_offset, 4);
-
-						if (!dst)
-						{
-							break;
-						}
-
-						const void* source_base = (ring.data() == contents_before || !contents_before)
-							? contents_before
-							: (ring.retired().empty() ? nullptr : ring.retired().back()->contents());
-						const auto* source = static_cast<const u8*>(source_base);
-
-						if (!source)
-						{
-							break;
-						}
-
-						std::memcpy(dst, source + input.index_offset + byte_offset,
-							static_cast<usz>(count) * type_size);
-						subrange_address = ring.address() + aligned_offset;
-					}
-
-					encoder->drawIndexedPrimitives(primitive, count, index_type, subrange_address,
-						subrange_length, 1, 0, 0);
-					index_offset += count;
+					encoder->drawPrimitives(primitive, vertex_offset, range.count, 1, 0);
+					vertex_offset += range.count;
 				}
 			}
-		}
-		else if (draw_plan.mode == draw::encode_mode::instanced)
+		};
+
+		const draw::tile_plan tiles = draw::plan_tiles({
+			frame.interpreter_active,
+			draw_plan.mode == draw::encode_mode::single,
+			static_cast<u32>(frame.last_scissor.width),
+			static_cast<u32>(frame.last_scissor.height) });
+
+		if (!tiles.active())
 		{
-			encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, draw_plan.instance_count, 0);
-		}
-		else if (draw_plan.mode == draw::encode_mode::single)
-		{
-			encoder->drawPrimitives(primitive, 0, input.vertex_draw_count, 1, 0);
+			emit_draw();
 		}
 		else
 		{
-			// The non-indexed sibling of the subrange split above
-			//
-			u32 vertex_offset = 0;
+			const MTL::ScissorRect base = frame.last_scissor;
 
-			for (const auto& range : draw_call.get_subranges())
+			for (u32 row = 0; row < tiles.rows; ++row)
 			{
-				encoder->drawPrimitives(primitive, vertex_offset, range.count, 1, 0);
-				vertex_offset += range.count;
+				const u32 y0 = base.y + static_cast<u32>(static_cast<u64>(base.height) * row / tiles.rows);
+				const u32 y1 = base.y + static_cast<u32>(static_cast<u64>(base.height) * (row + 1) / tiles.rows);
+
+				for (u32 column = 0; column < tiles.columns; ++column)
+				{
+					const u32 x0 = base.x + static_cast<u32>(static_cast<u64>(base.width) * column / tiles.columns);
+					const u32 x1 = base.x + static_cast<u32>(static_cast<u64>(base.width) * (column + 1) / tiles.columns);
+
+					if (x1 <= x0 || y1 <= y0)
+					{
+						continue;
+					}
+
+					encoder->setScissorRect(MTL::ScissorRect{ x0, y0, x1 - x0, y1 - y0 });
+					emit_draw();
+				}
 			}
+
+			// Restore the pass scissor so the encoder-state diff still sees the
+			// value the pass applied.
+			encoder->setScissorRect(base);
 		}
 
 		m_ctx->stats.draw_exec_time += m_profiler.duration();

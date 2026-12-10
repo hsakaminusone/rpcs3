@@ -89,6 +89,69 @@ namespace mtl::draw
 		return out;
 	}
 
+	// A scissor grid that bounds one draw's fragment work.  The driver limits a
+	// single submission's execution time, and an interpreter draw over a large
+	// upscaled target runs its fragment program across every pixel in one
+	// submission.  Re-issuing the same geometry once per tile produces the same
+	// image with each submission's fragment count divided by the grid area; the
+	// repeated vertex stage is negligible for the full-screen geometry this
+	// targets.
+	struct tile_plan
+	{
+		u32 columns = 1;
+		u32 rows = 1;
+
+		bool active() const { return columns > 1 || rows > 1; }
+	};
+
+	struct tile_input
+	{
+		bool interpreter = false;
+		bool single_draw = false;
+		u32 width = 0;
+		u32 height = 0;
+	};
+
+	// Only the interpreter is tiled.  A compiled fragment program is bounded by
+	// its own instruction count, and the draw whose clause is already issued per
+	// range is not one long submission.
+	inline tile_plan plan_tiles(const tile_input& in)
+	{
+		tile_plan out;
+
+		if (!in.interpreter || !in.single_draw)
+		{
+			return out;
+		}
+
+		// Aim each tile at roughly half a million fragments.  The interpreter
+		// walks a switch per fragment with no scheduling, so a full target at a
+		// raised scale can run long enough to trip the driver's per-draw
+		// execution bound; a smaller budget keeps every tile well clear of it
+		// while the extra vertex work stays negligible for the geometry involved.
+		constexpr u64 tile_pixels = 1u << 19;
+		const u64 area = static_cast<u64>(in.width) * in.height;
+
+		if (area <= tile_pixels)
+		{
+			return out;
+		}
+
+		// A square grid, capped at four per axis so the draw count stays bounded
+		// when a large target is also scaled far beyond native.
+		const u64 cells = (area + tile_pixels - 1) / tile_pixels;
+		u32 side = 1;
+
+		while (static_cast<u64>(side) * side < cells && side < 4)
+		{
+			++side;
+		}
+
+		out.columns = side;
+		out.rows = side;
+		return out;
+	}
+
 	// The vertex upload window for one subdraw: the guest vertices the staged
 	// stream must cover.  A converted strip already baked the base into every
 	// index, so its window starts at its own minimum; a plain rebased draw adds

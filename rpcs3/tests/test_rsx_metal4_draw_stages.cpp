@@ -8,12 +8,12 @@
 
 #include "Emu/RSX/MTL/MTLDrawStages.h"
 
-// The draw path's resolve stage (review VI section 7.1).
+// The pure half of the draw path.
 //
 // These tests pin the decisions that used to sit inline in emit_geometry: the
-// host topology, the encode mode, the subrange clamp and the vertex upload
-// window.  They are pure, so no MTL::Device is opened and the file is compiled
-// only on the Metal 4 backend.
+// host topology, the encode mode, the subrange clamp, the vertex upload window
+// and the fragment tile grid.  They are pure, so no MTL::Device is opened and
+// the file is compiled only on the Metal 4 backend.
 
 namespace
 {
@@ -180,6 +180,69 @@ TEST(MTLDrawStages, WindowWrapsAtTheGuestIndexMask)
 	const mtl::draw::window window = mtl::draw::stage_window(in);
 	EXPECT_EQ(window.base, 1u);
 	EXPECT_EQ(window.count, 1u);
+}
+
+TEST(MTLDrawStages, CompiledDrawIsNeverTiled)
+{
+	mtl::draw::tile_input in;
+	in.interpreter = false;
+	in.single_draw = true;
+	in.width = 3840;
+	in.height = 2160;
+
+	EXPECT_FALSE(mtl::draw::plan_tiles(in).active());
+}
+
+TEST(MTLDrawStages, RangedDrawIsNotTiled)
+{
+	// A clause issued per subrange is already several short draws.
+	mtl::draw::tile_input in;
+	in.interpreter = true;
+	in.single_draw = false;
+	in.width = 3840;
+	in.height = 2160;
+
+	EXPECT_FALSE(mtl::draw::plan_tiles(in).active());
+}
+
+TEST(MTLDrawStages, SmallInterpreterDrawIsNotTiled)
+{
+	mtl::draw::tile_input in;
+	in.interpreter = true;
+	in.single_draw = true;
+	in.width = 512;
+	in.height = 512;
+
+	EXPECT_FALSE(mtl::draw::plan_tiles(in).active());
+}
+
+TEST(MTLDrawStages, FullScreenInterpreterDrawIsTiled)
+{
+	mtl::draw::tile_input in;
+	in.interpreter = true;
+	in.single_draw = true;
+	in.width = 1280;
+	in.height = 720;
+
+	const mtl::draw::tile_plan plan = mtl::draw::plan_tiles(in);
+	ASSERT_TRUE(plan.active());
+
+	// Every tile must stay inside the half-million-fragment budget.
+	const u64 tile_area = (1280u / plan.columns) * (720u / plan.rows);
+	EXPECT_LE(tile_area, 1u << 19);
+}
+
+TEST(MTLDrawStages, TileGridIsCappedAtFourPerAxis)
+{
+	mtl::draw::tile_input in;
+	in.interpreter = true;
+	in.single_draw = true;
+	in.width = 7680;
+	in.height = 4320;
+
+	const mtl::draw::tile_plan plan = mtl::draw::plan_tiles(in);
+	EXPECT_EQ(plan.columns, 4u);
+	EXPECT_EQ(plan.rows, 4u);
 }
 
 #endif // RSX_ENABLE_METAL4
