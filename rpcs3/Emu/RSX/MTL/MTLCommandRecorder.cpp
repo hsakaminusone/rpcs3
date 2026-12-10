@@ -36,6 +36,16 @@ namespace mtl
 	// FRAME_PRESENT_TIMEOUT, ten seconds.
 	static constexpr u32 recorder_feedback_timeout = 10;
 
+	std::function<bool()> stop_predicate_for(wait_purpose purpose)
+	{
+		if (purpose == wait_purpose::frame)
+		{
+			return [] { return Emu.IsStopped(); };
+		}
+
+		return {};
+	}
+
 	// The upload ring doubles under a heavy frame, and a 2x growth to
 	// the measured ~390 MB costs 16-64 ms of commit CPU when the new buffer is
 	// published.  A dev run can pre-size every slot's ring instead, which
@@ -2686,7 +2696,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.completion_value <= m_completion_event->signaledValue();
 	}
 
-	bool command_recorder::await_value(u64 value, const char* what, u32 timeout_seconds, u32 max_timeouts)
+	bool command_recorder::await_value(u64 value, const char* what, u32 timeout_seconds, u32 max_timeouts, wait_purpose purpose)
 	{
 		if (!value || !m_completion_event || m_completion_event->signaledValue() >= value)
 		{
@@ -2711,12 +2721,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		counters.gpu_waits.fetch_add(1, std::memory_order_relaxed);
 		const auto wait_start = std::chrono::steady_clock::now();
 
+		std::function<bool()> stopped = stop_predicate_for(purpose);
+
 		const wait_backend backend
 		{
 			[this] { return static_cast<u64>(m_completion_event->signaledValue()); },
 			[this](u64 target, u64 timeout_ms) { m_completion_event->waitUntilSignaledValue(target, timeout_ms); },
 			[this] { return m_lost && m_lost->load(std::memory_order_acquire); },
-			[] { return Emu.IsStopped(); },
+			std::move(stopped),
 			[] { return std::chrono::steady_clock::now(); },
 			// A fault that arrives while this thread waits is processed here,
 			// between the two-millisecond slices, so the loss it latches ends the
@@ -2775,7 +2787,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				}
 
 				// A stopping emulator ends the re-wait too, without a loss report.
-				if (Emu.IsStopped())
+				if (purpose == wait_purpose::frame && Emu.IsStopped())
 				{
 					return false;
 				}
@@ -2863,7 +2875,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			target = std::max(target, slot.completion_value);
 		}
 
-		const bool idle = await_value(target, "shutdown", std::max<u32>(timeout_seconds, 1), 1);
+		const u32 drain_seconds = std::max<u32>(timeout_seconds, 1);
+		const bool idle = await_value(target, "shutdown", drain_seconds, 1, wait_purpose::teardown);
 
 		if (!idle)
 		{
@@ -2875,7 +2888,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			}
 
 			rsx_log.error("Metal 4: the frame ring did not drain in %u s, %u slot(s) still in flight; their objects are leaked rather than released",
-				recorder_feedback_timeout, in_flight);
+				drain_seconds, in_flight);
 		}
 
 		// Releasing a slot whose GPU work is unfinished frees memory the queue may

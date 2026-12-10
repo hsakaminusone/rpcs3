@@ -2550,6 +2550,31 @@ TEST(MTLTimeline, WaitStopsWhenTheEmulatorStops)
 	EXPECT_EQ(waits, 2u);
 }
 
+TEST(MTLTimeline, WaitWithoutAStopPredicateOutlastsTheEmulatorState)
+{
+	// A teardown wait carries no stop predicate, so the contract above must not
+	// depend on one: the signal arriving on a later poll still ends the wait.
+	u64 signaled = 0;
+	u32 polls = 0;
+
+	const mtl::wait_backend backend
+	{
+		[&] { return signaled; },
+		[&](u64 target, u64) { ++polls; signaled = target; },
+		[] { return false; },
+		{},
+		[] { return std::chrono::steady_clock::time_point{}; },
+	};
+
+	EXPECT_EQ(mtl::wait_for_value(backend, 4, 10), mtl::wait_status::signaled);
+	EXPECT_EQ(polls, 1u);
+}
+
+TEST(MTLTimeline, StopPredicateIsEmptyForTeardown)
+{
+	EXPECT_FALSE(static_cast<bool>(mtl::stop_predicate_for(mtl::wait_purpose::teardown)));
+	EXPECT_TRUE(static_cast<bool>(mtl::stop_predicate_for(mtl::wait_purpose::frame)));
+}
 TEST(MTLTimeline, RecoveryBudgetExhaustsOnFourthFaultInWindow)
 {
 	// Four faults inside ten seconds declare loss; a fault after the window

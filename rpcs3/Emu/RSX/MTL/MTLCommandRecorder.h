@@ -805,7 +805,10 @@ namespace mtl
 		// A CPU timeout is not a loss, so the wait keeps going and reports the
 		// long wait.  `max_timeouts` bounds it where teardown must return (zero
 		// means wait until the value is signalled or the lifecycle reports a loss).
-		bool await_value(u64 value, const char* what, u32 timeout_seconds = 10, u32 max_timeouts = 0);
+		// Why the caller waits.  A teardown wait runs during the stop and must
+		// finish its drain, bounded only by its own deadline.
+		bool await_value(u64 value, const char* what, u32 timeout_seconds = 10, u32 max_timeouts = 0,
+			wait_purpose purpose = wait_purpose::frame);
 		bool await_slot(const frame_slot& slot, const char* what);
 
 		// Begin the slot's next command buffer.  This normally never waits: the

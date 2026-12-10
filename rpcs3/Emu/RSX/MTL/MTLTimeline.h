@@ -31,6 +31,20 @@ namespace mtl
 		timeout,  // the caller's bounded deadline expired
 	};
 
+	// Why a recorder waits.  A frame or read-back wait gives up when the
+	// emulator stops, so a guest blocked on the GPU cannot hold the stop.  A
+	// teardown wait runs during the stop and must finish its drain, bounded
+	// only by its own deadline.
+	enum class wait_purpose : u8
+	{
+		frame,
+		teardown,
+	};
+
+	// The stop predicate a wait of this purpose uses.  Empty means the wait
+	// ignores the emulator state.
+	std::function<bool()> stop_predicate_for(wait_purpose purpose);
+
 	struct wait_backend
 	{
 		// The value the GPU has signalled so far.
