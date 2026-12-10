@@ -2906,6 +2906,14 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 	bool command_recorder::shutdown(u32 timeout_seconds)
 	{
+#ifndef NDEBUG
+		// The present recorder is drained by the present thread while it runs;
+		// teardown drains it from the thread that calls shutdown().  That
+		// handoff is legal only because the present thread was joined first
+		// (present_drain() precedes this call), so reseat the drain owner.
+		m_feedback_owner = std::this_thread::get_id();
+#endif
+
 		// EXCISE-BEGIN fault-witness-peer-unregister
 		// Remove the recorder before any Metal object can be released: a peer that
 		// reports a loss while this one shuts down must not read the event below.
