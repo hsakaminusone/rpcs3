@@ -7,6 +7,12 @@
 #include <thread>
 #include <string>
 
+// Guest-memory faults the RSX access-violation handler serviced, process-wide.
+// Counted so a per-second line can report the rate: the fault round trip is
+// microseconds each, and the count decides whether write tracking redesigns
+// are worth their cost.  Reset by the reader that reports it.
+extern atomic_t<u64> g_rsx_faults;
+
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #include <mach/mach.h>

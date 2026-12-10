@@ -1650,7 +1650,7 @@ namespace mtl
 							   "ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B (tex %llu surf %llu clear %llu conv %llu), readback %llu B, "
 							   "pressure %llu evictions %llu, freed surfaces %llu, allocated %llu B, "
 							   "pool waits %llu, readback commits %llu, hint commits %llu, "
-							   "deferred faults %llu, readbacks %llu, unknown formats %llu/%llu",
+							   "deferred faults %llu, readbacks %llu, unknown formats %llu/%llu, guest faults %llu/s",
 					static_cast<unsigned long long>(counters.render_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.compute_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.commits.load(std::memory_order_relaxed)),
@@ -1678,7 +1678,8 @@ namespace mtl
 					static_cast<unsigned long long>(counters.deferred_faults.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.readbacks.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.unknown_surface_formats.load(std::memory_order_relaxed)),
-					static_cast<unsigned long long>(counters.unknown_texture_formats.load(std::memory_order_relaxed)));
+					static_cast<unsigned long long>(counters.unknown_texture_formats.load(std::memory_order_relaxed)),
+					static_cast<unsigned long long>(g_rsx_faults.exchange(0)));
 			}
 		}
 
