@@ -925,8 +925,8 @@ namespace rsx
 		section_protection_strategy protection_strat = section_protection_strategy::lock;
 		u64 mem_hash = 0;
 
-		// Read once when the section is reset, from the running backend's
-		// configuration, so the hash loop never asks which renderer is active.
+		// Read once at construction, from the running backend's configuration,
+		// so the hash loop never asks which renderer is active.
 		bool multilane_hash = false;
 
 		bool locked = false;
@@ -935,7 +935,7 @@ namespace rsx
 
 	public:
 
-		buffered_section() = default;
+		buffered_section();
 		~buffered_section() = default;
 
 		// `requires_page_aligned_protection` is the backend trait for a host

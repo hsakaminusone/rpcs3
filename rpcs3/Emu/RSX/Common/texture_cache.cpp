@@ -48,14 +48,17 @@ namespace rsx
 		ensure(locked_range.is_page_range());
 	}
 
-	void buffered_section::reset(const address_range32& memory_range, bool requires_page_aligned_protection)
+	buffered_section::buffered_section()
 	{
-		ensure(memory_range.valid() && locked == false);
-
 		if (const auto* renderer = get_current_renderer())
 		{
 			multilane_hash = renderer->get_backend_config().supports_multilane_section_hash;
 		}
+	}
+
+	void buffered_section::reset(const address_range32& memory_range, bool requires_page_aligned_protection)
+	{
+		ensure(memory_range.valid() && locked == false);
 
 		cpu_range = address_range32(memory_range);
 		confirmed_range.invalidate();
