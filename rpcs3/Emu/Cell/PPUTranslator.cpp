@@ -642,13 +642,10 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 	{
 		m_ir->CreateStore(Trunc(indirect, GetType<u32>()), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
 
-		// The IBTC check and both exits are emitted at the current insert
-		// point, which is the end of the block.  Repositioning it to just
-		// after the value's definition (the old dependency-chain shortening)
-		// would put the conditional branch in the middle of the block with
+		// Everything is emitted at the current insert point, the end of the
+		// block.  Moving the tail call next to the value's definition would put
 		// the following instructions after its terminator, which the LLVM
 		// verifier rejects.
-
 		const auto emit_call = [&](FunctionCallee target_callee, Value* target_seg0)
 		{
 			const auto c = m_ir->CreateCall(target_callee, {m_exec, m_thread, target_seg0, m_base, GetGpr(0), GetGpr(1), GetGpr(2)});
@@ -657,72 +654,6 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 			m_ir->CreateRetVoid();
 		};
 
-		// A monomorphic cell in front of the dependent table load: the hit
-		// path is one register compare plus one epoch compare, and it needs no
-		// pointer chase, so the branch has a stable predictor input.
-		//
-		// Two PPU threads can run the same module and can fill the same cell with
-		// different targets, so the cell is published under a sequence counter:
-		// an odd count means a writer owns it, and a reader that sees the same
-		// even count before and after its loads knows every field it read came
-		// from one fill.  Without that, a reader that matched the target could
-		// pick up the host entry another writer had just installed for its own
-		// target, and tail-call the wrong guest function.  A writer that loses
-		// the counter to another thread skips the fill instead of spinning: the
-		// miss path is what this cache replaced, so nothing is lost.
-		constexpr u32 ibtc_seq = 0;    // 0
-		constexpr u32 ibtc_target = 1; // 1 guest target
-		constexpr u32 ibtc_host = 2;   // 2 host entry
-		constexpr u32 ibtc_seg = 3;    // 3 segment base
-		constexpr u32 ibtc_epoch = 4;  // 4 epoch the entry was resolved in
-		constexpr u32 ibtc_words = 8;  // one 64-byte cell per site
-
-		if (!m_ibtc)
-		{
-			const auto cell_type = ArrayType::get(GetType<u64>(), ibtc_words);
-			const auto array_type = ArrayType::get(cell_type, ibtc_sites);
-			m_ibtc = new GlobalVariable(*m_module, array_type, false, GlobalValue::InternalLinkage, ConstantAggregateZero::get(array_type), "__ibtc");
-			// One cell per cache line: a fill must not invalidate a neighbour's line.
-			m_ibtc->setAlignment(llvm::Align(64));
-		}
-
-		const u32 site = m_ibtc_site++ % ibtc_sites;
-		const auto cell = m_ir->CreateConstGEP2_64(m_ibtc->getValueType(), m_ibtc, 0, site);
-		const auto cell_field = [&](u32 index) { return m_ir->CreateConstGEP2_64(ArrayType::get(GetType<u64>(), ibtc_words), cell, 0, index); };
-		const auto load_cell = [&](u32 index, AtomicOrdering order)
-		{
-			const auto inst = m_ir->CreateAlignedLoad(GetType<u64>(), cell_field(index), llvm::MaybeAlign{8});
-			inst->setAtomic(order);
-			return inst;
-		};
-		const auto store_cell = [&](u32 index, Value* value)
-		{
-			const auto inst = m_ir->CreateAlignedStore(value, cell_field(index), llvm::MaybeAlign{8});
-			inst->setAtomic(AtomicOrdering::Release);
-		};
-
-		const auto hit = BasicBlock::Create(m_context, "__ibtc_hit", m_function);
-		const auto miss = BasicBlock::Create(m_context, "__ibtc_miss", m_function);
-
-		// Read the whole entry inside one sequence window.  The ordered loads keep
-		// the sequence read on both sides of the fields, which is what makes the
-		// comparison between them meaningful.
-		const auto seq_before = load_cell(ibtc_seq, AtomicOrdering::SequentiallyConsistent);
-		const auto cell_target = load_cell(ibtc_target, AtomicOrdering::Acquire);
-		const auto cell_epoch = load_cell(ibtc_epoch, AtomicOrdering::Acquire);
-		const auto cell_host = load_cell(ibtc_host, AtomicOrdering::Acquire);
-		const auto cell_seg = load_cell(ibtc_seg, AtomicOrdering::Acquire);
-		const auto seq_after = load_cell(ibtc_seq, AtomicOrdering::SequentiallyConsistent);
-
-		const auto epoch_now = Call(GetType<u64>(), "__ibtc_epoch");
-		const auto same_target = m_ir->CreateICmpEQ(cell_target, indirect);
-		const auto same_epoch = m_ir->CreateICmpEQ(cell_epoch, epoch_now);
-		const auto seq_even = m_ir->CreateICmpEQ(m_ir->CreateAnd(seq_before, m_ir->getInt64(1)), m_ir->getInt64(0));
-		const auto seq_stable = m_ir->CreateICmpEQ(seq_before, seq_after);
-		m_ir->CreateCondBr(m_ir->CreateAnd(seq_even, m_ir->CreateAnd(seq_stable, m_ir->CreateAnd(same_target, same_epoch))), hit, miss, m_md_likely);
-
-		// Miss: resolve through the execution table, then fill the cell for next time.
-		m_ir->SetInsertPoint(miss);
 		const auto pos = m_ir->CreateShl(indirect, 1);
 		const auto ptr = m_ir->CreatePtrAdd(m_exec, pos);
 		const auto val = m_ir->CreateLoad(get_type<u64>(), ptr);
@@ -735,47 +666,7 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 		const auto seg_val = m_ir->CreateZExt(m_ir->CreateLoad(get_type<u16>(), seg_ptr), get_type<u64>());
 		seg0 = m_ir->CreateShl(seg_val, 13);
 
-		{
-			// Take the cell: valid only from an even count, and only if it is
-			// still that count.  A refusal leaves the cell for the thread that
-			// owns it and costs this call nothing but a miss next time.
-			const auto cell_seq_now = load_cell(ibtc_seq, AtomicOrdering::Acquire);
-			const auto cell_free = m_ir->CreateICmpEQ(m_ir->CreateAnd(cell_seq_now, m_ir->getInt64(1)), m_ir->getInt64(0));
-			const auto owned = BasicBlock::Create(m_context, "__ibtc_fill", m_function);
-			const auto done = BasicBlock::Create(m_context, "__ibtc_done", m_function);
-			m_ir->CreateCondBr(cell_free, owned, done);
-
-			m_ir->SetInsertPoint(owned);
-			const auto take = m_ir->CreateAtomicCmpXchg(cell_field(ibtc_seq), cell_seq_now,
-				m_ir->CreateAdd(cell_seq_now, m_ir->getInt64(1)), llvm::MaybeAlign{8},
-				AtomicOrdering::SequentiallyConsistent, AtomicOrdering::Acquire);
-
-			const auto won = m_ir->CreateICmpEQ(m_ir->CreateExtractValue(take, 1), m_ir->getInt1(true));
-			const auto filling = BasicBlock::Create(m_context, "__ibtc_owned", m_function);
-			m_ir->CreateCondBr(won, filling, done);
-
-			m_ir->SetInsertPoint(filling);
-			store_cell(ibtc_host, val);
-			store_cell(ibtc_seg, seg0);
-			store_cell(ibtc_epoch, epoch_now);
-			store_cell(ibtc_target, indirect);
-
-			// Odd to even: the entry is complete and readable from here.
-			{
-				const auto inst = m_ir->CreateAlignedStore(m_ir->CreateAdd(cell_seq_now, m_ir->getInt64(2)), cell_field(ibtc_seq), llvm::MaybeAlign{8});
-				inst->setAtomic(AtomicOrdering::Release);
-			}
-
-			m_ir->CreateBr(done);
-			m_ir->SetInsertPoint(done);
-		}
-
 		emit_call(callee, seg0);
-
-		// Hit: tail-call the cached entry with the cached segment base.
-		m_ir->SetInsertPoint(hit);
-		emit_call(FunctionCallee(type, m_ir->CreateIntToPtr(cell_host, get_type<u8*>())), cell_seg);
-
 		return;
 	}
 

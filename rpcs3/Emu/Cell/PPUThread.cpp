@@ -23,11 +23,6 @@
 #include "Utilities/jit_page_index.h"
 #include "Utilities/subpage_map.h"
 
-// The epoch the indirect-branch cache validates against.
-static u64 get_ibtc_epoch()
-{
-	return jit_page::epoch();
-}
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
 #include "PPUModule.h"
@@ -3998,10 +3993,10 @@ namespace
 			jit_page::forget_module(module_key(name));
 
 			// The coverage is gone but the code is not freed until this function
-			// returns, and a link cell or IBTC entry into it does not consult the
-			// coverage at all: it only compares the epoch.  Bump it here, before
-			// the module object releases the compiler, so no cached link can
-			// tail-call code that is already gone.
+			// returns, and a link cell into it does not consult the coverage at
+			// all: it only compares the epoch.  Bump it here, before the module
+			// object releases the compiler, so no cached link can tail-call code
+			// that is already gone.
 			jit_page::note_invalidated_all();
 		}
 
@@ -5234,7 +5229,6 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{ "__read_maybe_mmio32", reinterpret_cast<u64>(+ppu_read_mmio_aware_u32) },
 			{ "__write_maybe_mmio32", reinterpret_cast<u64>(+ppu_write_mmio_aware_u32) },
 			{ "__subpage_fault", reinterpret_cast<u64>(+vm::handle_guest_subpage_fault) },
-			{ "__ibtc_epoch", reinterpret_cast<u64>(+get_ibtc_epoch) },
 			{ "__vrefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrefp>) },
 			{ "__vrsqrtefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrsqrtefp>) },
 			{ "__vexptefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vexptefp>) },
@@ -5897,9 +5891,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			// Write version, hash, CPU, settings.  The hash covers the guest
 			// module bytes, not the translator, so this literal must be bumped
 			// whenever PPUTranslator's emitted code changes -- otherwise the old
-			// object is loaded from cache and the change never runs.  v11 emits
-			// the store hook only when a watch is active; v10 always emitted it.
-			fmt::append(obj_name, "v11" RPCS3_CACHE_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			// object is loaded from cache and the change never runs.  v12 removes
+			// the indirect-branch cache and writes unaligned vector stores as
+			// exact partial stores instead of a read-modify-write.
+			fmt::append(obj_name, "v12" RPCS3_CACHE_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())

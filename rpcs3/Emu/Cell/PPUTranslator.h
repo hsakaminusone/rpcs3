@@ -88,12 +88,6 @@ class PPUTranslator final : public cpu_translator
 	// untouched, because they may belong to another thread, an SPU DMA or RSX.
 	void emit_partial_vector_store(llvm::Value* block, llvm::Value* off, llvm::Value* vec, bool upward);
 
-	// Monomorphic indirect-branch cache. One cell per indirect site, in the
-	// module's own data, trusted only while the invalidation epoch it was
-	// filled at still matches.
-	llvm::GlobalVariable* m_ibtc{};
-	u32 m_ibtc_site = 0;
-	static constexpr u32 ibtc_sites = 64;
 #define DEF_VALUE(loc, glb, pos)\
 	llvm::Value*& loc = m_locals[pos];\
 	llvm::Value*& glb = m_globals[pos];
