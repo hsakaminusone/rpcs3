@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -127,11 +128,23 @@ namespace mtl
 		std::vector<u32> constant_offsets;
 
 		shader_program() = default;
-		~shader_program();
+		virtual ~shader_program();
 		shader_program(const shader_program&) = delete;
 		shader_program& operator=(const shader_program&) = delete;
 		shader_program(shader_program&& other) noexcept;
 		shader_program& operator=(shader_program&& other) noexcept;
+
+		// Produce the SPIR-V and MSL from the guest program stored at creation.
+		// The translation runs once, on a compiler worker; the draw path only
+		// observes the state.  Returns whether the stage translated.
+		bool translate() const;
+
+		// True once translation finished successfully.  The reflected colour
+		// mask and the constant map are only read after this turns true.
+		bool translation_ready() const noexcept
+		{
+			return m_translation_state.load(std::memory_order_acquire) == 2;
+		}
 
 		MTL::Library* library() const noexcept;
 		library_state library_compilation_state() const noexcept;
@@ -172,6 +185,9 @@ namespace mtl
 		void regenerate_msl_source() const;
 
 	private:
+		// The stage body.  Runs under m_translation_mutex, once per program.
+		virtual bool translate_impl() = 0;
+
 		// Mutable: build_pipeline receives the program by const reference
 		// and the library is created there.  Several
 		// preload workers reach one program through different pipelines, so the
@@ -179,17 +195,32 @@ namespace mtl
 		// it and is not held across the compiler call.
 		mutable std::shared_ptr<library_slot> m_library_slot = std::make_shared<library_slot>();
 		mutable std::atomic<u32> m_job_refs{0};
+		// 0 pending, 1 in progress, 2 done, 3 failed.  The published store is a
+		// release, so the fields the translation wrote are visible to a reader
+		// that observes 2.
+		mutable std::atomic<u8> m_translation_state{0};
+		mutable std::mutex m_translation_mutex;
 	};
 
 	// The vertex program also carries the constant relocation table that the
 	// shared constant upload consumes.
 	struct vertex_program : shader_program, rsx::VertexProgramBase
 	{
+		// The guest program the translation reads.  Held only until the worker
+		// translates it, so the steady state carries the text and no input copy.
+		mutable std::optional<RSXVertexProgram> pending;
+
+		bool translate_impl() override;
 	};
 
 	struct fragment_program : shader_program
 	{
 		u32 id = 0;
+
+		// The guest program the translation reads; see vertex_program::pending.
+		mutable std::optional<RSXFragmentProgram> pending;
+
+		bool translate_impl() override;
 
 		// EXCISE-BEGIN fp-ucode-image
 		// TODO(excise): level 5; the identity of the ucode image the program was
@@ -396,6 +427,9 @@ namespace mtl
 			char error[256]{};
 			u8 attempts = 0;
 			std::chrono::steady_clock::time_point retry_at{};
+			// Which stages already have a translation-plus-library task queued, so
+			// the next clause does not queue the same stage again.
+			bool library_queued[2] = {};
 
 			void finish_link(MTL::RenderPipelineState* value, NS::Error* error_object);
 		};

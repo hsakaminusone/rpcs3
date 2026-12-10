@@ -439,7 +439,7 @@ namespace mtl
 	}
 
 	shader_program::shader_program(shader_program&& other) noexcept
-		: spv(std::move(other.spv)), msl(std::move(other.msl)), color_output_mask(other.color_output_mask), constant_offsets(std::move(other.constant_offsets)), m_library_slot(std::move(other.m_library_slot))
+		: spv(std::move(other.spv)), msl(std::move(other.msl)), color_output_mask(other.color_output_mask), constant_offsets(std::move(other.constant_offsets)), m_library_slot(std::move(other.m_library_slot)), m_translation_state(other.m_translation_state.load(std::memory_order_acquire))
 	{
 	}
 
@@ -459,7 +459,47 @@ namespace mtl
 		color_output_mask = other.color_output_mask;
 		constant_offsets = std::move(other.constant_offsets);
 		m_library_slot = std::move(other.m_library_slot);
+		m_translation_state.store(other.m_translation_state.load(std::memory_order_acquire), std::memory_order_release);
 		return *this;
+	}
+
+	bool shader_program::translate() const
+	{
+		u8 state = m_translation_state.load(std::memory_order_acquire);
+
+		if (state == 2)
+		{
+			return true;
+		}
+
+		if (state == 3)
+		{
+			return false;
+		}
+
+		// Two pipelines can name one stage, so the second worker waits for the
+		// first instead of translating the same ucode twice.
+		std::lock_guard lock(m_translation_mutex);
+
+		state = m_translation_state.load(std::memory_order_acquire);
+
+		if (state == 2)
+		{
+			return true;
+		}
+
+		if (state == 3)
+		{
+			return false;
+		}
+
+		m_translation_state.store(1, std::memory_order_release);
+		// The translation writes the reflection and the text, which are
+		// logically part of the const view, so the const entry point owns the
+		// mutation and the state machine serializes it.
+		const bool translated = const_cast<shader_program*>(this)->translate_impl();
+		m_translation_state.store(translated ? 2 : 3, std::memory_order_release);
+		return translated;
 	}
 
 	MTL::Library* shader_program::library() const noexcept
@@ -581,6 +621,14 @@ namespace mtl
 			}
 
 			return settled == library_state::ready;
+		}
+
+		// A synchronous build has no worker to translate for it, but a draw may
+		// already have queued the same stage; translate() then waits for it
+		// rather than translating the ucode twice.
+		if (!translate())
+		{
+			return false;
 		}
 
 		regenerate_msl_source();
@@ -846,8 +894,26 @@ namespace mtl
 			return false;
 		}
 
+		// The worker translates the guest program first; only then is there text
+		// to compile.  A failed translation latches the slot so the job publishes
+		// the failure instead of queueing it again on every clause.
+		if (!program.translate())
+		{
+			const u64 failed_generation = slot->begin(0);
+			if (failed_generation)
+			{
+				slot->finish(nullptr, nullptr, failed_generation);
+			}
+			return false;
+		}
+
 		// A resubmit after the text was dropped regenerates it from spv.
 		program.regenerate_msl_source();
+
+		if (program.msl.empty())
+		{
+			return false;
+		}
 
 		const u64 generation = slot->begin(program.msl.size());
 		if (!generation)
@@ -940,7 +1006,21 @@ namespace mtl
 		owner->descriptor = MTL4::RenderPipelineDescriptor::alloc()->init();
 		owner->descriptor->setVertexFunctionDescriptor(owner->vertex_function);
 		owner->descriptor->setFragmentFunctionDescriptor(owner->fragment_function);
-		apply_pipeline_properties(owner->descriptor, work->id.properties);
+
+		// The translation has finished by now, so the descriptor can drop the
+		// write masks of attachments the fragment program never writes.  The
+		// cache key keeps the guest mask, which the draw path forms before the
+		// worker has the reflection.
+		pipeline_properties effective = work->id.properties;
+		for (u32 index = 0; index < effective.write_mask.size(); ++index)
+		{
+			if ((work->fragment->color_output_mask & (1u << index)) == 0)
+			{
+				effective.write_mask[index] = MTL::ColorWriteMaskNone;
+			}
+		}
+
+		apply_pipeline_properties(owner->descriptor, effective);
 
 		owner->options = nullptr;
 		if (work->context.options)
@@ -1054,8 +1134,9 @@ namespace mtl
 					const shader_program* programs[2] = { work->vertex, work->fragment };
 					bool ready = true;
 
-					for (const shader_program* program : programs)
+					for (u32 index = 0; index < 2; ++index)
 					{
+						const shader_program* program = programs[index];
 						const library_state state = program->library_compilation_state();
 
 						if (state == library_state::failed)
@@ -1067,9 +1148,26 @@ namespace mtl
 							break;
 						}
 
-						if (state == library_state::absent)
+						if (state == library_state::absent && !work->library_queued[index])
 						{
-							submit_library(*program, work->context.compiler);
+							work->library_queued[index] = true;
+
+							// The guest program is still untranslated here.  Both the
+							// translation and the library start are compiler work, so
+							// they run on the link pool while the draw path keeps
+							// recording.  The job holds the programs it names.
+							if (!enqueue_link([this, work, program, compiler = work->context.compiler]
+							{
+								NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+								submit_library(*program, compiler);
+								pool->release();
+							}))
+							{
+								std::strncpy(work->error, "library worker stopped", sizeof(work->error) - 1);
+								work->phase.store(job_phase::link_failed, std::memory_order_release);
+								ready = false;
+								break;
+							}
 						}
 
 						if (program->library_compilation_state() != library_state::ready)
@@ -1115,6 +1213,10 @@ namespace mtl
 						// this the retry sees `failed` and gives up immediately.
 						work->vertex->reset_library_latch();
 						work->fragment->reset_library_latch();
+						// The reset stages must be queued again, or the job would
+						// wait for a task nobody starts.
+						work->library_queued[0] = false;
+						work->library_queued[1] = false;
 						work->phase.store(job_phase::libraries, std::memory_order_release);
 					}
 					else if (work->attempts >= 3 && libraries_done)
@@ -1345,8 +1447,6 @@ namespace mtl
 
 	void MTLTraits::recompile_vertex_program(const RSXVertexProgram& program, vertex_program_type& data, usz id)
 	{
-		// TODO(excise): level 1; block timer.
-		MTL_PERF_SCOPE(1, "program/compile vertex");
 		data.id = static_cast<u32>(id);
 		data.is_vertex = true;
 		data.spv.clear();
@@ -1355,30 +1455,51 @@ namespace mtl
 		data.constant_ids.clear();
 		data.has_indexed_constants = false;
 
+		// The cache miss only copies the guest program.  The worker that builds
+		// the pipeline translates it, so the RSX thread never decompiles,
+		// glslangs or cross-compiles.
+		data.pending = program;
+	}
+
+	bool vertex_program::translate_impl()
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "program/compile vertex");
+
+		if (!pending)
+		{
+			return false;
+		}
+
 		// Vulkan-rule GLSL: glslang needs it to reach SPIR-V.
-		std::string glsl = decompile_vertex_program(program, data.constant_ids, data.has_indexed_constants);
+		std::string glsl = decompile_vertex_program(*pending, constant_ids, has_indexed_constants);
 		if (glsl.empty())
 		{
-			rsx_log.error("Metal: the vertex decompile produced no GLSL (vp id %u)", data.id);
-			return;
+			rsx_log.error("Metal: the vertex decompile produced no GLSL (vp id %u)", id);
+			pending.reset();
+			return false;
 		}
 
-		if (!spirv::compile_glsl_to_spv(data.spv, glsl, ::glsl::glsl_vertex_program, ::glsl::glsl_rules_vulkan))
+		if (!spirv::compile_glsl_to_spv(spv, glsl, ::glsl::glsl_vertex_program, ::glsl::glsl_rules_vulkan))
 		{
-			rsx_log.error("Metal: vertex SPIR-V compilation failed (vp id %u)", data.id);
-			data.spv.clear();
-			return;
+			rsx_log.error("Metal: vertex SPIR-V compilation failed (vp id %u)", id);
+			spv.clear();
+			pending.reset();
+			return false;
 		}
 
-		if (!spv_to_msl(data.spv, true, data.msl, &data.color_output_mask))
+		if (!spv_to_msl(spv, true, msl, &color_output_mask))
 		{
-			rsx_log.error("Metal: vertex MSL translation failed (vp id %u)", data.id);
+			rsx_log.error("Metal: vertex MSL translation failed (vp id %u)", id);
+			spv.clear();
+			pending.reset();
+			return false;
 		}
 
-		write_program_log("Vertex", data.id, glsl, data.msl);
+		write_program_log("Vertex", id, glsl, msl);
 
 		// TODO(excise): level 3; the vertex build reached the MSL stage.
-		MTL_NOTE(3, "program/compile vertex, vp id %u, msl bytes %zu", data.id, data.msl.size());
+		MTL_NOTE(3, "program/compile vertex, vp id %u, msl bytes %zu", id, msl.size());
 		// TODO(excise): level 2; the vertex build ran.
 		MTL_PROBE_LATCH(2, "shader/vertex build");
 
@@ -1386,15 +1507,16 @@ namespace mtl
 		// TODO(excise): level 5; writes the vertex GLSL and MSL.
 		if (::mtl::probe::at_least(5))
 		{
-			diagnostic_dump_program("vs", data.id, glsl, data.msl);
+			diagnostic_dump_program("vs", id, glsl, msl);
 		}
 #endif
+
+		pending.reset();
+		return true;
 	}
 
 	void MTLTraits::recompile_fragment_program(const RSXFragmentProgram& program, fragment_program_type& data, usz id)
 	{
-		// TODO(excise): level 1; block timer.
-		MTL_PERF_SCOPE(1, "program/compile fragment");
 		data.id = static_cast<u32>(id);
 		data.is_vertex = false;
 		data.spv.clear();
@@ -1402,11 +1524,26 @@ namespace mtl
 		data.color_output_mask = 0;
 		data.constant_offsets.clear();
 
-		std::string glsl = decompile_fragment_program(program, data.constant_offsets, data.id);
+		// The cache miss only copies the guest program; see the vertex sibling.
+		data.pending = RSXFragmentProgram::clone(program);
+	}
+
+	bool fragment_program::translate_impl()
+	{
+		// TODO(excise): level 1; block timer.
+		MTL_PERF_SCOPE(1, "program/compile fragment");
+
+		if (!pending)
+		{
+			return false;
+		}
+
+		std::string glsl = decompile_fragment_program(*pending, constant_offsets, id);
 		if (glsl.empty())
 		{
-			rsx_log.error("Metal: the fragment decompile produced no GLSL (fp id %u)", data.id);
-			return;
+			rsx_log.error("Metal: the fragment decompile produced no GLSL (fp id %u)", id);
+			pending.reset();
+			return false;
 		}
 
 #if MTL_DEBUG_LOGS
@@ -1416,17 +1553,17 @@ namespace mtl
 		// bytes.  Bounded: the last 16 dwords, which is where a fragment program's
 		// trailing literals live, plus the hash of the whole program.
 		{
-			const u32 length = program.ucode_length;
-			const u8* base = static_cast<const u8*>(program.get_data());
+			const u32 length = pending->ucode_length;
+			const u8* base = static_cast<const u8*>(pending->get_data());
 			const u32 words = std::min<u32>(length / 4, 16);
 
-			data.diagnostic_ucode_hash = base ? probe::fnv1a(base, length) : 0;
-			data.diagnostic_ucode_offset = program.offset;
-			data.diagnostic_ucode_length = length;
+			diagnostic_ucode_hash = base ? probe::fnv1a(base, length) : 0;
+			diagnostic_ucode_offset = pending->offset;
+			diagnostic_ucode_length = length;
 
 			for (u32 i = 0; i < words; ++i)
 			{
-				std::memcpy(&data.diagnostic_ucode_tail[i], base + length - (words - i) * 4, 4);
+				std::memcpy(&diagnostic_ucode_tail[i], base + length - (words - i) * 4, 4);
 			}
 		}
 		// EXCISE-END fp-ucode-image
@@ -1439,59 +1576,62 @@ namespace mtl
 		{
 			std::error_code dump_error;
 			std::filesystem::create_directories(probe::dump_directory(), dump_error);
-			std::ofstream(std::string(probe::dump_directory()) + "/fp-" + std::to_string(data.id) + ".pre.glsl") << glsl;
+			std::ofstream(std::string(probe::dump_directory()) + "/fp-" + std::to_string(id) + ".pre.glsl") << glsl;
 		}
 #endif
 
-		if (!spirv::compile_glsl_to_spv(data.spv, glsl, ::glsl::glsl_fragment_program, ::glsl::glsl_rules_vulkan))
+		if (!spirv::compile_glsl_to_spv(spv, glsl, ::glsl::glsl_fragment_program, ::glsl::glsl_rules_vulkan))
 		{
-			rsx_log.error("Metal: fragment SPIR-V compilation failed (fp id %u)", data.id);
-			data.spv.clear();
-			return;
+			rsx_log.error("Metal: fragment SPIR-V compilation failed (fp id %u)", id);
+			spv.clear();
+			pending.reset();
+			return false;
 		}
 
-		if (!spv_to_msl(data.spv, false, data.msl, &data.color_output_mask))
+		if (!spv_to_msl(spv, false, msl, &color_output_mask))
 		{
-			rsx_log.error("Metal: fragment MSL translation failed (fp id %u)", data.id);
+			rsx_log.error("Metal: fragment MSL translation failed (fp id %u)", id);
+			spv.clear();
+			pending.reset();
+			return false;
 		}
 
-		write_program_log("Fragment", data.id, glsl, data.msl);
+		write_program_log("Fragment", id, glsl, msl);
 
 		// TODO(excise): level 3; the fragment build reached the MSL stage.
-		MTL_NOTE(3, "program/compile fragment, fp id %u, msl bytes %zu", data.id, data.msl.size());
+		MTL_NOTE(3, "program/compile fragment, fp id %u, msl bytes %zu", id, msl.size());
 		// TODO(excise): level 2; the fragment build ran.
 		MTL_PROBE_LATCH(2, "shader/fragment build");
 
 		// TODO(excise): level 5; the MSL source of the first fragments, as one block.
-		if (data.id < 4)
+		if (id < 4)
 		{
-			MTL_NOTE_DUMP(5, data.msl.c_str());
+			MTL_NOTE_DUMP(5, msl.c_str());
 		}
 
 #if MTL_DEBUG_LOGS
 		// TODO(excise): level 5; writes the fragment GLSL and MSL.
 		if (::mtl::probe::at_least(5))
 		{
-			diagnostic_dump_program("fp", data.id, glsl, data.msl);
+			diagnostic_dump_program("fp", id, glsl, msl);
 
 			// TODO(excise): level 5; the ucode the constant map indexes.
-			diagnostic_dump_fragment_constants(program, data.id, data.constant_offsets);
+			diagnostic_dump_fragment_constants(*pending, id, constant_offsets);
 		}
 #endif
+
+		pending.reset();
+		return true;
 	}
 
 	void MTLTraits::validate_pipeline_properties(const vertex_program_type&, const fragment_program_type& fragment, pipeline_properties& properties)
 	{
-		// A program whose MSL translation failed carries no reflection, so its
-		// properties must be left alone.  A zero mask on a translated program is
-		// not the same thing: it is a program with no colour output, and it must
+		// A program without a finished translation carries no reflection, so its
+		// properties are left alone and the descriptor is trimmed from the mask
+		// once the worker has it.  A zero mask on a translated program is not
+		// the same thing: it is a program with no colour output, and it must
 		// clear every write mask so an unwritten attachment cannot be written.
-		// A ready library whose text was dropped is translated, so the empty
-		// text alone does not mean failure.
-		const bool translated = !fragment.msl.empty() ||
-			fragment.library_compilation_state() == library_state::ready;
-
-		if (!translated)
+		if (!fragment.translation_ready())
 		{
 			return;
 		}
@@ -1505,8 +1645,8 @@ namespace mtl
 		if (diagnostic_validate++ < 12)
 		{
 			// TODO(excise): level 3; per-event trace line.
-			MTL_NOTE(3, "Metal 4: validate fp id %u, msl %s, reflected output mask 0x%x, write mask before 0x%x 0x%x 0x%x 0x%x",
-				fragment.id, translated ? "ok" : "empty", fragment.color_output_mask,
+			MTL_NOTE(3, "Metal 4: validate fp id %u, reflected output mask 0x%x, write mask before 0x%x 0x%x 0x%x 0x%x",
+				fragment.id, fragment.color_output_mask,
 				static_cast<u32>(properties.write_mask[0]), static_cast<u32>(properties.write_mask[1]),
 				static_cast<u32>(properties.write_mask[2]), static_cast<u32>(properties.write_mask[3]));
 		}
@@ -1610,8 +1750,19 @@ namespace mtl
 		descriptor->setVertexFunctionDescriptor(vertex_function);
 		descriptor->setFragmentFunctionDescriptor(fragment_function);
 
+		// The synchronous build translated the fragment above, so its
+		// reflection is available to trim the attachments it never writes.
+		pipeline_properties effective = properties;
+		for (u32 index = 0; index < effective.write_mask.size(); ++index)
+		{
+			if ((fragment.color_output_mask & (1u << index)) == 0)
+			{
+				effective.write_mask[index] = MTL::ColorWriteMaskNone;
+			}
+		}
+
 		// The landed state applier fills the PSO-relevant subset.
-		apply_pipeline_properties(descriptor, properties);
+		apply_pipeline_properties(descriptor, effective);
 
 		NS::Error* error = nullptr;
 		MTL::RenderPipelineState* state = extra.compiler->newRenderPipelineState(descriptor, extra.options, &error);
