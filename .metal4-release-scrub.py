@@ -572,6 +572,60 @@ def mask_noncode(text: str) -> str:
     return "".join(out)
 
 
+def masked_code_deletions(before: str, after: str) -> list[str]:
+    """Code lines present in `before` but gone in `after`, comments masked out.
+
+    A commit whose subject scopes it to comments carries no code deletion:
+    comparing the masked texts (comments and strings replaced by spaces) says
+    whether any code line vanished, whatever the comments around it did.
+    """
+    def code_lines(text: str) -> collections.Counter:
+        lines = collections.Counter()
+        for line in mask_noncode(text).splitlines():
+            stripped = line.strip()
+            if stripped:
+                lines[stripped] += 1
+        return lines
+
+    return sorted((code_lines(before) - code_lines(after)).elements())
+
+
+def comment_scope_violations(root: Path) -> list[tuple[str, str]]:
+    """Code a comment-scoped HEAD commit deleted, as (file, line) pairs.
+
+    The HEAD subject decides the scope: a subject that names comments (or
+    prose) promises a comment-only change, so any masked code line the commit
+    removed is a violation, reported here instead of passing silently.
+    """
+    subject = subprocess.run(
+        ["git", "-C", str(root), "log", "-1", "--format=%s"],
+        capture_output=True, text=True)
+    if subject.returncode or not re.search(r"(?i)\b(comment|prose|hygiene)\b", subject.stdout):
+        return []
+
+    names = subprocess.run(
+        ["git", "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        capture_output=True, text=True)
+    if names.returncode:
+        return []
+
+    violations: list[tuple[str, str]] = []
+    for rel in names.stdout.splitlines():
+        if not rel.endswith(CODE_SUFFIXES):
+            continue
+        before_raw = subprocess.run(
+            ["git", "-C", str(root), "show", f"HEAD^:{rel}"], capture_output=True)
+        after_raw = subprocess.run(
+            ["git", "-C", str(root), "show", f"HEAD:{rel}"], capture_output=True)
+        if before_raw.returncode or after_raw.returncode:
+            continue
+        before = before_raw.stdout.decode("utf-8", "surrogateescape")
+        after = after_raw.stdout.decode("utf-8", "surrogateescape")
+        for line in masked_code_deletions(before, after):
+            violations.append((rel, line))
+    return violations
+
+
 def iter_code_regex(text: str, pattern: re.Pattern[str]):
     i = 0
     n = len(text)
@@ -1906,6 +1960,11 @@ def cmd_verify(root: Path, build_cmd: str | None, compile_commands: str | None =
         if list((root / "rpcs3/tests").glob(rel)):
             print(f"deleted test still present: {rel}")
             bad = 1
+    # A commit scoped to comments carries no code deletion.  When HEAD claims
+    # that scope, any masked code line it removed fails the gate.
+    for rel, line in comment_scope_violations(root):
+        print(f"comment-scoped commit deleted code: {rel}: {line[:120]}")
+        bad = 1
     # The tree carries CRLF files (unself.h, the GLSL snippets); for those, a CR
     # before the LF is the line ending, not trailing whitespace.  Real trailing
     # spaces are still reported.
@@ -1998,6 +2057,14 @@ int b;
 """
     r = transform_source("t.cpp", src)
     check("marker macro", r.text, "int a;\nint b;\n")
+
+    # A comment-scoped change deletes no code; a deleted function body is
+    # caught even when the comments around it are rewritten too.
+    check("comment rewrite keeps code",
+          str(masked_code_deletions("int a; // old\nint b;\n", "int a; // new\nint b;\n")), "[]")
+    check("deleted body is a code deletion",
+          str(masked_code_deletions("int a;\nvoid f() { g(); }\nint b;\n", "int a;\nint b;\n")),
+          "['void f() { g(); }']")
 
     src = """// TODO(excise): level 1; multi-line call
 MTL_PERF_SCOPE(1,
