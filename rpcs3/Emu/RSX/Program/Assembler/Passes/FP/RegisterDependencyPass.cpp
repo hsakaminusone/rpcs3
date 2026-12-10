@@ -97,10 +97,10 @@ namespace rsx::assembler::FP
 	std::vector<Instruction> build_barrier32(const RegisterBarrier32& barrier)
 	{
 		// Upto 4 instructions are needed per 32-bit register
-		// R0.x = packHalf2x16(H0.xy)
-		// R0.y = packHalf2x16(H0.zw);
-		// R0.z = packHalf2x16(H1.xy);
-		// R0.w = packHalf2x16(H1.zw);
+		// X = packHalf2x16(H0.xy)
+		// Y = packHalf2x16(H0.zw);
+		// Z = packHalf2x16(H1.xy);
+		// W = packHalf2x16(H1.zw);
 
 		std::vector<Instruction> result;
 
@@ -192,10 +192,10 @@ namespace rsx::assembler::FP
 
 	std::vector<Instruction> build_barrier16(const RegisterRef& reg)
 	{
-		// H0.xy = unpackHalf2x16(R0.x)
-		// H0.zw = unpackHalf2x16(R0.y)
-		// H1.xy = unpackHalf2x16(R0.z)
-		// H1.zw = unpackHalf2x16(R0.w)
+		// Xy = unpackHalf2x16(R0.x)
+		// Zw = unpackHalf2x16(R0.y)
+		// Xy = unpackHalf2x16(R0.z)
+		// Zw = unpackHalf2x16(R0.w)
 
 		std::vector<Instruction> result;
 

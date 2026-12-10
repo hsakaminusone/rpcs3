@@ -15,48 +15,47 @@ namespace mtl
 	// way they hash into `pipeline_storage_hash`, and the shaders_cache entry
 	// packing.  Bump it only for those; it is deliberately not the generated-code
 	// key, because the list holds guest pipeline descriptions rather than MSL
-	// (N23).  The binary archive still uses code_generation_key().
-	// L-18: bumped for the packed-resolve pipelines and the interpreter block
+	// The binary archive still uses code_generation_key().
+	// Bumped for the packed-resolve pipelines and the interpreter block
 	// changes; an old list can name a pipeline state the current code no longer
 	// produces.
 	constexpr u32 MTL_PIPELINE_LIST_VERSION = 2;
 
 	// The PSO-relevant state of one draw: the Metal backend's
-	// `backend_traits::pipeline_properties` (Program/ProgramStateCache.h:165,174-179).
+	// `backend_traits::pipeline_properties`.
 	// It holds exactly the fields an immutable `MTL4::RenderPipelineDescriptor` is
 	// built from, so two draws that differ in any field need a different pipeline
 	// object and two that agree produce the same object.  The key must stay complete:
 	// a field left out here silently reuses a wrong pipeline.
 	//
 	// Metal 4 keeps the cull mode, the winding, the fill mode, the depth bias, the
-	// clip mode, the viewport and the scissor on the `MTL4::RenderCommandEncoder`
-	// (MTLEncoderState.h), and the depth and stencil attachment pixel formats on the
-	// render pass, so none of them can enter a cached object (CONFLICTS.md C7;
-	// HLD-05 §3.5).  The depth-stencil object, the stencil reference and the blend
+	// clip mode, the viewport and the scissor on the `MTL4::RenderCommandEncoder`,
+	// and the depth and stencil attachment pixel formats on the render pass, so
+	// none of them can enter a cached object.  The depth-stencil object, the stencil reference and the blend
 	// colour are dynamic state too.
 	struct pipeline_properties
 	{
 		// The colour attachment format, the attachment set and the MSAA count
-		// (HLD-05 §3.5; surface_state::sample_count/color_attachment_count).
+		//
 		rsx::surface_color_format color_format{};
 		u8 attachment_count = 0;
 		u8 sample_count = 1;
 
-		// NV4097_SET_ANTI_ALIASING_CONTROL (MTLDepthStencil.h).  Metal 4 carries both
-		// on the descriptor, so they key the object (CONFLICTS.md C7).
+		// NV4097_SET_ANTI_ALIASING_CONTROL.  Metal 4 carries both
+		// on the descriptor, so they key the object.
 		bool alpha_to_coverage = false;
 		bool alpha_to_one = false;
 
 		// A triangle-class cull-both draw has no Metal cull mode, so the rasteriser is
-		// dropped for it (culls_both_faces(); MTLRasterState.h:52).  The RSX culls
+		// dropped for it (culls_both_faces(); ).  The RSX culls
 		// triangles only, so a point or line draw keeps the rasteriser.
 		bool raster_enabled = true;
 
-		// The whole latched `blend` cluster (MTLBlendState.h:15-40).  The alpha test
+		// The whole latched `blend` cluster.  The alpha test
 		// and the shade mode travel with it: they change the MSL, so a different value
 		// already yields a different program id, and carrying them here therefore
 		// costs no extra pipeline object.  `enable_mask` already has the MRT mask
-		// applied (rsx_methods.h:493-497), so the effective per-attachment blend bits
+		// applied, so the effective per-attachment blend bits
 		// are complete and no separate colour-target mask is needed.
 		blend_state blend{};
 
@@ -65,19 +64,19 @@ namespace mtl
 		std::array<MTL::ColorWriteMask, 4> write_mask{};
 
 		// The collapsed input-assembly family.  Metal 4 carries the class, not the
-		// primitive list, on the descriptor (MTL4RenderPipeline.hpp:185).
+		// primitive list, on the descriptor.
 		MTL::PrimitiveTopologyClass input_primitive_topology = MTL::PrimitiveTopologyClassUnspecified;
 	};
 
 	bool operator==(const pipeline_properties& a, const pipeline_properties& b);
 
-	// The RSX primitive family -> MTL::PrimitiveTopologyClass (HLD-05 §3.5).  Point,
-	// line and triangle cover every `rsx::primitive_type` (gcm_enums.h:1253-1265).
+	// The RSX primitive family -> MTL::PrimitiveTopologyClass.  Point,
+	// line and triangle cover every `rsx::primitive_type`.
 	MTL::PrimitiveTopologyClass get_primitive_topology_class(rsx::primitive_type mode);
 
 	// Build the immutable object from the key.  Blending is the landed applier's job
-	// (MTLBlendState.h:60); the pixel format and the write mask are set here because
-	// `apply_blend_state` does not (MTLBlendState.h:57-59).
+	// the pixel format and the write mask are set here because
+	// `apply_blend_state` does not.
 	void apply_pipeline_properties(MTL4::RenderPipelineDescriptor* descriptor, const pipeline_properties& properties);
 }
 
@@ -97,7 +96,7 @@ namespace rpcs3
 		seed = hash64(seed, hash_struct(properties.alpha_to_one));
 		seed = hash64(seed, hash_struct(properties.raster_enabled));
 
-		// PF-13: hash the canonical blend key, not the raw latched state.  The
+		// Hash the canonical blend key, not the raw latched state.  The
 		// descriptor a disabled or logic-op state produces is the same whatever
 		// the dead factors say, and hashing them built duplicate pipelines.
 		const mtl::blend_key blend = mtl::make_blend_key(properties.blend);

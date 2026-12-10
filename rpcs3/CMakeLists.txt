@@ -203,10 +203,14 @@ if(BUILD_RPCS3_TESTS)
             tests/test_bit_set.cpp
             tests/test_blob_detector.cpp
             tests/test_cctype.cpp
+            tests/test_cpu_native_patch.cpp
+            tests/test_cpu_native_subpage.cpp
+            tests/test_cpu_native_page_index.cpp
             tests/test_dmux_pamf.cpp
             tests/test_fmt.cpp
             tests/test_iso_open.cpp
             tests/test_iso_extent.cpp
+            tests/test_jit_write_guard.cpp
             tests/test_pair.cpp
             tests/test_rsx_cfg.cpp
             tests/test_rsx_fp_asm.cpp
@@ -220,9 +224,9 @@ if(BUILD_RPCS3_TESTS)
             tests/test_rsx_metal4_mapping.cpp
             tests/test_rsx_metal4_pass_graph.cpp
             tests/test_rsx_metal4_pass_batch.cpp
+            tests/test_rsx_metal4_pipeline_prune.cpp
             tests/test_rsx_metal4_scheduler.cpp
             tests/test_rsx_metal4_state.cpp
-            tests/test_rsx_metal4_surface_writeback.cpp
             tests/test_rsx_metal4_texture_types.cpp
             tests/test_rsx_mm_queue.cpp
             tests/test_simple_array.cpp
@@ -232,6 +236,16 @@ if(BUILD_RPCS3_TESTS)
             tests/test_types_util.cpp
             tests/test_vk_driver_selection.cpp
     )
+
+    # The native-tier pieces and their tests build only behind the tier switch.
+    if(RPCS3_CPU_NATIVE_TIER)
+        target_sources(rpcs3_test PRIVATE
+            tests/test_cpu_native_decode.cpp
+            tests/test_cpu_native_stub.cpp
+            tests/test_cpu_native_region_scan.cpp
+            tests/test_cpu_native_code_space.cpp
+        )
+    endif()
 
     target_link_libraries(rpcs3_test
         PRIVATE

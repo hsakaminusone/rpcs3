@@ -6,9 +6,11 @@
 
 #include "Utilities/Thread.h"
 #include "Utilities/address_range.h"
+#include "Utilities/subpage_map.h"
 #include "Emu/CPU/CPUThread.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/Cell/SPURecompiler.h"
+#include "Emu/Cell/lv2/sys_mmapper.h"
 #include "Emu/perf_meter.hpp"
 #include <deque>
 #include <span>
@@ -406,7 +408,7 @@ namespace vm
 				if (i < 100)
 					busy_wait(200);
 				else
-					std::this_thread::yield();
+					switch_thread();
 
 				if (cpu_flag::wait - cpu.state)
 				{
@@ -507,7 +509,7 @@ namespace vm
 			}
 			else
 			{
-				std::this_thread::yield();
+				switch_thread();
 			}
 		}
 
@@ -651,7 +653,7 @@ namespace vm
 					return -1;
 				}
 
-				std::this_thread::yield();
+				switch_thread();
 			}
 		}
 	}
@@ -686,7 +688,7 @@ namespace vm
 			}
 			else
 			{
-				std::this_thread::yield();
+				switch_thread();
 			}
 		}
 	}
@@ -977,6 +979,10 @@ namespace vm
 				start = i;
 			}
 		}
+
+		// the guest pages are mapped now, so every host page inside a
+		// notification region derives its sub-page state from the new bits.
+		subpage::note_mapped(addr, size);
 
 		return true;
 	}
@@ -1403,6 +1409,8 @@ namespace vm
 				std::vector<std::pair<u64, u64>> event_data;
 				ensure(size == _page_unmap(it->first, size, this->flags, it->second.second.get(), unmapped ? *unmapped : event_data, true));
 
+				subpage::note_unmapped(it->first, size);
+
 				if (it->second.second && addr < 0xE0000000)
 				{
 					if (it->second.second.use_count() != 1)
@@ -1643,6 +1651,8 @@ namespace vm
 
 			// Unmap "real" memory pages
 			ensure(size == _page_unmap(addr, size, this->flags, found->second.second.get(), unmap_notification.event_data));
+
+			subpage::note_unmapped(addr, size);
 
 			// Clear stack guards
 			if (flags & stack_guarded)
@@ -1957,6 +1967,13 @@ namespace vm
 
 	bool _unmap_block(const std::shared_ptr<block_t>& block, std::vector<std::pair<u64, u64>>* unmapped = nullptr)
 	{
+		// the area is going away, so its host pages stop being notification
+		// pages. Checked rather than assumed, so this is a no-op for ordinary areas.
+		if (!block->size || subpage::query(block->addr) != subpage::not_notify)
+		{
+			subpage::note_notification(block->addr, block->size, false);
+		}
+
 		return block->unmap(unmapped);
 	}
 
@@ -2169,11 +2186,26 @@ namespace vm
 	{
 		vm::writer_lock lock;
 
+		// a `user64k` area is where sys_mmapper maps guest pages into, and
+		// the only place where a 4 KB guest page can be unmapped inside a host page
+		// that is mapped because a sibling guest page is valid. Mark it before
+		// anything can be mapped into it, so the first mapping already sees the
+		// right state.
+		const auto finish = [location](std::shared_ptr<block_t> block)
+		{
+			if (block && location == vm::user64k)
+			{
+				subpage::note_notification(block->addr, block->size, true);
+			}
+
+			return block;
+		};
+
 		auto area = _get_map(location, addr);
 
 		if (area)
 		{
-			return area;
+			return finish(std::move(area));
 		}
 
 		// Allocation on arbitrary address
@@ -2196,7 +2228,9 @@ namespace vm
 				}
 			}
 
-			return loc;
+			// Copy, not move: loc is the g_locations entry itself, and moving
+			// from it would leave the location empty while the block is live.
+			return finish(loc);
 		}
 
 		// Fixed address allocation
@@ -2204,10 +2238,10 @@ namespace vm
 
 		if (area)
 		{
-			return area;
+			return finish(std::move(area));
 		}
 
-		return _map(addr, area_size, flags);
+		return finish(_map(addr, area_size, flags));
 	}
 
 	static bool try_access_internal(u32 addr, void* ptr, u32 size, bool is_write)
@@ -2594,4 +2628,44 @@ void fmt_class_string<vm::_ptr_base<const char, u32>>::format(std::string& out, 
 	}
 
 	out += reinterpret_cast<const char*>(u8"”");
+}
+
+void vm::handle_guest_subpage_fault(u32 addr, u32 size, bool is_write)
+{
+	// Generated code only calls this once per touch: the access it guards is
+	// retried immediately afterwards.
+	const u32 guest_page = addr & -4096;
+
+	if (check_addr(addr, is_write ? page_writable : page_readable))
+	{
+		// Mapped after all, so the state the guard read was stale. Repair it and
+		// let the retry take the ordinary path.
+		subpage::note_mapped(guest_page, 4096);
+		return;
+	}
+
+	// The guest page is really unmapped: hand the fault to the game exactly as a
+	// hardware fault would, and wait for it to map or re-arm the page (§8.1.3
+	// step 3). Either way the mapped bits change, so the state the retry reads is
+	// already up to date.
+	if (mmapper_deliver_page_fault(cpu_thread::get_current(), addr, is_write) == mmapper_fault_result::retry)
+	{
+		return;
+	}
+
+	// No notification port covers this address, so this is a plain bad access.
+	//
+	// Returning here would be the one outcome that must not happen: the access
+	// is retried straight after this call, the host page is mapped because a
+	// sibling guest page is, and the retry would read or write the sibling's
+	// bytes with no fault and no report.  Nothing in the emulator can resolve
+	// this address, so it is reported the way every other unrecoverable guest
+	// access is (the platform's own SIGSEGV handler ends the same way).
+	vm_log.error("Sub-page fault: guest page 0x%x is unmapped and not notified (pc=0x%x, size=%u, %s)",
+		guest_page, addr, size, is_write ? "write" : "read");
+
+	thread_ctrl::emergency_exit(fmt::format(
+		"Sub-page fault: guest address 0x%x (%s, %u bytes) is unmapped and no page-fault port covers it."
+		"\nThe guest touched a hole inside a mapped host page and nothing can map it.",
+		addr, is_write ? "write" : "read", size));
 }

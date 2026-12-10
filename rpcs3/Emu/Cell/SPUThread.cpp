@@ -13,6 +13,8 @@
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/ErrorCodes.h"
 #include "Emu/Cell/lv2/sys_spu.h"
+#include "Emu/Cell/lv2/sys_mmapper.h"
+#include "Utilities/subpage_map.h"
 #include "Emu/Cell/lv2/sys_event_flag.h"
 #include "Emu/Cell/lv2/sys_event.h"
 #include "Emu/Cell/lv2/sys_interrupt.h"
@@ -45,6 +47,13 @@
 #include <x86intrin.h>
 #endif
 #endif
+
+// One place decides how a thread hands the core over; on XNU a plain yield
+// depresses the caller and stalls the thread it is handing work to.
+inline void spu_yield_cpu()
+{
+	switch_thread();
+}
 
 // LUTs for SPU instructions
 
@@ -572,7 +581,7 @@ namespace spu
 						if (remaining >= native_jiffy_duration_us)
 							std::this_thread::sleep_for(1ms);
 						else
-							std::this_thread::yield();
+							spu_yield_cpu();
 
 						const auto now = get_system_time();
 						const auto elapsed = now - start;
@@ -1459,9 +1468,12 @@ void spu_thread::cpu_return()
 			group->stop_count.notify_all();
 
 			// Wait for terminators manually if needed (ensuring they quit before value-wrapping)
+			// Yield rather than spin: the thread this waits for is a terminator
+			// that has to be scheduled, and a spinning waiter on a two-core part
+			// delays exactly that.
 			while (last_stop == umax && group->wait_term_count)
 			{
-				std::this_thread::yield();
+				spu_yield_cpu();
 			}
 		}
 		else if (status_npc.load().status >> 16 == SYS_SPU_THREAD_STOP_THREAD_EXIT)
@@ -2034,9 +2046,22 @@ void spu_thread::push_snr(u32 number, u32 value)
 		// Wait until the thread wakes up (SPU wakes up immediately on realhW)
 		if (push_state.notify)
 		{
+			u32 spins = 0;
+
 			for (u64 time = get_system_time(), current = time; state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(this->pc) && current - time < 500; current = get_system_time())
 			{
-				std::this_thread::yield();
+				// The target is already running in the common case and picks the
+				// value up within microseconds, so spin for the first few
+				// iterations; after that hand the core over instead of burning a
+				// performance core for up to 500 us of poll.
+				if (++spins < 8)
+				{
+					busy_wait(300);
+				}
+				else
+				{
+					spu_yield_cpu();
+				}
 			}
 		}
 	}
@@ -2097,9 +2122,22 @@ void spu_thread::push_in_mbox(u32 value)
 		// Wait until the thread wakes up (SPU wakes up immediately on realhw)
 		if (push_state.notify)
 		{
+			u32 spins = 0;
+
 			for (u64 time = get_system_time(), current = time; state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(this->pc) && current - time < 500; current = get_system_time())
 			{
-				std::this_thread::yield();
+				// The target is already running in the common case and picks the
+				// value up within microseconds, so spin for the first few
+				// iterations; after that hand the core over instead of burning a
+				// performance core for up to 500 us of poll.
+				if (++spins < 8)
+				{
+					busy_wait(300);
+				}
+				else
+				{
+					spu_yield_cpu();
+				}
 			}
 		}
 	}
@@ -2136,6 +2174,21 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	u8* dst = nullptr;
 	const u8* src = nullptr;
 
+
+	// A DMA cannot take a hardware fault when a guest page beside its target is
+	// mapped: the host page is shared, so the copy would land in the sibling's
+	// bytes with no fault at all.  Ask the 4 KB map the same question the
+	// generated check asks (design §8.1.3, scope table), deliver the fault to the
+	// notification port, and fail the transfer rather than corrupt memory when
+	// nothing covers the address.
+	if (eal < RAW_SPU_BASE_ADDR && !vm::subpage::check_access(eal, args.size))
+	{
+		if (!_this || mmapper_deliver_page_fault(_this, eal, !is_get) != mmapper_fault_result::retry)
+		{
+			fmt::throw_exception("SPU DMA to guest address 0x%x (%s, %u bytes): the page is unmapped inside a mapped host page and no page-fault port covers it",
+				eal, is_get ? "get" : "put", args.size);
+		}
+	}
 
 	std::tie(dst, src) = [&]() -> std::pair<u8*, const u8*>
 	{
@@ -2286,7 +2339,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				else
 				{
 					_cpu->state += cpu_flag::wait + cpu_flag::temp;
-					std::this_thread::yield();
+					spu_yield_cpu();
 					_cpu->check_state();
 				}
 			}())
@@ -3745,7 +3798,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx)
 					}
 					else
 					{
-						std::this_thread::yield();
+						spu_yield_cpu();
 					}
 				}
 
@@ -3762,7 +3815,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx)
 			}
 			else
 			{
-				std::this_thread::yield();
+				spu_yield_cpu();
 			}
 		}
 
@@ -4683,7 +4736,7 @@ bool spu_thread::process_mfc_cmd()
 			else
 			{
 				state += cpu_flag::wait + cpu_flag::temp;
-				std::this_thread::yield();
+				spu_yield_cpu();
 				static_cast<void>(check_state());
 			}
 		}())
@@ -5708,7 +5761,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 		if (g_cfg.core.spu_loop_detection && out > spu::scheduler::native_jiffy_duration_us)
 		{
 			state += cpu_flag::wait;
-			std::this_thread::yield();
+			spu_yield_cpu();
 		}
 
 		return out;

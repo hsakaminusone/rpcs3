@@ -1,4 +1,4 @@
-// R8: the guest's synchronisation with the GPU.  Labels, semaphores, the local
+// The guest's synchronisation with the GPU.  Labels, semaphores, the local
 // task and the page-fault path all answer one question -- what does the guest
 // have to wait for, and what invalidates when it writes guest memory -- and they
 // share the frame's commit and flush state, so they are one unit.
@@ -36,7 +36,7 @@ namespace mtl
 
 	// A mid-frame wait must submit: the guest can wait on a label that only the
 	// GPU can release, and the GPU cannot progress on a frame that has not been
-	// committed (HLD-04 §4.3).
+	// committed.
 	void MTLGSRender::on_semaphore_acquire_wait()
 	{
 
@@ -46,17 +46,17 @@ namespace mtl
 
 		// A guest waiting on a label waits on a write that is still being recorded, so
 		// the frame commits here.  The commit does not wait: the guest's own wait is
-		// the wait, and the slot comes back on the next encoder (HLD-04 §4.3).
+		// the wait, and the slot comes back on the next encoder.
 		if (m_frame_open && (m_frame_resources->recorder.label_writes_pending() || m_frame_resources->recorder.commit_requested()))
 		{
 			m_frame_resources->recorder.commit_pending_labels();
 		}
 
 		// A pending flush request, or an emu flip the guest is waiting on, runs the
-		// local task here (GLGSRender.cpp:1328-1335, VKGSRender.cpp:1136-1144).  The
+		// local task here.  The
 		// wait does not submit or close the frame: the frame stays open until its
 		// flip presents it, because a flip that finds the frame closed is a frozen
-		// image (GLPresent.cpp:518-519, VKPresent.cpp:983-988).
+		// image.
 		if ((m_flush_queue && !m_flush_queue->pending.empty()) ||
 			RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested))
 		{
@@ -64,9 +64,9 @@ namespace mtl
 		}
 	}
 
-	// P-11: the FIFO announces a result the guest is about to read.  Vulkan turns
+	// The FIFO announces a result the guest is about to read.  Vulkan turns
 	// the same hint into a flush request so the later blocking read does not pay
-	// for the whole submission (VKGSRender.cpp:1839-1870).  Metal has one serial
+	// for the whole submission.  Metal has one serial
 	// queue, so the equivalent is to commit the buffer now, without waiting: the
 	// copy runs while the RSX thread keeps encoding, and the read then waits on a
 	// commit that is already in flight.
@@ -94,7 +94,7 @@ namespace mtl
 			// The shared ZCULL control raises its sync tag before it calls the
 			// backend, so it never sends this hint again for the same report.
 			// Dropping it would leave the guest polling a value whose commit was
-			// never requested (S-3); Vulkan flushes unconditionally here too.
+			// never requested; Vulkan flushes unconditionally here too.
 			break;
 		default:
 			return;
@@ -102,7 +102,7 @@ namespace mtl
 
 		(void)payload;
 
-		// PF-1: a hint has no CPU waiter, so it must not force an immediate
+		// A hint has no CPU waiter, so it must not force an immediate
 		// commit.  A one-millisecond deadline coalesces every hint of the next few
 		// draws into one commit at the next pass boundary or the next local task,
 		// and still bounds how long a guest poll of the value can go unanswered.
@@ -129,9 +129,9 @@ namespace mtl
 	// A back-end semaphore release publishes to guest memory.  Metal has no host
 	// GPU label path, so the CPU write must follow the GPU work it releases.  The
 	// current slot commits and returns; its later commit proves every earlier
-	// commit complete because the queue is serialized (MTLCommandRecorder Q4).
+	// commit complete because the queue is serialized.
 	// Without this wait the guest can recycle the FIFO while the GPU still reads
-	// it, and the RSX thread then dies with a dead FIFO queue (LOG-FINDINGS L11).
+	// it, and the RSX thread then dies with a dead FIFO queue.
 	bool MTLGSRender::release_GCM_label(u32 type, u32 address, u32 data)
 	{
 
@@ -143,11 +143,11 @@ namespace mtl
 		// A label is the only signal the GPU gives the guest, so the GPU performs the
 		// write, in stream order.  A CPU write cannot be ordered against the work the
 		// release hands back, and making the RSX thread wait for the GPU at every
-		// release keeps the frame rate at the GPU's rate (L38, L129).
+		// release keeps the frame rate at the GPU's rate.
 		open_frame();
 
 		// The guest word is big-endian, so the copy moves the bytes a CPU store would
-		// (VKGSRender.cpp:1726).
+		//
 		const u32 value = std::bit_cast<u32, be_t<u32>>(data);
 
 
@@ -155,10 +155,10 @@ namespace mtl
 		{
 			// Any label type can be waited on by the guest without an RSX acquire,
 			// not only the back-end release, so every staged write asks for a
-			// commit (S-4).  Committing here would close the open pass (tile store,
+			// commit.  Committing here would close the open pass (tile store,
 			// then reload of every attachment), so the commit is deferred to the
 			// next pass boundary.  The deadline covers a parked FIFO that never
-			// reaches one (A2) and lives with the request in the timeline.
+			// reaches one and lives with the request in the timeline.
 			constexpr auto label_commit_deadline_us = std::chrono::microseconds(150);
 			m_frame_resources->recorder.request_commit(std::chrono::steady_clock::now() + label_commit_deadline_us);
 			return true;
@@ -180,13 +180,13 @@ namespace mtl
 	}
 
 	// The flush runs here, on the RSX thread, because it needs an encoder and the
-	// fault that asked for it runs on a guest thread (GLGSRender.cpp:1329-1350).
+	// fault that asked for it runs on a guest thread.
 	// A request is released by the faulting thread once it has consumed its result,
 	// so the list keeps the requests that are still in flight.
 	bool MTLGSRender::on_local_task(rsx::FIFO::state)
 	{
 
-		// ST-4: the DMA offloader faulted and is waiting for the RSX thread.  Flush
+		// The DMA offloader faulted and is waiting for the RSX thread.  Flush
 		// its range before any other queued work, then release the handshake.
 		if (m_offloader_deadlock.load(std::memory_order_acquire))
 		{
@@ -194,7 +194,7 @@ namespace mtl
 			m_offloader_deadlock.store(false, std::memory_order_release);
 		}
 
-		// C-26: a commit whose cross-queue wait the system abandoned ran on
+		// A commit whose cross-queue wait the system abandoned ran on
 		// incomplete data.  Nothing can be rolled back, so every resolved unit is
 		// re-resolved on the next draw instead of keeping an image the commit
 		// filled without its edge.
@@ -216,7 +216,7 @@ namespace mtl
 
 			for (flush_queue::request& request : m_flush_queue->pending)
 			{
-				if (request.processed)
+				if (request.processed.load())
 				{
 					continue;
 				}
@@ -227,6 +227,21 @@ namespace mtl
 					open_frame();
 				}
 
+				// The frame may have refused to open: a lost device, a hang the
+				// queue survived, or a slot that never completed.  The recorder has
+				// no command buffer of this frame's then, so a flush recorded now
+				// would be reset by the next begin_frame without ever committing,
+				// and the faulting thread would be told its bytes are in memory and
+				// retry an access over data the GPU still owns.  Release the
+				// request as abandoned so the waiter takes its fault path.
+				if (!m_frame_open)
+				{
+					rsx_log.error("Metal 4: a texture flush could not open a frame; the request is abandoned, guest memory is left as the GPU has it");
+					request.processed.store(static_cast<u32>(flush_queue::request_status::abandoned));
+					request.processed.notify_all();
+					continue;
+				}
+
 				{
 					m_frame_resources->textures.flush_all(m_frame_resources->recorder, request.sections);
 				}
@@ -235,17 +250,20 @@ namespace mtl
 				if (request.invalidate_samplers)
 				{
 					// A cached image became invalid, so every unit re-resolves on its
-					// next draw (VKGSRender.cpp:1028).  The flags are the RSX thread's
+					// next draw.  The flags are the RSX thread's
 					// to write, because the faulting thread cannot touch them.
 					invalidate_samplers();
 				}
 
-				request.processed.store(true);
+				// Wake the faulting thread at once: it blocks on this flag, and
+				// the page it faulted on is writable again now.
+				request.processed.store(static_cast<u32>(flush_queue::request_status::serviced));
+				request.processed.notify_all();
 			}
 		}
 
 		// A label whose write never reached a pass boundary because the FIFO parked
-		// must still become visible: the guest is waiting on it (A2).  The deadline
+		// must still become visible: the guest is waiting on it.  The deadline
 		// travels with the request, so there is no backend-side clock to consult.
 		if (m_frame_open && m_frame_resources &&
 			m_frame_resources->recorder.commit_due(std::chrono::steady_clock::now()))
@@ -270,7 +288,7 @@ namespace mtl
 
 	// A guest write to a range a surface owns invalidates that surface, because
 	// the guest bytes are canonical and the host copy is now stale
-	// (VKGSRender.cpp:1483).
+	//
 	void MTLGSRender::write_barrier(u32 memory_address, u32 memory_range)
 	{
 		if (!m_frame_resources)
@@ -281,20 +299,20 @@ namespace mtl
 
 		m_frame_resources->cache.invalidate_range(utils::address_range32::start_length(memory_address, memory_range));
 
-		// P-7: the guest bytes behind a cached vertex range changed, so the
+		// The guest bytes behind a cached vertex range changed, so the
 		// converted copy is stale.
 		m_frame_resources->vertex_cache.purge_range(memory_address, memory_range);
 	}
 
 	// A guest access to a locked page invalidates the sections that overlap it
-	// (VKGSRender.cpp:1277).  A fault on a guest thread is recorded and queued for
+	// A fault on a guest thread is recorded and queued for
 	// the RSX thread, which owns the encoders.  A fault on the RSX thread itself
 	// cannot be queued for that thread, so it flushes in place
-	// (GLGSRender.cpp:1281).
+	//
 	bool MTLGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_writing)
 	{
 
-		// ST-4: the frame resources are published atomically, so a guest thread
+		// The frame resources are published atomically, so a guest thread
 		// sees either the caches the renderer built or nothing at all.  Reading the
 		// unique_ptr from this thread would race the RSX thread's teardown.
 		frame_resources* const frame = m_frame_published.load(std::memory_order_acquire);
@@ -304,11 +322,11 @@ namespace mtl
 			return false;
 		}
 
-		// ST-4: the DMA offloader can fault into a page this renderer protected
+		// The DMA offloader can fault into a page this renderer protected
 		// while the RSX thread is waiting on the offloader.  It cannot encode a
 		// flush and it cannot wait for a local task that only runs once the RSX
 		// thread is free, so it stores the fault and lets the RSX thread service it
-		// (VKGSRender.cpp:1093-1114).
+		//
 		if (g_fxo->get<rsx::dma_manager>().is_current_thread())
 		{
 			ensure(!m_offloader_deadlock.load(std::memory_order_relaxed));
@@ -346,7 +364,7 @@ namespace mtl
 
 		if (!can_flush)
 		{
-			// ST-8: the count that says whether the deferred path is the normal
+			// The count that says whether the deferred path is the normal
 			// path or the exception.  The RSX thread's own in-place fault is not
 			// deferred and is counted by the trace instead.
 			stats::get().deferred_faults.fetch_add(1, std::memory_order_relaxed);
@@ -361,7 +379,7 @@ namespace mtl
 
 			if (!can_flush)
 			{
-				// ST-4: a guest thread never encodes.  The deferred causes only
+				// A guest thread never encodes.  The deferred causes only
 				// classify the sections; the RSX thread flushes them from the queued
 				// request below, so this thread cannot split or open a pass.
 				return frame->textures.invalidate_address_deferred(address, cause);
@@ -391,7 +409,7 @@ namespace mtl
 
 		const bool should_invalidate_samplers = result.invalidate_samplers;
 
-		// L-28: a resolved sampler can outlive the section that backed it, so the
+		// A resolved sampler can outlive the section that backed it, so the
 		// invalidation is published now, on the faulting thread, and consumed at the
 		// next draw.  The queued request still carries the flush; this only removes
 		// the wait for it.
@@ -403,7 +421,7 @@ namespace mtl
 		// The deferred path keeps sections_to_flush only when the RSX thread has to
 		// write them back; every other handled fault unprotects in place, so an empty
 		// set means the page is already writable and the faulting instruction can be
-		// retried at once (texture_cache.h:1329-1351).
+		// retried at once.
 		const bool flush_pending = !result.sections_to_flush.empty();
 
 		flush_queue::request* request = nullptr;
@@ -425,8 +443,17 @@ namespace mtl
 		{
 			// The page keeps its protection until the flush reaches guest memory, so
 			// the faulting instruction must not be retried before the request
-			// completes (GLGSRender.cpp:1298-1307).
-			request->producer_wait(m_device->lost_flag());
+			// completes.
+
+			if (!request->producer_wait(m_device->lost_flag()))
+			{
+				// The flush never ran (lost device, emulator stop, or a frame that
+				// could not open).  The guest bytes are not in memory and the page
+				// is still owned by the GPU, so this fault was not handled: say so
+				// instead of retrying into it.
+				rsx_log.error("Metal 4: a deferred texture flush was not serviced; the access is not retried");
+				return false;
+			}
 		}
 
 		return true;

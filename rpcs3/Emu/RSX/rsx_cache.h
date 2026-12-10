@@ -8,6 +8,7 @@
 #include "Emu/System.h"
 #include "Emu/cache_utils.hpp"
 #include "Emu/Memory/vm.h"
+#include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/RSX/Program/RSXVertexProgram.h"
 #include "Emu/RSX/Program/RSXFragmentProgram.h"
 #include "Overlays/Shaders/shader_loading_dialog_native.h"
@@ -524,10 +525,10 @@ namespace rsx
 			u64 fingerprint;
 		};
 
-		// PF-4: the cache had no purge on a PPU write, and its old fingerprint was
-		// the first 8 bytes of the range, so a guest write after that word left
-		// converted vertices stale.  Hashing the whole range at store and again at
-		// lookup makes a write anywhere in it a miss, whatever thread made it.
+		// The whole-range fingerprint hashes every byte, so a guest write
+		// anywhere in the range is a miss at lookup, whatever thread made it.
+		// The cache has no purge on a PPU write, so without this a write after
+		// the first word left converted vertices stale.
 		inline u64 hash_vertex_range(const void* data, u32 length)
 		{
 			const u8* src = static_cast<const u8*>(data);
@@ -548,6 +549,30 @@ namespace rsx
 			return hash;
 		}
 
+		// The fingerprint a stored range carries.  A backend that advertises
+		// the full-range hash gets the whole-range form; every other backend
+		// keeps the older first-word fingerprint (and no fingerprint at all
+		// below one word): hashing every range on every draw is real RSX-thread
+		// time there, and until it is measured on those backends they keep the
+		// behaviour they shipped with.  The selected renderer cannot change
+		// while the emulator runs, so the store and lookup sides always agree.
+		inline u64 vertex_range_fingerprint(const void* data, u32 length, bool full_range)
+		{
+			if (full_range)
+			{
+				return hash_vertex_range(data, length);
+			}
+
+			if (length < 8)
+			{
+				return 0;
+			}
+
+			u64 word;
+			std::memcpy(&word, data, sizeof(word));
+			return word;
+		}
+
 		// A weak vertex cache with no data checks or memory range locks
 		// Of limited use since contents are only guaranteed to be valid once per frame
 		// Supports upto 1GiB block lengths if typed and full 4GiB otherwise.
@@ -559,12 +584,21 @@ namespace rsx
 		private:
 			rsx::unordered_map<uptr, storage_type> vertex_ranges;
 
+			// Set once by the renderer that creates the cache, from its backend
+			// configuration.  False keeps the first-word fingerprint.
+			bool m_full_range = false;
+
 			FORCE_INLINE u64 hash(u32 local_addr, u32 data_length) const
 			{
 				return u64(local_addr) | (u64(data_length) << 32);
 			}
 
 		public:
+
+			void set_full_range_hash(bool full_range)
+			{
+				m_full_range = full_range;
+			}
 
 			const storage_type* find_vertex_range(u32 local_addr, u32 data_length) override
 			{
@@ -577,10 +611,10 @@ namespace rsx
 				}
 
 				// Check if data in local_address changed vs what was stored in the
-				// vertex_cache.  The hash covers the whole range, so a PPU write
-				// anywhere in it invalidates the entry (PF-4).
+				// vertex_cache.  With the full-range fingerprint a PPU write
+				// anywhere in the range invalidates the entry.
 				if (auto sudo_ptr = vm::get_super_ptr<char>(local_addr);
-					found->second.fingerprint != hash_vertex_range(sudo_ptr, data_length))
+					found->second.fingerprint != vertex_range_fingerprint(sudo_ptr, data_length, m_full_range))
 				{
 					vertex_ranges.erase(key);
 					return nullptr;
@@ -598,7 +632,7 @@ namespace rsx
 
 				if (auto sudo_ptr = vm::get_super_ptr<char>(local_addr))
 				{
-					v.fingerprint = hash_vertex_range(sudo_ptr, data_length);
+					v.fingerprint = vertex_range_fingerprint(sudo_ptr, data_length, m_full_range);
 				}
 
 				const auto key = hash(local_addr, data_length);

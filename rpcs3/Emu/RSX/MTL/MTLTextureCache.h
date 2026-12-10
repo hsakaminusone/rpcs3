@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -40,7 +41,7 @@ namespace mtl
 		// sampled by the same draw must be copied before it can be read.
 		static constexpr bool requires_feedback_loop_copy = true;
 
-		// M-16: Apple Silicon uses 16 KB host pages, so a 4 KB guest unit can share
+		// Apple Silicon uses 16 KB host pages, so a 4 KB guest unit can share
 		// its page with a neighbour.  A section that does not cover whole host
 		// pages takes hash protection instead of a page lock.
 		static constexpr bool requires_page_aligned_protection = true;
@@ -69,7 +70,7 @@ namespace mtl
 	// level is stored in whole four-by-four blocks, so a level smaller than one
 	// block still occupies one block and a non-multiple-of-four extent rounds up.
 	// The shared layout builder rounds the same way
-	// (TextureUtils.cpp:get_subresources_layout_impl<4>).
+	//.
 	struct texture_level_extent
 	{
 		u32 width = 1;
@@ -109,17 +110,24 @@ namespace mtl
 		std::unique_ptr<buffer> m_staging;
 
 		// The recorder that encoded the staging copy.  The readback waits on it, so
-		// the CPU never reads a copy the GPU has not written (REVIEW-FINDINGS.md, B4).
+		// the CPU never reads a copy the GPU has not written.
 		command_recorder* m_readback_cmd = nullptr;
-		// P-3: the completion value the copy's own commit will signal.  The copy is
+		// The completion value the copy's own commit will signal.  The copy is
 		// committed at encode time, so the map waits for this copy alone rather
 		// than for every draw the open buffer holds after it.
 		u64 m_readback_value = 0;
-		// PF-1: the copy is in the open buffer and no commit has happened since it
+		// The queue epoch the copy was recorded in.  A queue recovery advances
+		// the completion event past the dropped commit, so the value alone
+		// cannot tell a finished copy from a discarded one; an epoch mismatch
+		// at flush time means the copy never ran.
+		u32 m_readback_epoch = 0;
+		// One stale-read-back line per recorded copy.
+		bool m_readback_stale_logged = false;
+		// The copy is in the open buffer and no commit has happened since it
 		// was recorded.  A speculative read-back that no map follows never commits.
 		bool m_readback_committed = false;
 
-		// P-13 fallback: the GPU exchange can be unavailable (a missing shuffle
+		// Fallback: the GPU exchange can be unavailable (a missing shuffle
 		// kernel).  The copy's bytes are only valid after the read-back wait, so
 		// the deferred CPU exchange is recorded here and applied in
 		// map_synchronized.
@@ -127,7 +135,7 @@ namespace mtl
 		u64 m_deferred_swap_length = 0;
 		u32 m_deferred_swap_element = 0;
 
-		// P-3: a read-back whose guest layout needs a CPU transform (depth/
+		// A read-back whose guest layout needs a CPU transform (depth/
 		// stencil packing, packed colour, R6G5B5) copies into this shared plane
 		// and leaves the transform for map_synchronized.  The previous code
 		// committed and waited inside copy_texture, which stalled the RSX thread
@@ -141,7 +149,7 @@ namespace mtl
 		};
 
 		std::unique_ptr<buffer> m_readback_plane;
-		// C-17: one line per (format, width, height) whose scaled read-back could
+		// One line per (format, width, height) whose scaled read-back could
 		// not be made.  The section lives across flushes, so the latch does too.
 		mutable std::unordered_set<u64> m_scaled_copy_failures;
 		u64 m_readback_plane_capacity = 0;
@@ -155,21 +163,32 @@ namespace mtl
 		u32 m_readback_stencil_offset = 0;
 		u32 m_readback_stencil_pitch = 0;
 
-		// P-3: the shared plane a transformed read-back copies through.  Flushes
+		// The shared plane a transformed read-back copies through.  Flushes
 		// the previous deferred read-back first if the plane has to be re-sized.
 		buffer* readback_plane(command_recorder& cmd, u64 bytes);
+
+		// Give this section's staging and plane buffers back to the cache
+		// pool when no copy can still write them (`completed`), or release
+		// them through the timeline when one can.  A timed-out read-back
+		// leaves its copy in flight, so its buffers must never re-enter the
+		// pool where another section could borrow and overwrite them.
+		void release_readback_buffers(bool completed);
+
+		// Borrow a staging buffer of at least `bytes` from the cache pool,
+		// allocating directly when the cache is unreachable.
+		std::unique_ptr<buffer> acquire_readback_staging(command_recorder& cmd, u64 bytes);
 
 		// Apply the pending CPU transform after its copy's wait.  Called by the
 		// map and by readback_plane when a second read-back arrives early.
 		void apply_deferred_encode();
 		bool flush_deferred_readback();
 
-		// P-3: commit the copy as its own completion unit and record the value the
+		// Commit the copy as its own completion unit and record the value the
 		// map will wait for.  Called at the end of each copy branch, after the
 		// encode, so nothing the frame records afterwards shares the wait.
 		void publish_readback(command_recorder& cmd);
 
-		// PF-1: `publish_readback` records the value the open buffer will signal
+		// `publish_readback` records the value the open buffer will signal
 		// but does not commit it.  A speculative read-back (one no guest read
 		// follows) therefore costs nothing.  This commits only if the copy is
 		// still in the open buffer, and the map calls it right before waiting.
@@ -185,8 +204,8 @@ namespace mtl
 			ensure(!exists() || !is_managed() || vram_texture == image);
 
 
-			// In-place image swap on a section that is still locked (GLTextureCache.h:78,
-			// VKTextureCache.h:56).  This is how a protected framebuffer section takes a
+			// In-place image swap on a section that is still locked (,
+			// ).  This is how a protected framebuffer section takes a
 			// new surface - a clone, or the same address rebound as depth/colour.  The
 			// outgoing surface gives the lock up and the incoming one takes it, so a
 			// flush can never read an attachment whose lock was silently dropped.
@@ -232,7 +251,7 @@ namespace mtl
 		}
 
 		// The framebuffer path.  lock_memory_region_impl forwards the surface as the
-		// extra argument (texture_cache.h:1410), because the surface holds the depth
+		// extra argument, because the surface holds the depth
 		// or colour format the section cannot recover from the image alone.
 		void create(u16 w, u16 h, u16 depth, u16 mipmaps, texture* image, u32 rsx_pitch, bool managed, const surface* surf)
 		{
@@ -240,7 +259,7 @@ namespace mtl
 			create(w, h, depth, mipmaps, image, rsx_pitch, managed);
 			format = surf->pixel_format();
 
-			// T2: mirror VK's framebuffer section flag.  The Metal uploader does
+			// Mirror VK's framebuffer section flag.  The Metal uploader does
 			// not read this field today, but setting it keeps the section's
 			// contract identical to VK's, so a future shared flush path cannot
 			// silently swap (or fail to swap) this surface.
@@ -258,7 +277,7 @@ namespace mtl
 		void set_format(MTL::PixelFormat new_format) { format = new_format; }
 		MTL::PixelFormat get_format() const { return format; }
 
-		// M-4: the guest word order a writeback has to restore.  The flag lives in
+		// The guest word order a writeback has to restore.  The flag lives in
 		// the shared section, which keeps it protected like the other layout state.
 		void set_unpack_swap_bytes(bool swap_bytes) { pack_unpack_swap_bytes = swap_bytes; }
 
@@ -277,27 +296,32 @@ namespace mtl
 				return;
 			}
 
-			// P-3: a deferred read-back may still be in flight into m_staging or
+			// A deferred read-back may still be in flight into m_staging or
 			// m_readback_plane, and the section is being discarded.  Drop the
 			// transform and release both buffers; their handles defer the actual
 			// release until the ring is idle, so the copy still has valid memory.
 			// Clearing the encode is essential: the section object is reused
-			// (texture_cache.h:1985-2005, texture_cache.h:1398), and a stale
+			// and a stale
 			// encode would later run apply_deferred_encode() against the staging
 			// this destroy just freed.
-			if (m_readback_cmd || m_readback_encode != readback_encode::none)
+			const bool readback_pending = m_readback_cmd || m_readback_encode != readback_encode::none;
+
+			if (readback_pending)
 			{
 				m_readback_cmd = nullptr;
 				m_readback_value = 0;
+				m_readback_epoch = 0;
+				m_readback_stale_logged = false;
 				m_readback_committed = false;
 				m_readback_encode = readback_encode::none;
-				m_readback_plane.reset();
-				m_readback_plane_capacity = 0;
 			}
 
 			m_deferred_swap_element = 0;
 
-			m_staging.reset();
+			// A pending copy can still write these buffers, so they take the
+			// timeline release; a completed one returns to the pool for the
+			// next section that needs its size.
+			release_readback_buffers(!readback_pending);
 			managed_texture.reset();
 			vram_texture = nullptr;
 
@@ -332,6 +356,24 @@ namespace mtl
 		}
 	};
 
+	// Index of the smallest pooled read-back buffer that fits `bytes`, or
+	// the pool size when none fits.  The smallest fit keeps the large buffers
+	// available for the large read-backs that need them.
+	inline usz readback_pool_pick(std::span<const u64> lengths, u64 bytes)
+	{
+		usz best = lengths.size();
+
+		for (usz i = 0; i < lengths.size(); ++i)
+		{
+			if (lengths[i] >= bytes && (best == lengths.size() || lengths[i] < lengths[best]))
+			{
+				best = i;
+			}
+		}
+
+		return best;
+	}
+
 	class texture_cache : public rsx::texture_cache<mtl::texture_cache, mtl::texture_cache_traits>
 	{
 	private:
@@ -341,13 +383,38 @@ namespace mtl
 		struct temporary_texture : public texture, public rsx::ref_counted
 		{
 			u64 properties_encoding = 0;
+			// The heap span the driver allocated for this image.  The pool
+			// byte cap sums these instead of estimating four bytes a pixel.
+			u64 bytes = 0;
 
 			explicit temporary_texture(resource_manager* resources) : texture(resources) {}
 		};
 
 		std::vector<std::unique_ptr<temporary_texture>> m_temporary_surfaces;
 
-		// PF-12: the pool is consulted for every temporary view, and a linear
+		// Shared buffers borrowed by sections for one read-back at a time.
+		// A section used to keep the largest staging and plane buffers it
+		// ever needed for as long as it lived in the cache, so the retained
+		// total grew with every distinct section.  Buffers now return here
+		// when their read-back completes and are borrowed again by whichever
+		// section needs the size next; past the cap the return releases the
+		// buffer instead, so the pool itself stays bounded.
+		std::vector<std::unique_ptr<buffer>> m_readback_buffer_pool;
+		u64 m_readback_pool_bytes = 0;
+		bool m_readback_pool_alive = true;
+		// Scaled by the device memory tier at renderer init (see the setter
+		// below); the base size is the small tier's.
+		u64 m_max_readback_pool_bytes = 32u << 20;
+
+	public:
+		void set_memory_tier_multiplier(u32 multiplier)
+		{
+			m_max_readback_pool_bytes = (32ull << 20) * std::max(multiplier, 1u);
+		}
+
+	private:
+
+		// The pool is consulted for every temporary view, and a linear
 		// walk of up to 256 entries was paid per lookup.  The entries are indexed
 		// by their property encoding; the vector stays the owner (its order drives
 		// the trim) and the index is kept in step with it.
@@ -365,15 +432,15 @@ namespace mtl
 			u32 height = 0;
 		};
 		std::vector<readback_helper> m_readback_helpers;
-		// M-5(c): one line per refused source/destination format pair, not one per
+		// One line per refused source/destination format pair, not one per
 		// draw.  A refusal persists for the session, so repeating it is a log storm.
 		mutable std::unordered_set<u64> m_scale_refusals;
-		// G-2: one line per (format, width, height) whose allocation failed, so a
+		// One line per (format, width, height) whose allocation failed, so a
 		// title that exhausts an 8 GB machine does not print for every draw.
 		std::unordered_set<u64> m_failed_allocations;
 		const u32 max_cached_image_pool_size = 256;
 
-		// The pending cyclic-reference barrier (I4).  The sampler resolves before the
+		// The pending cyclic-reference barrier.  The sampler resolves before the
 		// consuming pass opens, so the request crosses the pass boundary as a flag.
 		bool m_texture_barrier_requested = false;
 
@@ -382,7 +449,7 @@ namespace mtl
 		bool m_supports_bc = true;
 
 		// The built-in scaled copy the guest's 2D engine transfers run on
-		// (MTLBlit.h).  The renderer binds it once; a cache with no blitter declines
+		//.  The renderer binds it once; a cache with no blitter declines
 		// every transfer, which is the CPU path this backend used before.
 		mtl::blitter m_blitter;
 
@@ -396,10 +463,31 @@ namespace mtl
 			m_storage.unprotect_all();
 		}
 
+		// The sections outlive this class's own members in destruction order
+		// (the storage is a base member), so the pool stops accepting returns
+		// once destruction begins; late returns take the timeline release.
+		~texture_cache()
+		{
+			m_readback_pool_alive = false;
+		}
+
+		// Bytes the section storage currently holds, for the pressure
+		// handler's freed-fraction measurement.
+		u64 memory_in_use() const { return m_storage.memory_in_use(); }
+
 		// A cached read-back image of the requested shape, created on first use.
 		// The section's read-back runs on the RSX thread and the images are only
 		// named by copies on that queue, so reuse is ordered.
 		texture* acquire_readback_helper(command_recorder& cmd, MTL::PixelFormat format, u32 width, u32 height);
+
+		// Borrow a shared read-back buffer of at least `bytes` from the pool,
+		// or allocate one when nothing pooled fits.  The caller checks the
+		// buffer's value before use, as with a direct allocation.
+		std::unique_ptr<buffer> acquire_readback_buffer(command_recorder& cmd, u64 bytes);
+
+		// Return a borrowed buffer whose read-back has completed.  Past the
+		// pool cap the buffer is released through its handle instead.
+		void release_readback_buffer(std::unique_ptr<buffer> staging);
 
 		void set_bc_texture_support(bool supported) { m_supports_bc = supported; }
 		void set_blitter(blit_pass* pass, constants_heap* constants);
@@ -410,6 +498,8 @@ namespace mtl
 			baseclass::clear();
 			m_temporary_surfaces.clear();
 			m_temporary_index.clear();
+			m_readback_buffer_pool.clear();
+			m_readback_pool_bytes = 0;
 		}
 
 		static u64 encode_properties(MTL::PixelFormat format, MTL::TextureType type, u16 width, u16 height, u16 depth, u8 mipmaps)
@@ -435,7 +525,7 @@ namespace mtl
 
 			if (!result->value())
 			{
-				// G-2: an allocation that fails on an 8 GB machine used to crash
+				// An allocation that fails on an 8 GB machine used to crash
 				// later at every use of the nil image.  Trim the cache and retry
 				// once before reporting the failure to the shared cache.
 				handle_memory_pressure(rsx::problem_severity::severe);
@@ -470,7 +560,7 @@ namespace mtl
 		// texture bound to a `texture1D` read the read is a type mismatch and
 		// returns undefined data, and the presenter blit — the only draw in the
 		// frame that samples a 1-D texture — replaces all three colour channels
-		// with it, which is how the blit came to store black (L230).
+		// with it, which is how the blit came to store black.
 		static MTL::TextureType get_texture_type(rsx::texture_dimension_extended type)
 		{
 			switch (type)
@@ -493,7 +583,7 @@ namespace mtl
 
 			// A cube arrives as six faces in the RSX depth field.  Metal takes those
 			// faces through the upload slice, so the descriptor depth of one is the
-			// expected form and is not a corrected illegal request (L10).
+			// expected form and is not a corrected illegal request.
 			const bool cube_face_extent = type == MTL::TextureTypeCube && depth == 6 &&
 				extent.depth == 1 && extent.height == extent.width;
 
@@ -518,24 +608,24 @@ namespace mtl
 			descriptor->setDepth(type == MTL::TextureType3D ? extent.depth : 1);
 			// A cube has six faces but one array slice.  Metal rejects
 			// arrayLength 6 with "MTLTextureTypeCube requires that arrayLength is 1"
-			// in validateWithDevice (L10); the six faces are addressed through the
+			// in validateWithDevice; the six faces are addressed through the
 			// slice argument of the upload and copy calls.
 			descriptor->setArrayLength(1);
 			descriptor->setMipmapLevelCount(extent.mipmaps);
 			descriptor->setSampleCount(1);
 			// Render-target usage is what lets the built-in blitter draw into a
-			// temporary (MTLBlit.h, the D5 resample and the mip/slice/cube
-			// generators).  It is a usage bit, not a format: Metal accepts it for
+			// temporary (the resample and the mip/slice/cube generators).  It is
+			// a usage bit, not a format: Metal accepts it for
 			// every format the cache creates, compressed ones included, and a
 			// texture only becomes a pass's attachment when a transfer asks for it.
 			//
 			// Neither view this cache takes needs PixelFormatView: the channel
-			// swizzle (MTLHandles.cpp, get_view) keeps the pixel format, and Apple
+			// swizzle keeps the pixel format, and Apple
 			// states that an sRGB conversion is not a component-layout change and
 			// must not set the flag ("Don't set PixelFormatView if all you need is
 			// components swizzle or sRGB conversion", WWDC21 10153).  The flag also
 			// disables lossless compression on Apple GPUs, so a texture that never
-			// changes its component layout keeps it off (R3-39).
+			// changes its component layout keeps it off.
 			descriptor->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
 			return descriptor;
 		}
@@ -566,15 +656,15 @@ namespace mtl
 		}
 
 		// The upload helper.  It is not the base's sampled-image resolver
-		// (texture_cache.h:3070), which this class must keep reachable by name.
+		// which this class must keep reachable by name.
 		void upload_texture_data(command_recorder& cmd, texture* dst, u32 gcm_format, bool is_swizzled, const std::vector<rsx::subresource_layout>& layouts) const;
 
 		// A Metal texture's contents are undefined until something writes them, so
 		// a level that no upload covers keeps whatever the previous occupant of the
 		// address left behind.  The OpenGL reference clears a reused image that is
-		// not uploaded wholly from the CPU (GLTextureCache.h:751-761) and the
+		// not uploaded wholly from the CPU and the
 		// Vulkan reference wipes the image when the create flags ask for it
-		// (VKTextureCache.cpp:1096-1112).  Metal has neither, so the levels that no
+		// Metal has neither, so the levels that no
 		// upload covers are cleared here.  The clear is a blit of a zeroed buffer
 		// over the level, because Metal 4 has no texture clear.
 		void clear_texture(command_recorder& cmd, const texture* image, u32 gcm_format, u8 first_level, u8 level_count, u32 fill_word = 0) const;
@@ -738,7 +828,7 @@ namespace mtl
 				// are dropped (upload_texture_data skips a level the image lacks) and
 				// the ones it does have keep the previous texture's content.  The
 				// Vulkan reference discards the image on a type or depth mismatch
-				// (VKTextureCache.cpp:1076-1080); this test is the same idea with
+				// this test is the same idea with
 				// the extent, the format and the mip chain added.
 				// The host allocation is created from the normalised extent, so the
 				// reuse test compares against that extent rather than the raw guest
@@ -776,7 +866,7 @@ namespace mtl
 					// content of the image that held the address before, and a Metal
 					// image that was never rendered into is not even zeroed.  The
 					// OpenGL reference clears the reused image in exactly this case
-					// (GLTextureCache.h:751-761), so the reuse clears it here.
+					// so the reuse clears it here.
 					if (context != rsx::texture_upload_context::shader_read)
 					{
 						u32 clear_word = 0;
@@ -794,7 +884,7 @@ namespace mtl
 
 				if (!image)
 				{
-					// G-2: the allocation still failed after the retry.  Report it
+					// The allocation still failed after the retry.  Report it
 					// to the shared cache instead of crashing at the first use.
 					return nullptr;
 				}
@@ -822,9 +912,9 @@ namespace mtl
 			}
 			else
 			{
-				// M-4: the blit engine writes guest big-endian words, so a flush of
+				// The blit engine writes guest big-endian words, so a flush of
 				// this section exchanges them exactly as a framebuffer section does
-				// (VKTextureCache.cpp:1186).  Protection is handled by the caller.
+				// Protection is handled by the caller.
 				cached.set_unpack_swap_bytes(true);
 				no_access_range = cached.get_min_max(no_access_range, rsx::section_bounds::locked_range);
 			}
@@ -842,8 +932,8 @@ namespace mtl
 			cached.reset(rsx_range);
 			cached.create_dma_only(attrs.width, attrs.height, attrs.pitch);
 			cached.set_dirty(false);
-			// M-4: a DMA-only section is guest big-endian too; its writeback must
-			// exchange the word (VKTextureCache.cpp:1218).
+			// A DMA-only section is guest big-endian too; its writeback must
+			// exchange the word.
 			cached.set_unpack_swap_bytes(true);
 
 			no_access_range = cached.get_min_max(no_access_range, rsx::section_bounds::locked_range);
@@ -860,7 +950,7 @@ namespace mtl
 
 			if (!section)
 			{
-				// G-2: the shared cache returns an empty result when the upload
+				// The shared cache returns an empty result when the upload
 				// could not allocate, instead of dereferencing a nil section.
 				return nullptr;
 			}
@@ -869,7 +959,7 @@ namespace mtl
 			// declares.  A chain that stops early leaves every minified fetch
 			// reading the tail of the allocation, which is black on a freshly
 			// created private texture.
-			// C-14: the shared layout walks mip levels only for a 3D texture: the
+			// The shared layout walks mip levels only for a 3D texture: the
 			// depth of a 3D image is part of each mip's subresource, not a layer
 			// index.  Multiplying by depth counted slices that were never supplied,
 			// so every 3D upload looked partial and took the clear path.
@@ -889,7 +979,7 @@ namespace mtl
 				u32 clear_word = 0;
 
 
-				// PF-2: only the levels this upload does not write are cleared.  The
+				// Only the levels this upload does not write are cleared.  The
 				// supplied levels are overwritten by the upload immediately after, so
 				// clearing the whole chain doubled the bytes of every partial upload.
 				// The levels are walked in runs, so a hole costs one clear.
@@ -955,7 +1045,7 @@ namespace mtl
 
 		// A cyclic reference queues one barrier request for the renderer.  The surface
 		// is both a render target and a sampled input, and only a pass boundary orders
-		// that pair on Metal (REVIEW-FINDINGS.md, I4).
+		// that pair on Metal.
 		bool consume_texture_barrier_request()
 		{
 			const bool requested = m_texture_barrier_requested;
@@ -979,7 +1069,7 @@ namespace mtl
 			// Any depth surface can serve any depth request.  The shader samples the
 			// plane as a depth value, so the surface's own precision is what the guest
 			// gets; the request only names the pack it would have been uploaded from.
-			// Vulkan accepts the same depth set (VKTextureCache.cpp:1408-1412).  Its
+			// Vulkan accepts the same depth set.  Its
 			// colour/depth pairs cannot be mirrored: Metal cannot view a depth texture
 			// as a colour one, and the sampler's channel swizzle is per-format.
 			return is_depth_format(tex->pixel_format()) && rsx::helpers::is_gcm_depth_format(gcm_format);
@@ -998,7 +1088,7 @@ namespace mtl
 		{
 			clear();
 
-			// G-15: the in-place staging images outlive a transfer, so the cache
+			// The in-place staging images outlive a transfer, so the cache
 			// returns them with the rest of its state.  The manager is still alive
 			// here (its own shutdown follows), and the timeline covers any command
 			// buffer that still names one.
@@ -1050,11 +1140,11 @@ namespace mtl
 
 			baseclass::on_frame_end();
 
-			// M-3: release the temporary subresource cache first.  Its views point at
+			// Release the temporary subresource cache first.  Its views point at
 			// this pool, so trimming before the base releases them destroys images the
 			// shared cache still hands out.  Only unreferenced entries leave, so a
 			// temporary the current frame still samples survives the trim.
-			// M-5: the pool is bounded by bytes as well as count.  A 256-entry pool of
+			// The pool is bounded by bytes as well as count.  A 256-entry pool of
 			// full-resolution temporaries is hundreds of MB on an 8 GB machine, and
 			// the count alone never noticed.
 			const auto temporary_bytes = [this]
@@ -1063,9 +1153,9 @@ namespace mtl
 
 				for (const auto& entry : m_temporary_surfaces)
 				{
-					if (entry && entry->value())
+					if (entry)
 					{
-						bytes += static_cast<u64>(entry->width()) * entry->height() * entry->value()->depth() * 4u;
+						bytes += entry->bytes;
 					}
 				}
 
@@ -1096,10 +1186,7 @@ namespace mtl
 							}
 						}
 
-						if (entry->value())
-						{
-							cached_bytes -= static_cast<u64>(entry->width()) * entry->height() * entry->value()->depth() * 4u;
-						}
+						cached_bytes -= entry->bytes;
 
 						it = m_temporary_surfaces.erase(it);
 					}
@@ -1114,26 +1201,26 @@ namespace mtl
 		}
 
 		// Resolve one RSX texture unit to the Metal image of this draw.  `descriptor`
-		// is the unit's latch (RSXThread.h:261).  A legal descriptor can carry a
+		// is the unit's latch.  A legal descriptor can carry a
 		// deferred operation and no image yet; this call materializes it before the
-		// render pass opens, as VK and GL do (VKDraw.cpp:682-689).  `deferred`
+		// render pass opens, as VK and GL do.  `deferred`
 		// reports that the returned image was produced here, so the caller records
 		// the transfer write for the scheduler.
 		//
 		// The host view - the sRGB format a gamma texture is fetched through - is
 		// chosen here and written back into the descriptor's format, so the caller
 		// captures its sampler after this call and sees the format it will really
-		// sample (L-1).  A null return means the unit resolved to no image.
+		// sample.  A null return means the unit resolved to no image.
 		texture* resolve_texture_image(command_recorder& cmd, rsx::sampled_image_descriptor_base* descriptor,
 			bool& deferred);
 
 		// Package a resolved image with its sampler for the unit's argument entry.
 		// A null image or sampler yields an empty bind, the "unit not bound" value
-		// the argument tables already use (MTLArgumentBinds.h:125).
+		// the argument tables already use.
 		static texture_bind make_texture_bind(const texture* image, MTL::SamplerState* sampler);
 
 		// Run one guest 2D-engine transfer on the GPU through the shared
-		// upload_scaled_image (VK/VKTextureCache.cpp:1683-1699).  False means the
+		// upload_scaled_image.  False means the
 		// shared code declined before touching the cache, so the caller runs its CPU
 		// fallback with the cache in its original state.
 		template <typename surface_store_type>

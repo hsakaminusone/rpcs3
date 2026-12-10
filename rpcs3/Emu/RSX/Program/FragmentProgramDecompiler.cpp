@@ -207,7 +207,7 @@ void FragmentProgramDecompiler::SetDst(std::string code, u32 flags)
 	const std::string decoded_dest = Format(dest);
 
 	AddCodeCond(decoded_dest, code);
-	//AddCode("$ifcond " + dest + code + (append_mask ? "$m;" : ";"));
+	//AddCode("$ifcond " + dest + code + (append_mask ? "$m;": ";"));
 
 	if (dst.set_cond)
 	{
@@ -560,7 +560,7 @@ void FragmentProgramDecompiler::AddCodeCond(const std::string& lhs, const std::s
 		}
 	}
 
-	// NOTE: x = _select(x, y, cond) is equivalent to x = cond? y : x;
+	// NOTE: x = _select(x, y, cond) is equivalent to x = cond? y: x;
 	const auto dst_var = ShaderVariable(lhs);
 	const auto raw_cond = dst_var.add_mask(GetRawCond());
 	const auto cond = dst_var.match_size(raw_cond);
@@ -667,7 +667,7 @@ template<typename T> std::string FragmentProgramDecompiler::GetSRC(T src)
 		case 0xC:
 		case 0xD:
 		{
-			// TEX0 - TEX9
+			// TEX9
 			// Texcoord 2d mask seems to reset the last 2 arguments to 0 and w if set
 
 			// Opt: Skip emitting w dependency unless w coord is actually being sampled

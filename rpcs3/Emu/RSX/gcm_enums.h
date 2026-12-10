@@ -456,7 +456,7 @@ namespace gcm
 
 		// Custom
 		RSX_SHADER_CONTROL_FLAT_SHADING             = 0x00000800, // Interpolate front/back colors using the provoking vertex
-		RSX_SHADER_CONTROL_LOGIC_OP                 = 0x00000100, // Emulate the logic op in the ROP, reading the destination colour (metal-only bit; R3-10)
+		RSX_SHADER_CONTROL_LOGIC_OP                 = 0x00000100, // Emulate the logic op in the ROP, reading the destination colour (Metal-only bit)
 		RSX_SHADER_CONTROL_ATTRIBUTE_INTERPOLATION  = 0x00010000, // Rasterizing triangles and not lines or points
 		RSX_SHADER_CONTROL_INSTANCED_CONSTANTS      = 0x00020000, // Support instance ID offsets when loading constants
 		RSX_SHADER_CONTROL_INTERPRETER_MODEL        = 0x00040000, // Compile internals expecting interpreter
@@ -464,7 +464,7 @@ namespace gcm
 		// Metal has no pipeline state for either of these, so the fragment stage
 		// performs them itself.  The bits are set on the draw's copy of the
 		// fragment program key, never by the guest, so a draw that leaves both
-		// off gets a program without the discard or the sample-mask write (N4).
+		// off gets a program without the discard or the sample-mask write.
 		RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION   = 0x00002000, // Fragment stage emulates the depth-bounds test
 		RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION    = 0x00004000, // Fragment stage writes the guest sample mask
 
@@ -492,7 +492,7 @@ namespace gcm
 		RSX_SHADER_CONTROL_META_GCM_FLAGS_MASK     = 0x000007ff, // Reserved range for GCM flags. We don't care about most GCM-specific flags.
 	};
 
-	// L-19: both emulation bits live in the part of the control word the guest owns
+	// Both emulation bits live in the part of the control word the guest owns
 	// and `META_GCM_FLAGS_MASK` (0xCE is the guest-writable subset) preserves, so
 	// they must not collide with it.  `static_assert` cannot sit inside the enum.
 	static_assert((RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION & 0xCE) == 0);
@@ -500,7 +500,7 @@ namespace gcm
 
 	// The custom shader-control bits share the guest control word with the GCM
 	// flags and the other backends, so an upstream addition can silently alias
-	// one of them (R3-10: LOGIC_OP collided with F16_FRAMEBUFFER).  Every
+	// one of them (LOGIC_OP once collided with F16_FRAMEBUFFER).  Every
 	// single-bit custom value is listed here; the meta entries are unions and
 	// are intentionally absent.
 	constexpr u32 rsx_shader_control_custom_bits[] =

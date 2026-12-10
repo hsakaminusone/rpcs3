@@ -75,7 +75,7 @@ namespace mtl
 		// coordinates, which also grow downward, so the mirror is accounted for by
 		// the viewport alone and the winding maps straight across.  This is the
 		// Vulkan backend's arrangement too: a positive rectangle and a direct
-		// mapping (VKGSRender.cpp:205).  Inverting here as well flips the test a
+		// mapping.  Inverting here as well flips the test a
 		// second time and culls the quads the app draws with culling enabled.
 		const bool clockwise = state.front_face == rsx::front_face::cw;
 
@@ -123,8 +123,8 @@ namespace mtl
 	{
 		// The rectangle keeps its top edge and its height is negated, because the
 		// translated clip space is y-down and Metal's NDC is y-up
-		// (kk_cmd_draw.c:785-793).  The present and overlay passes carry the same
-		// flip for the same reason (MTLOverlays.cpp:381).
+		// The present and overlay passes carry the same
+		// flip for the same reason.
 		const f64 height = static_cast<f64>(clip_height);
 
 		return MTL::Viewport{ 0.0, height, static_cast<f64>(clip_width), -height, znear, zfar };
@@ -136,7 +136,7 @@ namespace mtl
 		// edge, negative height), so a guest window rectangle maps straight
 		// across.  Vulkan, OpenGL and KosmicKrisp do not mirror the scissor, and
 		// subtracting from the height also wraps when the region is out of
-		// range (C8).  Clamp to the pass instead.
+		// range.  Clamp to the pass instead.
 		x1 = std::min(x1, rt_width);
 		x2 = std::clamp(x2, x1, rt_width);
 		y1 = std::min(y1, rt_height);

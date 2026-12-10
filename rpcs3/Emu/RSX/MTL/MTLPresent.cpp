@@ -95,7 +95,7 @@ namespace mtl
 		// FSR is a pass of its own only in this mode, and it needs a first eye, a
 		// source rectangle and a destination to enlarge into.  A stereo frame keeps
 		// the plain filter: the two eyes share one pass in the other backends too
-		// (VKPresent.cpp:855).
+		//
 		if (g_cfg.video.output_scaling != output_scaling_mode::fsr ||
 			!source.image || source.image2 || !source.width || !source.height ||
 			!aspect.width() || !aspect.height())
@@ -105,7 +105,7 @@ namespace mtl
 
 		// FSR 1 is an enlargement filter.  When the frame is already at or above the
 		// output size the pass declines and the compose's own filter runs, which is
-		// the fallback the Vulkan pass takes for the same input (fsr_pass.cpp:304).
+		// the fallback the Vulkan pass takes for the same input.
 		if (!fsr::is_enlargement(source.width, source.height, static_cast<u32>(aspect.width()), static_cast<u32>(aspect.height())))
 		{
 			return source;
@@ -151,7 +151,7 @@ namespace mtl
 		// A frame whose display buffer cannot be resolved has no image to sample,
 		// but the pass that opened this encoder clears the target, so the RSX image
 		// is already black.  The UI is drawn after that branch in VK and GL
-		// (VKPresent.cpp:911-998, GLPresent.cpp:464), so it must still run here:
+		// so it must still run here:
 		// returning would take the home menu, the perf overlay and the debug
 		// overlay off the screen for as long as the source stays unresolved.
 		//
@@ -164,7 +164,7 @@ namespace mtl
 
 			// The calibration pass is the only one that applies gamma, the range
 			// conversion and the stereo merge, so the plain scale serves the rest
-			// (VKPresent.cpp:828).
+			//
 			if (limited_range || !rsx::fcmp(gamma, 1.f) || stereo)
 			{
 				rsx::simple_array<MTL::Texture*> images;
@@ -182,7 +182,7 @@ namespace mtl
 				// The output scaling mode is the filter of the final sample.  Nearest
 				// and bilinear differ in the filter only, and the calibration path
 				// above samples with the calibration pass in both backends, so the
-				// selection lives here (VKPresent.cpp:810-821, :885).
+				// selection lives here.
 				present_scale_pass& scaler =
 					(g_cfg.video.output_scaling == output_scaling_mode::nearest) ? m_nearest : m_scale;
 
@@ -195,9 +195,9 @@ namespace mtl
 			return;
 		}
 
-		// C-22: the list is the flip's snapshot, taken on the RSX thread while the
+		// The list is the flip's snapshot, taken on the RSX thread while the
 		// manager was locked there, so the present thread iterates it without a
-		// lock and without reaching into RSX core state (VKPresent.cpp:672).
+		// lock and without reaching into RSX core state.
 		for (const auto& view : overlays)
 		{
 			const areau area = view->use_window_space ? display_area : aspect;
@@ -207,8 +207,8 @@ namespace mtl
 
 	// An overlay leaves the active list when the UI replaces or removes it, and the
 	// manager then keeps it in its dirty list until the renderer has dropped the
-	// images it owned (overlay_manager.h:110).  The temporary images belong to this
-	// pass, so the frame that ended retires them here (VKPresent.cpp:256).
+	// images it owned.  The temporary images belong to this
+	// pass, so the frame that ended retires them here.
 	void frame_output::retire_overlays(const std::vector<u32>& uids)
 	{
 		if (uids.empty())
@@ -216,11 +216,11 @@ namespace mtl
 			return;
 		}
 
-		// B-6: two output tiers (the RSX capture tier and the present tier) hold
+		// Two output tiers (the RSX capture tier and the present tier) hold
 		// their own temporary images for the same uids.  Both retire the same
 		// snapshot of removed uids, so neither can take an image the other still
 		// needs; the RSX tier owns the manager's dispose, which runs on its own
-		// thread (C-38).
+		// thread.
 		for (u32 uid : uids)
 		{
 			m_ui.remove_temp_resources(uid);
@@ -250,7 +250,7 @@ namespace mtl
 
 		MTL::Texture* image = source.image;
 
-		// R3-36: the delivered capture is 32-bit pixels, so a source that is not
+		// The delivered capture is 32-bit pixels, so a source that is not
 		// four bytes (an FP16 HDR frame) is composed into a BGRA8 target first.
 		// The overlay composite needs its own image for the same reason: the
 		// overlays must not touch the RSX output that the rest of the frame reads.
@@ -293,7 +293,7 @@ namespace mtl
 			MTL::RenderPassColorAttachmentDescriptor* attachment = pass->colorAttachments()->object(0);
 			attachment->setTexture(m_capture_target);
 			attachment->setLoadAction(MTL::LoadActionClear);
-			// B-4: the recorder chooses the action at the pass close.
+			// The recorder chooses the action at the pass close.
 			attachment->setStoreAction(MTL::StoreActionUnknown);
 			attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
 
@@ -307,7 +307,7 @@ namespace mtl
 
 			// The capture samples the image the frame's earlier encoders wrote, and
 			// the heaps do not track hazards, so the read needs the queue form of
-			// the edge, exactly as the drawable compose does (MTLGSRender.cpp:5050).
+			// the edge, exactly as the drawable compose does.
 			// Without it the capture can observe the frame's tiles before they are
 			// flushed, and a photographed frame shows content the final image does
 			// not.
@@ -356,7 +356,7 @@ namespace mtl
 		}
 
 		// The source is written by the frame's own encoders, so the read needs the
-		// queue form of the edge (HLD-03 §2.1 item 6).
+		// queue form of the edge.
 		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 
 		encoder->copyFromTexture(image, 0, 0, MTL::Origin::Make(0, 0, 0), MTL::Size::Make(width, height, 1),

@@ -1,6 +1,6 @@
 #pragma once
 
-// The guard below is defined by MTLAvailability.h, not by the compiler command
+// The guard below is defined by the availability header, not by the compiler command
 // line, so the header must include it: a translation unit that includes this
 // header alone would otherwise compile the graph away.
 #include "MTLAvailability.h"
@@ -14,7 +14,7 @@
 
 namespace mtl
 {
-	// A-5: the pass graph of one segment between readbacks.
+	// The pass graph of one segment between readbacks.
 	//
 	// The backend records while it encodes, so it cannot reorder the whole
 	// segment the way an offline render graph can.  What it can do is make the
@@ -40,7 +40,7 @@ namespace mtl
 	public:
 		static constexpr u32 color_capacity = 4;
 
-		// The C1 batch key: a draw may join the render encoder that is already
+		// The batch key: a draw may join the render encoder that is already
 		// open only when all four conditions hold.  Each is a different way the
 		// open pass stopped being the pass this draw would build:
 		//
@@ -54,7 +54,7 @@ namespace mtl
 		//                         an attachment of the open pass (Metal has no
 		//                         feedback primitive).
 		//
-		// The graph owns the predicate so the A-5 batch decision has one home;
+		// The graph owns the predicate so the batch decision has one home;
 		// correctness still comes from the recorder, and a false positive is
 		// rejected by the caller's encoder and pass-key checks.
 		struct batch_key
@@ -101,12 +101,12 @@ namespace mtl
 			attachment_key key{};
 			// The descriptor's real attachment index.  `pass_use` stores the used
 			// attachments compactly, so the store plan's position is not the
-			// Metal attachment index (B-4).
+			// Metal attachment index.
 			u32 index = 0;
 			bool loads = true;
 			bool stores = true;
 			bool resolves = false;
-			// REVIEW VI §7.5: the image lives only in this pass's tile (a
+			// The image lives only in this pass's tile (a
 			// memoryless texture).  It has no contents to load and no memory to
 			// store, so the compiled plan always resolves its action to DontCare
 			// and it can never overwrite a persistent image for an elision.
@@ -168,7 +168,7 @@ namespace mtl
 
 		// True when the open pass holds an attachment over `key`.  The texture
 		// cache asks this before it copies a feedback read: an attachment of the
-		// open pass is the H1 case Metal has no feedback primitive for.
+		// open pass is the case Metal has no feedback primitive for.
 		bool attached(const attachment_key& key) const;
 
 		// Segment counters, read by the diagnostics overlay.

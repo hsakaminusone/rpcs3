@@ -1,4 +1,4 @@
-// metal-cpp must be reached before GSRender.h: gcm_enums.h:1183 has
+// metal-cpp is reached before the renderer header here: that header pulls in
 // `using namespace gcm`, which makes Objective-C's `Method` ambiguous in a TU
 // that reaches metal-cpp afterwards.
 #include "MTLDevice.h"
@@ -20,6 +20,7 @@
 #include "MTLFormats.h"
 #include "MTLFramebuffer.h"
 #include "MTLPassScheduler.h"
+#include "MTLPipelineCacheFiles.h"
 #include "MTLPresent.h"
 #include "MTLPresenter.h"
 #include "MTLProgramPipeline.h"
@@ -79,7 +80,7 @@
 #include <vector>
 
 // The two media-capture triggers are owned by the Qt side and the shared report
-// path (RSXThread.cpp:43, VKPresent.cpp:16).
+// path.
 extern atomic_t<bool> g_user_asked_for_screenshot;
 extern atomic_t<recording_mode> g_recording_mode;
 
@@ -91,7 +92,7 @@ namespace mtl
 
 	namespace
 	{
-		// G-7: a pipeline list belongs to one layout version, and the folder of an
+		// A pipeline list belongs to one layout version, and the folder of an
 		// older version is never read again.  Remove those before the load walks
 		// the directory, so a version bump reclaims the space it superseded.
 		void prune_pipeline_lists()
@@ -109,30 +110,9 @@ namespace mtl
 			}
 
 			const std::string directory = cache_root + "shaders_cache/pipelines/metal";
-			fs::dir entries(directory);
-
-			if (!entries)
-			{
-				return;
-			}
-
 			const std::string keep = fmt::format("v%u", MTL_PIPELINE_LIST_VERSION);
-			std::vector<std::string> stale;
 
-			for (auto&& entry : entries)
-			{
-				if (!entry.is_directory || entry.name == keep)
-				{
-					continue;
-				}
-
-				stale.push_back(directory + "/" + entry.name);
-			}
-
-			for (const std::string& path : stale)
-			{
-				fs::remove_all(path);
-			}
+			prune_pipeline_list_folders(directory, keep);
 		}
 
 
@@ -143,19 +123,19 @@ namespace mtl
 	{
 		// The guest shaders are compiled from GLSL, so the glslang context belongs
 		// to the renderer instance and comes up before the first one is compiled
-		// (VKGSRender.cpp:704).  Without it every shader parses against zero limits.
+		// Without it every shader parses against zero limits.
 		spirv::initialize_compiler_context();
 
 		// bind_context returns early for the initial context, so the backend binds
-		// it explicitly (VKGSRender.cpp:438, GLGSRender.cpp:39).
+		// it explicitly.
 		on_bind_context(m_ctx);
 	}
 
 	// Out of line so the unique_ptr teardown sees the complete types
-	// (MTLGSRender.h only forward-declares them).
+	//.
 	MTLGSRender::~MTLGSRender()
 	{
-		// PF-15: the cached present views are owned here, not by the resource
+		// The cached present views are owned here, not by the resource
 		// manager, so they are handed to its timeline on the way out.  A closed
 		// command buffer may still name one; a culled view would otherwise die
 		// with the renderer while the GPU reads it.
@@ -191,9 +171,9 @@ namespace mtl
 		{
 			// A previous session's link worker could not be stopped and still owns
 			// a compiler.  Creating a second one beside it is undefined on this
-			// driver (L6, W11), so the backend refuses to start.  The core turns the
+			// driver, so the backend refuses to start.  The core turns the
 			// false return into a stopped RSX thread and a UI-visible error instead
-			// of terminating the process (N52).
+			// of terminating the process.
 			rsx_log.error("Metal 4 cannot start after an abandoned shader worker; restart RPCS3");
 			return false;
 		}
@@ -205,29 +185,30 @@ namespace mtl
 			return false;
 		}
 
-		// ST-4: the DMA offloader can fault into a page this renderer protected,
+		// The DMA offloader can fault into a page this renderer protected,
 		// and its fault is serviced by the RSX thread.  The manager is shared with
 		// the other backends; VK registers it for the same reason.
 		g_fxo->need<rsx::dma_manager>();
 
-		// The 16-bool backend contract (RSXThread.h:80; 10 §2.2).
+		// The 16-bool backend contract.
 		m_device->fill_backend_config(m_config);
 
 		// Which side writes the guest label decides whether an acquire can park
-		// the FIFO reader on a GPU wait (DEVIATIONS-SYNC SY13, L138).
+		// the FIFO reader on a GPU wait.
 		rsx_log.notice("Metal 4: guest labels are written by the %s",
 			m_config.supports_host_gpu_labels ? "GPU (host label synchronization)" : "CPU (host store)");
 
 		// The resource layer and the recorder come up with the device, because the
 		// guest window joins the persistent residency set and the ring is sized once
-		// (HLD-02 I5, HLD-04 §3.2).
+		//
 		m_frame_resources = std::make_unique<frame_resources>();
+		m_frame_resources->vertex_cache.set_full_range_hash(m_config.supports_full_range_vertex_fingerprint);
 		m_flush_queue = std::make_unique<flush_queue>();
-		// ST-4: published only once the caches the guest fault path needs exist.
+		// Published only once the caches the guest fault path needs exist.
 		m_frame_published.store(m_frame_resources.get(), std::memory_order_release);
 		m_frame_resources->resources.init(*m_device, active_frame_slot_count());
 
-		// R1-window: a guest range mapped after the window import gets a fresh
+		// Window: a guest range mapped after the window import gets a fresh
 		// no-copy import.  The guest's mapping thread only queues the range.
 		mtl::set_guest_mapping_owner(&m_frame_resources->resources);
 		RSX(m_ctx)->set_guest_memory_mapped_handler([](u32 address, u32 size)
@@ -235,6 +216,7 @@ namespace mtl
 			mtl::note_guest_mapping_range(address, size);
 		});
 		m_frame_resources->textures.set_bc_texture_support(m_frame_resources->resources.supports_bc_texture_compression());
+		m_frame_resources->textures.set_memory_tier_multiplier(m_device->memory_tier_multiplier());
 		if (!m_frame_resources->recorder.init(*m_device, m_frame_resources->resources))
 		{
 			rsx_log.error("Metal 4: the frame command recorder could not be initialized");
@@ -246,9 +228,9 @@ namespace mtl
 		m_frame_resources->blit.init(*m_device, m_frame_resources->resources);
 		m_frame_resources->constants.init(m_frame_resources->resources, frame_slot_count);
 		m_frame_resources->depth_cache.init(m_device->dev());
-		m_frame_resources->samplers.init(m_device->dev());
+		m_frame_resources->samplers.init(m_device->dev(), &m_frame_resources->resources);
 
-		// C30: the device reports how many compilations it can run at once.  The
+		// The device reports how many compilations it can run at once.  The
 		// user's Shader Compiler Threads setting overrides it when non-zero, which
 		// is the same contract VK and GL use.  setShouldMaximizeConcurrentCompilation
 		// is already set in device::create().
@@ -257,7 +239,7 @@ namespace mtl
 			const u32 configured = g_cfg.video.shader_compiler_threads_count.get();
 			u32 workers = configured ? configured : device_tasks;
 
-			// P-5: on a machine with at most two performance cores the device's
+			// On a machine with at most two performance cores the device's
 			// recommendation describes the E-cores too; two link workers already
 			// saturate the fast ones.  An explicit user setting still wins.
 			if (!configured)
@@ -276,46 +258,48 @@ namespace mtl
 		m_frame_resources->textures.set_blitter(&m_frame_resources->blit, &m_frame_resources->constants);
 
 		// The surface store scales an inheritance through the same engine when its
-		// formats or sizes differ (N5).
+		// formats or sizes differ.
 		m_frame_resources->scaled_copy.bind(&m_frame_resources->blit, &m_frame_resources->constants);
 		m_frame_resources->recorder.set_blitter(&m_frame_resources->scaled_copy);
 
 		// The occlusion counters, and every pass carries their buffer
-		// (MTLFramebuffer.cpp).  occlusion_queries() hands them to the thread.
+		//.  occlusion_queries() hands them to the thread.
 		m_frame_resources->zcull_control.init(*m_device, m_frame_resources->resources, m_frame_resources->recorder);
 		m_frame_resources->attachments.set_visibility_buffer(m_frame_resources->zcull_control.visibility_buffer(0));
 
 		// A frame without a native view is legal: the presenter stays invalid and
-		// the frame runs without a present (C7).
+		// the frame runs without a present.
 		if (GSFrameBase* frame = m_frame)
 		{
-			// N40/M-10: the layer's queue is always the present queue.  The drawable
+			// The layer's queue is always the present queue.  The drawable
 			// wait then never sits in front of an RSX commit, whether the composition
 			// is encoded inline on the RSX thread or by the present thread; the two
 			// timelines are ordered by the request's wait and by the external release
-			// fence (F-6).  `present_queue()` falls back to the RSX queue when the
+			// fence.  `present_queue()` falls back to the RSX queue when the
 			// device has no second queue, so this is safe in every configuration.
 			MTL4::CommandQueue* const present_queue = m_device->present_queue();
 			m_frame_resources->present.init(*m_device, frame->handle(), present_queue);
 		}
 
-		// The output tier compiles its passes once, with the device (HLD-06 §2.6).
+		// The output tier compiles its passes once, with the device.
 		if (!m_frame_resources->output.init(*m_device, m_frame_resources->resources))
 		{
 			rsx_log.error("Metal 4: the output pass could not be initialized");
 			return false;
 		}
 
-		// R6: the present thread's own recorder, heap and output tier.  The
+		// The present thread's own recorder, heap and output tier.  The
 		// composition of a drawable is encoded into this ring, on the same queue,
 		// so the RSX thread's slot is never touched by the present side.
 		m_present_resources = std::make_unique<present_resources>();
-		// N40/M-10: the present side's arena and residency live on the present queue
+		// The present side's arena and residency live on the present queue
 		// in every configuration, so a drawable wait there cannot stall an RSX
 		// commit.  The recorder below is used whether the composition runs on the
 		// present thread or inline on the RSX thread.
 		MTL4::CommandQueue* const present_queue = m_device->present_queue();
-		m_present_resources->resources.init(*m_device, active_frame_slot_count(), present_queue);
+		// The present profile: 8 MB blocks for overlays and flip snapshots
+		// instead of a second copy of the draw path's 32/128 MB arena.
+		m_present_resources->resources.init(*m_device, active_frame_slot_count(), present_queue, true);
 
 		if (!m_present_resources->recorder.init(*m_device, m_present_resources->resources, present_queue))
 		{
@@ -324,19 +308,21 @@ namespace mtl
 		}
 
 
-		// N40/M-10: the composition samples the RSX surfaces, which live in the RSX
+		// The composition samples the RSX surfaces, which live in the RSX
 		// arena.  The present queue therefore needs that residency set too, or a
 		// commit that reads a surface can find its heap evicted.  This holds for the
 		// inline composition as well as the present thread.
 		m_frame_resources->resources.attach_residency(m_device->present_queue());
 
-		// G-14: Metal exposes no query for the sets a queue carries, so the
+		// Metal exposes no query for the sets a queue carries, so the
 		// manager tracks its own attachment.  Assert the attach above actually ran
 		// on the queue the presenter uses; a present commit that samples a surface
 		// whose heap is not resident faults in silence.
 		ensure(m_frame_resources->resources.residency_attached_to(m_device->present_queue()));
 
-		m_present_resources->constants.init(m_present_resources->resources, frame_slot_count);
+		// The present side stages overlays only: give its heap the small
+		// profile instead of wiring a second copy of the draw rings.
+		m_present_resources->constants.init(m_present_resources->resources, frame_slot_count, true);
 
 		if (!m_present_resources->output.init(*m_device, m_present_resources->resources))
 		{
@@ -344,7 +330,7 @@ namespace mtl
 			return false;
 		}
 
-		// R6/A-9: the composition always runs on the present thread, which encodes
+		// The composition always runs on the present thread, which encodes
 		// on the present queue.  It starts after the ring above exists.
 		{
 			// The launch-retainer constructor creates the named thread in the
@@ -356,17 +342,17 @@ namespace mtl
 			*m_present_thread = thread_state::created;
 		}
 
-		// G-7: the pipeline list is keyed on its own layout version, and a folder
+		// The pipeline list is keyed on its own layout version, and a folder
 		// for an older layout is never read again.  Remove those now; they are
 		// whole pipeline sets, not a handful of files.
 		prune_pipeline_lists();
 
 		// A warm start: the pipeline set of a previous run is rebuilt here, off the
-		// draw path, so a draw never waits for a link (HLD-07 §4.1).  The list is
+		// draw path, so a draw never waits for a link.  The list is
 		// versioned by its own layout, not by the generated-code key: it holds guest
 		// pipeline descriptions, and a fast-math or invariance change must not throw
-		// it away (N23).  The load reports its progress through the same overlay
-		// dialog as the other backends (VKGSRender.cpp:1379-1391); a run with no
+		// it away.  The load reports its progress through the same overlay
+		// dialog as the other backends; a run with no
 		// overlay manager hides the frame instead, because the load draws nothing of
 		// its own.
 		m_frame_resources->shaders = std::make_unique<shader_cache>(m_frame_resources->programs, "metal",
@@ -411,12 +397,12 @@ namespace mtl
 
 	void MTLGSRender::on_shutdown()
 	{
-		// ST-4: the guest fault path's handle is withdrawn before anything it can
+		// The guest fault path's handle is withdrawn before anything it can
 		// reach is released, so a late fault fails cleanly instead of racing the
 		// teardown of the caches behind it.
 		m_frame_published.store(nullptr, std::memory_order_release);
 
-		// R6: the present thread stops first, because every teardown path below --
+		// The present thread stops first, because every teardown path below --
 		// including the ones that leak the backend on a device loss -- leaves the
 		// rings and the layer's residency set behind it.
 		present_drain();
@@ -428,7 +414,7 @@ namespace mtl
 		{
 			const bool device_lost = m_device && m_device->lost_flag().load(std::memory_order_acquire);
 
-			// G-5/G-6: one teardown, one budget.  A lost device is drained as well --
+			// One teardown, one budget.  A lost device is drained as well --
 			// its completion handlers still run -- and leaked only when a ring really
 			// is still in flight.  Leaking every time the device is lost is what made
 			// a restart cost hundreds of MB.
@@ -457,7 +443,7 @@ namespace mtl
 			if (!m_frame_resources->jobs.shutdown())
 			{
 
-				// L-14: the present ring is independent of the shader registry, so it
+				// The present ring is independent of the shader registry, so it
 				// can still be drained here.  Leaving it open alongside the leaked
 				// device would keep its completion event and buffers alive too.
 				if (m_present_resources)
@@ -480,7 +466,7 @@ namespace mtl
 			// The ring drains first: a frame that is still in flight refers to the
 			// drawable's residency set, so dropping the layer's set before the drain
 			// can fault the GPU and lose the very commit feedback the drain waits for.
-			// R6: the present ring drains before the layer's residency set is
+			// The present ring drains before the layer's residency set is
 			// dropped, for the same reason as the frame ring below.
 			if (m_present_resources && !m_present_resources->recorder.shutdown(budget()))
 			{
@@ -489,12 +475,12 @@ namespace mtl
 			}
 
 			// The present ring drained, so the RSX side must stop reading its
-			// timeline before the recorder releases the event (A-3).
+			// timeline before the recorder releases the event.
 			m_frame_resources->resources.clear_external_fence();
 
 			if (!m_frame_resources->recorder.shutdown(budget()))
 			{
-				// L2: the drain failed, so the recorder's allocators, buffers and
+				// The drain failed, so the recorder's allocators, buffers and
 				// every ring they read may still run.  Freeing any of it is
 				// undefined; leak the backend instead.
 				leak_backend("GPU work still in flight at shutdown");
@@ -506,12 +492,12 @@ namespace mtl
 			m_frame_resources->present.shutdown();
 			m_frame_resources->output.shutdown();
 
-			// A failed on_init can leave the present ring absent (N52).
+			// A failed on_init can leave the present ring absent.
 			if (m_present_resources)
 			{
 				m_present_resources->output.shutdown();
 				m_present_resources->constants.shutdown();
-				// N41: the present ring's heaps and its persistent residency set are
+				// The present ring's heaps and its persistent residency set are
 				// attached to the queue, so they have to go too, not just the output
 				// tier and the constants.
 				m_present_resources->resources.shutdown();
@@ -520,7 +506,7 @@ namespace mtl
 
 			// The persistent present scratch is owned by the renderer, not the
 			// resource manager, so it returns to the deferred list before the heaps
-			// go (T3).
+			// go.
 			for (MTL::Texture*& average : m_present_resolve)
 			{
 				if (average)
@@ -553,20 +539,70 @@ namespace mtl
 		if (m_device && !m_device->lost_flag().load(std::memory_order_acquire))
 		{
 			// The compiled pipelines are written last, when no new one can join
-			// (HLD-07 §4.2).  A removed device has no compiler left to read them.
+			// A removed device has no compiler left to read them.
 			m_device->flush_pipeline_archive();
 		}
 
 		m_device.reset();
 		destroy_frame_context();
 
-		// ST-4: the deferred mprotect requests must land before the renderer is
+		// The deferred mprotect requests must land before the renderer is
 		// replaced, or the guest keeps faulting on pages no backend owns.
 		rsx::mm_flush();
 	}
 
+	namespace
+{
+	// Erase the surfaces the dropped commit wrote.  Falls back to the whole
+	// address space when nothing was tracked for that commit, which is the
+	// safe answer for a write path the tracker does not name.
+	void invalidate_dropped_commit_writes(command_recorder& recorder, surface_cache& cache)
+	{
+		const u64 hung = recorder.take_queue_fault_value();
+		const auto ranges = recorder.take_hang_invalidations(hung);
+
+		if (ranges.empty())
+		{
+			cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
+			return;
+		}
+
+		for (const utils::address_range32& range : ranges)
+		{
+			cache.invalidate_range(range);
+		}
+	}
+}
+
+bool MTLGSRender::queue_recovery_exhausted()
+	{
+		if (!m_queue_recovery_budget.note(std::chrono::steady_clock::now()))
+		{
+			return false;
+		}
+
+		rsx_log.error("Metal 4: GPU faulted %u times in %u s; stopping",
+			m_queue_recovery_budget.count(), 10u);
+
+		// The same loss path as a removed device: latch through the recorder,
+		// which publishes the shared device loss flag, then CPU teardown.
+		if (m_frame_resources)
+		{
+			m_frame_resources->recorder.declare_device_lost("queue recovery budget exhausted");
+		}
+
+		release_cpu_state_on_loss();
+		rsx::mm_flush();
+		return true;
+	}
+
 	void MTLGSRender::recover_gpu_queue()
 	{
+		if (queue_recovery_exhausted())
+		{
+			return;
+		}
+
 		MTL4::CommandQueue* const old_queue = m_device->queue();
 		MTL4::CommandQueue* const queue = m_device->recreate_queue(false);
 
@@ -588,29 +624,26 @@ namespace mtl
 		// move with the queue or each new allocation faults on first use.
 		frame.resources.replace_residency_queue(old_queue, queue);
 
+		// The dropped commit's writes are gone, and a surface it half-wrote would
+		// otherwise be read as complete.  Erase only the ranges the dropped
+		// commits wrote; surfaces from completed commits keep their contents.
+		// This runs before adopt_queue, which clears the tracking.
+		invalidate_dropped_commit_writes(frame.recorder, frame.cache);
+
 		// Drops the encoders and command buffers the dead queue will never run.
 		frame.recorder.adopt_queue(queue);
 
-		// G-14: when the present queue fell back to the RSX queue, the replacement
+		// When the present queue fell back to the RSX queue, the replacement
 		// is the present queue too.  The presenter, the present ring and the
-		// present manager's own residency set all name the old object, so they move
-		// with it or the next flip commits to a dead queue.
-		if (m_device->present_queue() == queue)
+		// present manager's own residency set all name the old object, so they
+		// move with it or the next flip commits to a dead queue.  The present
+		// thread owns its recorder and the presenter, so the adoption is
+		// handed over and happens there, never from this thread.
+		if (m_device->present_queue() == queue && m_present_resources)
 		{
-			if (m_present_resources)
-			{
-				m_present_resources->resources.replace_residency_queue(old_queue, queue);
-				m_present_resources->recorder.adopt_queue(queue);
-			}
-
-			frame.present.adopt_queue(queue);
+			m_present_resources->pending_queue.store(queue, std::memory_order_release);
 		}
 
-		// The dropped commit's writes are gone, and a surface it half-wrote would
-		// otherwise be read as complete.  Marking the whole surface set
-		// erase-on-next-use makes each surface reload from guest memory, which is
-		// the content the title itself would observe.
-		frame.cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
 		frame.attachments.reset();
 
 		// The frame was never opened on the new queue, and the present side may hold
@@ -631,6 +664,11 @@ namespace mtl
 			return;
 		}
 
+		if (queue_recovery_exhausted())
+		{
+			return;
+		}
+
 		MTL4::CommandQueue* const queue = m_device->recreate_queue(true);
 
 		if (!queue || !m_present_resources)
@@ -641,21 +679,19 @@ namespace mtl
 		rsx_log.error("Metal 4: the present queue stopped accepting submissions; rebuilt it (old %p, new %p)",
 			static_cast<void*>(old_queue), static_cast<void*>(queue));
 
-		m_present_resources->resources.replace_residency_queue(old_queue, queue);
-		m_present_resources->recorder.adopt_queue(queue);
+		// The present thread owns its recorder and the presenter, so their
+		// adoption is handed over to it; this thread only stores the queue.
+		m_present_resources->pending_queue.store(queue, std::memory_order_release);
 
-		// G-14: the RSX manager's persistent set is attached to the present queue
+		// The RSX manager's persistent set is attached to the present queue
 		// as well (the composition samples the RSX surfaces), so it has to move
 		// too, not only the present manager's own set.
 		m_frame_resources->resources.replace_residency_queue(old_queue, queue);
-
-		// The drawable residency set lives on the presenting queue.
-		m_frame_resources->present.adopt_queue(queue);
 	}
 
 	void MTLGSRender::release_cpu_state_on_loss()
 	{
-		// §7.3: this is the CPU-only teardown stage of the loss lifecycle.  The
+		// This is the CPU-only teardown stage of the loss lifecycle.  The
 		// transition is what lets every subsystem assert that no GPU call below
 		// may use the device; the work itself is the same as before.
 		if (m_device)
@@ -688,7 +724,8 @@ namespace mtl
 
 			for (flush_queue::request& request : m_flush_queue->pending)
 			{
-				request.processed.store(true);
+				request.processed.store(1);
+				request.processed.notify_all();
 			}
 		}
 
@@ -708,7 +745,7 @@ namespace mtl
 
 		// A ring that cannot grow drops every draw until the frame ends, so one
 		// line per frame names the first failure and the total stays in the
-		// counter for the overlay (C9).
+		// counter for the overlay.
 		if (!m_ring_drop_reported)
 		{
 			m_ring_drop_reported = true;
@@ -725,27 +762,46 @@ namespace mtl
 			return;
 		}
 
-		// ST-1: a lost device never records again.  Without this, every draw
+		// A lost device never records again.  Without this, every draw
 		// calls open_frame, which waits another timeout on the dead slot.
 		if (m_frame_resources->recorder.device_lost())
 		{
 			return;
 		}
 
-		// C-21: both recorders' feedback rings are drained here, on the thread that
-		// owns them.  A failure is classified and latched before the fault below is
+		// The RSX recorder's feedback ring is drained here, on the thread that
+		// owns it; the present recorder drains its own ring on the present
+		// thread.  A failure is classified and latched before the fault below is
 		// read, so a lost device stops the frame at its start and not mid-pass.
+		// A present-queue loss reaches this thread through the shared device
+		// loss flag, with no drain needed.
 		m_frame_resources->recorder.drain_feedback();
 
-		if (m_present_resources)
+		// Evicted samplers whose last recording commit has completed can go now.
+		m_frame_resources->samplers.collect();
+
+		// A GPU fault that the queue can survive is handled here, on the
+		// thread that owns the queue and the surface cache, before any new work
+		// is recorded.  A single hang kills one commit but leaves the queue
+		// accepting work, so it is kept and the frame dropped; only the
+		// escalated fault, where the queue now ignores every commit, rebuilds
+		// the queue.
+		const command_recorder::queue_fault rsx_fault = m_frame_resources->recorder.take_queue_fault();
+
+		if (rsx_fault == command_recorder::queue_fault::hang)
 		{
-			m_present_resources->recorder.drain_feedback();
+			rsx_log.error("Metal 4: keeping the RSX queue after a single hang; the frame is dropped");
+
+			// The dropped commit's writes are gone, and a surface it
+			// half-wrote would otherwise be read as complete.  Erase only
+			// the ranges that commit wrote; surfaces completed earlier
+			// keep the contents no other copy holds.
+			invalidate_dropped_commit_writes(m_frame_resources->recorder, m_frame_resources->cache);
+			m_frame_resources->attachments.reset();
+			return;
 		}
 
-		// ST-3: a GPU fault that the queue can survive is recovered here, on the
-		// thread that owns the queue and the surface cache, before any new work is
-		// recorded against a queue the driver stopped accepting.
-		if (m_frame_resources->recorder.take_queue_fault() != command_recorder::queue_fault::none)
+		if (rsx_fault == command_recorder::queue_fault::ignored)
 		{
 			recover_gpu_queue();
 
@@ -755,12 +811,21 @@ namespace mtl
 			}
 		}
 
-		if (m_present_resources && m_present_resources->recorder.take_queue_fault() != command_recorder::queue_fault::none)
+		if (m_present_resources)
 		{
-			recover_present_queue();
+			const command_recorder::queue_fault present_fault = m_present_resources->recorder.take_queue_fault();
+
+			if (present_fault == command_recorder::queue_fault::ignored)
+			{
+				recover_present_queue();
+			}
+			else if (present_fault == command_recorder::queue_fault::hang)
+			{
+				rsx_log.error("Metal 4: keeping the present queue after a single hang; that composition is dropped");
+			}
 		}
 
-		// F-6/A-9: the present side runs on its own queue, so the RSX queue must
+		// The present side runs on its own queue, so the RSX queue must
 		// not reach the resources the previous composition still reads.  Wait for
 		// the last submitted present commit before any RSX commit of this frame;
 		// the wait is GPU-side, so it never blocks the CPU, and it is already
@@ -775,25 +840,25 @@ namespace mtl
 
 		// The ring's slot is only reusable after its previous frame has completed,
 		// so begin_frame waits on the commit feedback before it resets the
-		// allocator (HLD-04 §3.2).  A timeout is device loss: recording stops and
-		// the query gate never treats the abandoned work as done (L1).
+		// allocator.  A timeout is device loss: recording stops and
+		// the query gate never treats the abandoned work as done.
 		const bool reported = m_frame_resources->recorder.begin_frame();
 
 		if (!reported)
 		{
-			// L1: the slot did not complete.  Recording stops; the core observes
+			// The slot did not complete.  Recording stops; the core observes
 			// the device loss through check_device_status().
 			return;
 		}
 
-		// A new frame may grow the rings that the previous one exhausted (C9).
+		// A new frame may grow the rings that the previous one exhausted.
 		m_ring_drop_reported = false;
 
 		const u32 slot = m_frame_resources->recorder.slot();
 		m_frame_resources->output.on_slot_complete(slot);
 		m_frame_resources->zcull_control.on_frame_complete();
 		m_frame_resources->constants.begin_frame(m_frame_resources->recorder.slot());
-		// P-7: the persistent ring restarts its cursor with the new frame, so the
+		// The persistent ring restarts its cursor with the new frame, so the
 		// offsets of the previous frame no longer name the data they staged.
 		m_frame_resources->vertex_cache.purge();
 		m_frame_resources->vertex_cache_generation = m_frame_resources->constants.persistent_stream().generation();
@@ -811,7 +876,7 @@ namespace mtl
 		m_frame_resources->interpreter_fragment_blocks.clear();
 		m_frame_resources->transform_constants_valid = false;
 		m_frame_resources->fragment_constants_valid = false;
-		// QW2/P-1: the rings restarted, so a latched index no longer names a block
+		// The rings restarted, so a latched index no longer names a block
 		// this frame wrote.
 		m_frame_resources->vertex_context_valid = false;
 		m_frame_resources->fragment_context_valid = false;
@@ -819,7 +884,7 @@ namespace mtl
 		m_frame_resources->stipple_valid = false;
 		m_frame_resources->fragment_sampler_valid.fill(false);
 		m_frame_resources->vertex_sampler_valid.fill(false);
-		// A-7: the pre-pass stages into this frame's index ring.
+		// The pre-pass stages into this frame's index ring.
 		m_frame_resources->prepared_inputs.clear();
 		m_frame_resources->prepared_valid = false;
 		m_frame_open = true;
@@ -827,7 +892,7 @@ namespace mtl
 		// A rotation happens only here: the frame boundary is the one point where
 		// no draw is mid-encode.  A retired generation is flushed to its own file,
 		// so a crash loses at most the pipelines compiled since the previous
-		// boundary (C29).  B-14: the call is unconditional; the device resets its
+		// boundary. The call is unconditional; the device resets its
 		// idle window when the registry is busy, so only a continuous idle period
 		// can flush the boot generation.
 		if (m_device)
@@ -839,13 +904,13 @@ namespace mtl
 
 	void MTLGSRender::on_begin_conditional_rendering(const std::vector<rsx::reports::occlusion_query_info*>& sources)
 	{
-		// P-2: the shared sync hint names the newest query first, and the CPU
+		// The shared sync hint names the newest query first, and the CPU
 		// fallback reads that one.  Bind its visibility counter as the vertex
 		// predicate; the shader discards the whole region when the count is zero.
 		// No counter (pool exhausted) keeps the region enabled, the conservative
 		// answer, and never reads an unbound argument.
 		//
-		// C-4: two cases must not read the live counter.  Several sources would
+		// Two cases must not read the live counter.  Several sources would
 		// otherwise use only the newest one, and a counter whose last draw is
 		// still in the open commit has not resolved, so its word is the zero
 		// written at query begin.  Both bind the all-ones word and keep the
@@ -880,10 +945,10 @@ namespace mtl
 
 		// A view retired since the previous draw may be the image a unit resolved.
 		// The unit's registers need not change, so dirty the units that named it
-		// (F-2).
+		//
 		apply_retired_texture_views();
 
-		// L-28: a fault on a guest thread sets the flag at once, so the invalidation
+		// A fault on a guest thread sets the flag at once, so the invalidation
 		// is applied here rather than after the flush queue reaches the RSX thread.
 		// A fault that never gets a flush still loses the resolved sampler.
 		if (m_samplers_dirty.exchange(false, std::memory_order_acq_rel))
@@ -906,7 +971,16 @@ namespace mtl
 
 		open_frame();
 
-		// N14/P-16: the core calls this hook even when the layout did not change,
+		// No frame means no recorder buffer: binding attachments would
+		// record loads into a buffer the next begin_frame resets without
+		// committing, and the surfaces would be marked ready over images nothing
+		// filled.  The draw path already refuses to open a pass in that state.
+		if (!m_frame_open)
+		{
+			return false;
+		}
+
+		// The core calls this hook even when the layout did not change,
 		// and a blit into a bound target can set require_unresolve without changing
 		// the registers.  end_draw tests that flag on every draw before the pass
 		// opens; this hook owns the barriers for the surfaces the bind below just
@@ -921,7 +995,7 @@ namespace mtl
 
 		// The bind may have loaded a CPU-backed multisampled surface into its sample
 		// mosaic.  The draw writes the multisampled image, so it has to be scattered
-		// from the mosaic first (VKDraw.cpp:1334-1341).  The barrier is a flag test
+		// from the mosaic first.  The barrier is a flag test
 		// on the common path.
 		for (u32 index = 0; index < m_frame_resources->attachments.color_count(); ++index)
 		{
@@ -959,7 +1033,7 @@ namespace mtl
 
 		// A range that stops being a target is written back or dropped before the
 		// record of it is replaced, because the cache no longer knows the address
-		// afterwards (VKGSRender.cpp:2659-2692).
+		// afterwards.
 		for (u32 index = 0; index < rsx::limits::color_buffers_count; ++index)
 		{
 			if (m_ctx->fb.surface_info[index].pitch && g_cfg.video.write_color_buffers)
@@ -995,7 +1069,7 @@ namespace mtl
 
 		// The surfaces the bind superseded or orphaned are released first, so a
 		// release cannot drop a lock the bound-target pass below takes
-		// (VKGSRender.cpp:2732-2776 then :2778-2810).
+		//
 		for (surface* replaced : store.superseded_surfaces)
 		{
 			textures.discard_framebuffer_memory_region(cmd, replaced->get_memory_range());
@@ -1013,7 +1087,7 @@ namespace mtl
 
 			// An orphan that is already locked keeps its lock; locking it again
 			// would protect a range its current owner does not own
-			// (VKGSRender.cpp:2749-2761).
+			//
 			if (write_back && !target->is_locked())
 			{
 				write_back = false;
@@ -1046,7 +1120,7 @@ namespace mtl
 			m_ctx->fb.surface_info[index].pitch = m_ctx->fb.layout.actual_color_pitch[index];
 
 			// A target with no address or no pitch has no guest range to lock
-			// (VKGSRender.cpp:2780).
+			//
 			if (!m_ctx->fb.surface_info[index].address || !m_ctx->fb.surface_info[index].pitch)
 			{
 				continue;
@@ -1063,7 +1137,7 @@ namespace mtl
 			if (g_cfg.video.write_color_buffers)
 			{
 				// The section becomes the guest-side backing of the surface, so the
-				// write-back at flip has somewhere to land (texture_cache.h:1410).
+				// write-back at flip has somewhere to land.
 				textures.lock_memory_region(cmd, target, range, true,
 					m_ctx->fb.surface_info[index].width, m_ctx->fb.surface_info[index].height,
 					m_ctx->fb.surface_info[index].pitch, target);
@@ -1071,7 +1145,7 @@ namespace mtl
 			else
 			{
 				// The guest copy is never updated, so drop the cached section: the
-				// sample must resolve to the surface instead (texture_cache.h:2046).
+				// sample must resolve to the surface instead.
 				textures.commit_framebuffer_memory_region(cmd, range);
 			}
 		}
@@ -1083,7 +1157,7 @@ namespace mtl
 			m_ctx->fb.depth_surface_info.pitch = m_ctx->fb.layout.actual_zeta_pitch;
 
 			// A depth target with no address or no pitch has no guest range to lock
-			// (VKGSRender.cpp:2796).
+			//
 			if (m_ctx->fb.depth_surface_info.address && m_ctx->fb.depth_surface_info.pitch)
 			{
 				ensure(depth->get_rsx_pitch() == m_ctx->fb.layout.actual_zeta_pitch);
@@ -1149,16 +1223,16 @@ namespace mtl
 
 		// A stencil write mask below 0xff makes the stencil clear a partial write,
 		// which MTLLoadActionClear cannot express.  The fill then writes the
-		// reference through the mask (S5; VKGSRender.cpp:1624-1638).
+		// reference through the mask.
 		const bool partial_stencil = write_stencil && clear.stencil_write_mask != 0xff;
 		state.clear_stencil_fast = !partial_stencil;
 
 		// A clear writes the attachments, so the store marks them newest for the same
 		// reason a draw does: a later sample of the range must resolve to the surface
-		// and not to the value the clear replaced (VKGSRender.cpp:1648-1651).
+		// and not to the value the clear replaced.
 		m_frame_resources->cache.on_write({ write_color, write_color, write_color, write_color }, write_depth || write_stencil);
 
-		// C-2: a depth clear changes the stored depth, so the depth-input mirror
+		// A depth clear changes the stored depth, so the depth-input mirror
 		// must be refilled before the next emulated depth/bounds test.
 		if (write_depth)
 		{
@@ -1170,12 +1244,12 @@ namespace mtl
 
 		framebuffer& attachments = m_frame_resources->attachments;
 
-		// P-15: the bind-time reference barrier no longer initialises content, so
+		// The bind-time reference barrier no longer initialises content, so
 		// a clear that does not define an attachment's whole surface initialises
 		// it here.  A whole-attachment clear is a load action and defines every
 		// attachment it names; a scissored fill leaves the area outside the
 		// scissor in place, and a mixed clear loads the attachment it does not
-		// name.  This mirrors VKGSRender.cpp:1602-1658.
+		// name.  This mirrors -1658.
 		const bool whole_attachment =
 			clear.scissor_covers_surface && (!write_color || clear.color_mask_full) && !partial_stencil;
 
@@ -1205,7 +1279,7 @@ namespace mtl
 		{
 
 			// The clear is the whole attachment, so it is a load action and needs no
-			// draw (LLD-surface invariant 4).  The pass is opened so the clear is
+			// draw.  The pass is opened so the clear is
 			// recorded, then closed.
 			m_frame_resources->encoder = attachments.open_pass(m_frame_resources->recorder, mask, state);
 			record_pass_hazards(false);
@@ -1216,7 +1290,7 @@ namespace mtl
 
 
 		// Metal has no scissored clear, so a partial clear is a full-screen fill
-		// confined by the scissor (CONFLICTS.md C1).  The core's resolve_scissor
+		// confined by the scissor.  The core's resolve_scissor
 		// already clamped the region and cleared rtt_config_valid when it is invalid.
 		const areau region = scaled_scissor(m_ctx->draw_state.scissor, m_ctx->fb.layout,
 			RSX(m_ctx)->resolution_scaling_config);
@@ -1249,7 +1323,7 @@ namespace mtl
 		const MTL::PixelFormat color_format = attachments.color_count() != 0 ? attachments.color(0)->pixel_format() : MTL::PixelFormatInvalid;
 
 		// Every fill takes its own value block, because a Metal 4 command buffer does
-		// not snapshot buffer contents (MTLConstants.h fill_values).
+		// not snapshot buffer contents.
 		if (const MTL::GPUAddress values = m_frame_resources->constants.alloc_fill_values(color, state.clear_depth))
 		{
 			const fill_stencil stencil = write_stencil
@@ -1270,15 +1344,15 @@ namespace mtl
 		frame_resources& frame = *m_frame_resources;
 
 		// The stencil half of a redirected depth unit samples through its own
-		// sampler (VKDraw.cpp:707-717), shared by every unit of the clause.
+		// sampler, shared by every unit of the clause.
 		MTL::SamplerState* stencil_sampler = frame.samplers.get(stencil_mirror_sampler());
 		frame.fragment_stencil = {};
 
 
 		// A unit the program does not reference is never sampled, so it is skipped
-		// (GLDraw.cpp:340-425).  The cache resolves the guest range to an image and
+		// The cache resolves the guest range to an image and
 		// the sampler is a separate object, because MSL has no combined image
-		// sampler (HLD-05 §3.2).
+		// sampler.
 		for (u32 textures_ref = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
 		{
 			if (!(textures_ref & 1))
@@ -1295,7 +1369,7 @@ namespace mtl
 			const auto& tex = m_ctx->register_state->fragment_textures[i];
 
 			// A disabled unit must not keep the image of the previous draw.  The
-			// argument writer clears the table slot when the bind becomes null (B3).
+			// argument writer clears the table slot when the bind becomes null.
 			if (!tex.enabled())
 			{
 				frame.fragment_textures[i] = {};
@@ -1339,11 +1413,11 @@ namespace mtl
 			// The resolve may substitute the sRGB view of a gamma texture and
 			// rewrite the descriptor's format to match, so the sampler is captured
 			// after it and reads the word the shader control will be built from
-			// (L-1).  A unit that resolves to nothing binds no image and needs no
+			// A unit that resolves to nothing binds no image and needs no
 			// sampler object.
 			texture* image = frame.textures.resolve_texture_image(frame.recorder, descriptor, deferred);
 
-			// QW6/P-7: a unit that was not uploaded again samples the same
+			// A unit that was not uploaded again samples the same
 			// registers through the same format, so its resolved sampler is
 			// reused instead of re-capturing and looking it up per draw.
 			MTL::SamplerState* sampler_object = nullptr;
@@ -1358,7 +1432,7 @@ namespace mtl
 				{
 					// A clamped coordinate transform already keeps the coordinate
 					// inside the subresource, so the hardware border is never reached
-					// and the clamp fields carry the region, not a border colour (T11).
+					// and the clamp fields carry the region, not a border colour.
 					sampler_state sampler_capture = capture_fragment_sampler(
 						*m_ctx->register_state, static_cast<u8>(i), &descriptor->format_ex);
 					if (descriptor->texcoord_xform.clamp)
@@ -1366,12 +1440,12 @@ namespace mtl
 						sampler_capture.border_axis_mask = 0;
 					}
 
-					// L26: the guest mip count describes a chain the host did not
+					// The guest mip count describes a chain the host did not
 					// build.  A source that is not an ordinary shader read - a render
 					// target read back as a texture, or the temporary a deferred
 					// request resolves into - is one level, so the LOD range and the
 					// bias are zeroed instead of clamped to a chain that does not
-					// exist (VKDraw.cpp:482-518).
+					// exist.
 					if (descriptor->upload_context != rsx::texture_upload_context::shader_read)
 					{
 						sampler_capture.min_lod = 0.0f;
@@ -1393,7 +1467,7 @@ namespace mtl
 
 			// The transfer that filled an uploaded image is a write, and the
 			// scheduler orders only the edges it holds a write record for, so the
-			// read this draw makes needs that record (HLD-03 §2.4).
+			// read this draw makes needs that record.
 			if (((resampled && descriptor->upload_context == rsx::texture_upload_context::shader_read) || deferred) &&
 				frame.fragment_textures[i].texture._impl)
 			{
@@ -1403,7 +1477,7 @@ namespace mtl
 			}
 
 			// A redirected depth unit also reads the stencil half of its surface,
-			// through a castable view (VKDraw.cpp:702-721).  The view is the surface
+			// through a castable view.  The view is the surface
 			// itself when the surface carries no stencil, and the slot then stays
 			// unbound.
 			if ((m_ctx->program.fragment_program.texture_state.redirected_textures & (1u << i)) &&
@@ -1431,7 +1505,7 @@ namespace mtl
 			auto* descriptor = static_cast<texture_cache::sampled_image_descriptor*>(m_vs_sampler_descriptors[i].get());
 			const auto& tex = m_ctx->register_state->vertex_textures[i];
 
-			// A disabled unit binds null, not the image from the previous draw (B4).
+			// A disabled unit binds null, not the image from the previous draw.
 			if (!tex.enabled())
 			{
 				frame.vertex_textures[i] = {};
@@ -1461,7 +1535,7 @@ namespace mtl
 			texture* image = frame.textures.resolve_texture_image(frame.recorder, descriptor, deferred);
 			m_vs_sampler_view_ids[i] = image ? image->view_id() : 0;
 
-			// QW6/P-7: the vertex half mirrors the fragment cache.  A unit whose
+			// The vertex half mirrors the fragment cache.  A unit whose
 			// descriptor was not uploaded again samples the same registers, so its
 			// resolved sampler is reused instead of captured and looked up per
 			// draw.  The frame boundary clears the validity.
@@ -1546,9 +1620,9 @@ namespace mtl
 
 			// A multisampled attachment resolves into its resolve target when the
 			// pass ends, and the resolve target is the image a later draw samples
-			// (HLD-02 §2.2).  The resolve is a tile-stage write of this pass, and
+			// The resolve is a tile-stage write of this pass, and
 			// the scheduler orders only the writes it holds a record for, so the
-			// read of the resolved image needs this one (HLD-03 §2.4).
+			// read of the resolved image needs this one.
 			if (texture* resolve = color->resolve_surface.get())
 			{
 				// The resolve target is a private image the cache does not key by
@@ -1566,14 +1640,14 @@ namespace mtl
 
 			// A multisampled depth attachment resolves into its resolve target in
 			// the resolve pass, which is a tile-stage write of that pass — the same
-			// note the colour branch carries for its resolve target (HLD-02 §2.2).
+			// note the colour branch carries for its resolve target.
 			if (texture* depth_resolve = frame.attachments.depth()->resolve_surface.get())
 			{
 				scheduler.note_write(depth_resolve->resource_id(), frame.attachments.depth()->get_memory_range(), MTL::StageTile);
 			}
 
 			// A redirected depth unit also reads the stencil half of its surface
-			// through a castable view (MTLArgumentBinds.cpp:131-138).  The view is a
+			// through a castable view.  The view is a
 			// separate Metal texture with no neighbour the scheduler can see, so the
 			// read is noted here against the depth surface's footprint — the stencil
 			// bytes live in the same guest range.  Coverage duplicates the mirror
@@ -1589,7 +1663,7 @@ namespace mtl
 
 		// A cyclic reference the cache met while it resolved this clause: the surface
 		// is a render target and a sampled input at once, and only a pass boundary
-		// orders that pair (REVIEW-FINDINGS.md, I4).
+		// orders that pair.
 		if (frame.textures.consume_texture_barrier_request())
 		{
 			scheduler.request_texture_barrier();
@@ -1600,10 +1674,10 @@ namespace mtl
 		scheduler.flush(frame.encoder);
 	}
 
-	// The draw execution (HLD-05 §3.5).  One RSX draw clause is a sequence of
+	// The draw execution.  One RSX draw clause is a sequence of
 	// subdraws: the pipeline, the pass and the encoder state are per clause, and
 	// the vertex streams and the ABI blocks are per subdraw.  end() runs before
-	// rsx::thread::end(), which owns the post-execute cleanup (RSXThread.cpp:971).
+	// rsx::thread::end(), which owns the post-execute cleanup.
 	rsx::device_status MTLGSRender::check_device_status() const
 	{
 		return (m_device && m_device->lost_flag().load(std::memory_order_acquire))
@@ -1637,7 +1711,7 @@ namespace mtl
 		m_frame_resources->attachments.reset();
 
 
-		// L-17: the emulation-bit tracker describes the bound context.  A
+		// The emulation-bit tracker describes the bound context.  A
 		// different context starts with its own value, or the first draw would
 		// compare against the previous context's bits and reuse its variant.
 		m_last_emulation_bits = 0;
@@ -1692,7 +1766,7 @@ namespace mtl
 		return logical_id();
 	}
 
-	// The FIFO desync capture (RR7-FREEZE-FORENSICS.md §8.1).  The shared FIFO
+	// The FIFO desync capture.  The shared FIFO
 	// gathers the data; the backend prints it, through the probe facility so the
 	// bulk text stays out of the shared log and the run's cost is nil at level 0.
 
@@ -1703,7 +1777,7 @@ namespace mtl
 		// The shared code runs the whole transfer on the GPU when Metal can express
 		// it exactly: it resolves both endpoints against the surface store, protects
 		// the destination, orders the copy after the draws that wrote the source and
-		// reports the written range (Common/texture_cache.h, upload_scaled_image).
+		// reports the written range.
 		// When it cannot, it declines before touching the cache, and the tags below
 		// keep the CPU fallback coherent.
 		if (m_frame_resources &&
@@ -1711,13 +1785,13 @@ namespace mtl
 		{
 			// A render target write is not a texture-cache invalidation, so every
 			// unit re-resolves and picks up the surface the transfer just wrote
-			// (VKGSRender.cpp:2852-2869).
+			//
 			invalidate_samplers();
 			return true;
 		}
 
 
-		// The CPU copy (nv3089.cpp:614-660) reads and writes guest memory directly,
+		// The CPU copy reads and writes guest memory directly,
 		// bypassing the cache's protection.  Materialize the source sections first,
 		// then drop the destination sections: otherwise the next sampler reads the
 		// stale host copy of the destination (the black Xevious panel was this
@@ -1742,7 +1816,7 @@ namespace mtl
 	}
 
 	// The guest unmapped a range, so every host copy of it is invalid
-	// (VKGSRender.cpp:1312).
+	//
 	void MTLGSRender::on_invalidate_memory_range(rsx::context* ctx, const utils::address_range32& range, rsx::invalidation_cause cause)
 	{
 		if (ctx != m_ctx || !m_frame_resources)
@@ -1760,7 +1834,7 @@ namespace mtl
 
 		// A section this call invalidated can be the image a unit resolved on an
 		// earlier draw.  The unit's registers did not change, so the cached binding
-		// would keep the destroyed image (VKGSRender.cpp:1054-1057).
+		// would keep the destroyed image.
 		if (data.invalidate_samplers || (cause == rsx::invalidation_cause::unmap && data.violation_handled))
 		{
 			invalidate_samplers();
@@ -1769,7 +1843,7 @@ namespace mtl
 
 	// A tile is unbound when the guest re-tiles memory, so every cached section
 	// may have been re-laid-out underneath it.  The units re-resolve on their
-	// next draw (VKGSRender.cpp:1407).
+	// next draw.
 	void MTLGSRender::notify_tile_unbound(u32 /*tile*/)
 	{
 
@@ -1784,7 +1858,7 @@ namespace mtl
 
 	void MTLGSRender::apply_retired_texture_views()
 	{
-		// C-23: the ring belongs to the draw side's own resource manager.
+		// The ring belongs to the draw side's own resource manager.
 		if (!m_frame_resources)
 		{
 			return;

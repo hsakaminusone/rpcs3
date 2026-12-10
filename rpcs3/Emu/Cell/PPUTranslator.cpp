@@ -4,6 +4,7 @@
 #include "Emu/Cell/Common.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "PPUTranslator.h"
+#include "Utilities/subpage_map.h"
 #include "PPUThread.h"
 #include "SPUThread.h"
 
@@ -37,6 +38,7 @@ PPUTranslator::PPUTranslator(LLVMContext& context, Module* _module, const ppu_mo
 	// Bind context
 	cpu_translator::initialize(context, engine);
 
+	m_subpage_guard = g_cfg.core.ppu_subpage_guard.get();
 	// Initialize transform passes
 	clear_transforms();
 
@@ -637,14 +639,17 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 	{
 		m_ir->CreateStore(Trunc(indirect, GetType<u32>()), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
 
-		// Try to optimize
-		if (auto inst = dyn_cast_or_null<Instruction>(indirect))
+		// Everything is emitted at the current insert point, the end of the
+		// block.  Moving the tail call next to the value's definition would put
+		// the following instructions after its terminator, which the LLVM
+		// verifier rejects.
+		const auto emit_call = [&](FunctionCallee target_callee, Value* target_seg0)
 		{
-			if (auto next = inst->getNextNode())
-			{
-				m_ir->SetInsertPoint(next);
-			}
-		}
+			const auto c = m_ir->CreateCall(target_callee, {m_exec, m_thread, target_seg0, m_base, GetGpr(0), GetGpr(1), GetGpr(2)});
+			c->setTailCallKind(llvm::CallInst::TCK_Tail);
+			c->setCallingConv(CallingConv::GHC);
+			m_ir->CreateRetVoid();
+		};
 
 		const auto pos = m_ir->CreateShl(indirect, 1);
 		const auto ptr = m_ir->CreatePtrAdd(m_exec, pos);
@@ -657,6 +662,9 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 		const auto seg_ptr = m_ir->CreatePtrAdd(seg_base_ptr, seg_pos);
 		const auto seg_val = m_ir->CreateZExt(m_ir->CreateLoad(get_type<u16>(), seg_ptr), get_type<u64>());
 		seg0 = m_ir->CreateShl(seg_val, 13);
+
+		emit_call(callee, seg0);
+		return;
 	}
 
 	m_ir->SetInsertPoint(block);
@@ -943,10 +951,65 @@ Value* PPUTranslator::ReadMemory(Value* addr, Type* type, bool is_be, u32 align)
 		return r;
 	}
 
+	EmitSubpageGuard(addr, size, false);
+
 	// Read normally
 	const auto r = m_ir->CreateAlignedLoad(type, GetMemory(addr), llvm::MaybeAlign{align});
 	r->setVolatile(true);
 	return r;
+}
+
+// A host page is 16 KB and a guest page is 4 KB, so four guest pages
+// share one: when sys_mmapper leaves one of them unmapped while a sibling maps
+// the host page, an access to the hole raises no hardware fault at all. The
+// check below catches it, and costs one load and a predicted-not-taken branch
+// per direct access while no notification region exists.
+void PPUTranslator::EmitSubpageGuard(Value* addr, u32 size, bool is_write)
+{
+	if (!m_subpage_guard)
+	{
+		return;
+	}
+
+	const auto ptr_type = llvm::PointerType::get(m_context, 0);
+	const auto to_ptr = [this, ptr_type](const void* target)
+	{
+		return m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(target)), ptr_type);
+	};
+
+	const auto slow = BasicBlock::Create(m_context, "__subpage", m_function);
+	const auto cont = BasicBlock::Create(m_context, "__subpage_cont", m_function);
+
+	// if (unlikely(g_mem_subpage_active))
+	const auto active = m_ir->CreateLoad(GetType<u32>(), to_ptr(&vm::subpage::g_mem_subpage_active), true);
+	m_ir->CreateCondBr(m_ir->CreateICmpEQ(active, m_ir->getInt32(0)), cont, slow, m_md_likely);
+
+	// host page state (top 16 bits of the 32-bit guest address)
+	m_ir->SetInsertPoint(slow);
+	const auto index = m_ir->CreateLShr(ZExt(addr, GetType<u64>()), vm::subpage::host_page_shift);
+	const auto state = m_ir->CreateLoad(GetType<u8>(), m_ir->CreatePtrAdd(to_ptr(vm::subpage::g_host_page_state), index), true);
+
+	const auto hole = BasicBlock::Create(m_context, "__subpage_hole", m_function);
+	m_ir->CreateCondBr(m_ir->CreateICmpEQ(state, m_ir->getInt8(vm::subpage::partial)), hole, cont);
+
+	// which of the four guest pages inside it
+	m_ir->SetInsertPoint(hole);
+	const auto bits = m_ir->CreateLoad(GetType<u8>(), m_ir->CreatePtrAdd(to_ptr(vm::subpage::g_subpage_mapped), index), true);
+	const auto bit = m_ir->CreateTrunc(m_ir->CreateAnd(m_ir->CreateLShr(ZExt(addr, GetType<u64>()), 12), m_ir->getInt64(3)), GetType<u8>());
+	const auto mask = m_ir->CreateShl(m_ir->getInt8(1), bit);
+	const auto mapped = m_ir->CreateICmpNE(m_ir->CreateAnd(bits, mask), m_ir->getInt8(0));
+
+	const auto fault = BasicBlock::Create(m_context, "__subpage_fault", m_function);
+	m_ir->CreateCondBr(mapped, cont, fault);
+
+	// The page is gone. Report it and let the access retry, exactly as a hardware
+	// fault on an empty host page would.
+	m_ir->SetInsertPoint(fault);
+	FlushRegisters();
+	Call(GetType<void>(), "__subpage_fault", addr, m_ir->getInt32(size), m_ir->getInt1(is_write));
+	TestAborted();
+
+	m_ir->SetInsertPoint(cont);
 }
 
 void PPUTranslator::WriteMemory(Value* addr, Value* value, bool is_be, u32 align)
@@ -983,6 +1046,8 @@ void PPUTranslator::WriteMemory(Value* addr, Value* value, bool is_be, u32 align
 			}
 		}
 	}
+
+	EmitSubpageGuard(addr, size, true);
 
 	// Write
 	m_ir->CreateAlignedStore(value, GetMemory(addr), llvm::MaybeAlign{align})->setVolatile(true);
@@ -3724,12 +3789,70 @@ void PPUTranslator::LFDUX(ppu_opcode_t op)
 	SetGpr(op.ra, addr);
 }
 
+void PPUTranslator::emit_partial_vector_store(Value* block, Value* off, Value* vec, bool upward)
+{
+	const auto store_piece = [&](u32 bytes, Value* pos)
+	{
+		const auto lanes = 16 / bytes;
+		const auto view = m_ir->CreateBitCast(vec, llvm::FixedVectorType::get(m_ir->getIntNTy(bytes * 8), lanes));
+		const auto value = m_ir->CreateExtractElement(view, m_ir->CreateUDiv(pos, m_ir->getInt64(bytes)));
+		const auto ptr = GetMemory(m_ir->CreateAdd(block, pos));
+		m_ir->CreateAlignedStore(value, ptr, llvm::MaybeAlign{bytes});
+	};
+
+	const auto when = [&](Value* cond, auto&& body)
+	{
+		const auto then_bb = BasicBlock::Create(m_context, "__pvs_then", m_function);
+		const auto next_bb = BasicBlock::Create(m_context, "__pvs_next", m_function);
+		m_ir->CreateCondBr(cond, then_bb, next_bb);
+		m_ir->SetInsertPoint(then_bb);
+		body();
+		m_ir->CreateBr(next_bb);
+		m_ir->SetInsertPoint(next_bb);
+	};
+
+	if (upward)
+	{
+		// off == 0: the whole block.
+		when(m_ir->CreateICmpEQ(off, m_ir->getInt64(0)), [&]
+		{
+			m_ir->CreateAlignedStore(vec, GetMemory(block), llvm::MaybeAlign{16});
+		});
+
+		// pos advances through 1, 2, 4, 8 as each low bit is consumed.
+		Value* pos = off;
+		for (u32 bytes : {1u, 2u, 4u, 8u})
+		{
+			const auto bit = m_ir->CreateAnd(pos, m_ir->getInt64(bytes));
+			const auto pos_now = pos;
+			when(m_ir->CreateICmpNE(bit, m_ir->getInt64(0)), [&] { store_piece(bytes, pos_now); });
+			pos = m_ir->CreateAdd(pos, bit);
+		}
+	}
+	else
+	{
+		// [0, off): 8 at 0 if off&8, then 4 at off&8 if off&4, and so on.
+		Value* pos = m_ir->getInt64(0);
+		for (u32 bytes : {8u, 4u, 2u, 1u})
+		{
+			const auto bit = m_ir->CreateAnd(off, m_ir->getInt64(bytes));
+			const auto pos_now = pos;
+			when(m_ir->CreateICmpNE(bit, m_ir->getInt64(0)), [&] { store_piece(bytes, pos_now); });
+			pos = m_ir->CreateAdd(pos, bit);
+		}
+	}
+}
+
 void PPUTranslator::STVLX(ppu_opcode_t op)
 {
 	const auto addr = op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb);
 	const auto data = pshufb(get_vr<u8[16]>(op.vs), build<u8[16]>(127, 126, 125, 124, 123, 122, 121, 120, 119, 118, 117, 116, 115, 114, 113, 112) + vsplat<u8[16]>(trunc<u8>(value<u64>(addr) & 0xf)));
-	const auto mask = bitcast<bool[16]>(splat<u16>(0xffff) << trunc<u16>(value<u64>(addr) & 0xf));
-	m_ir->CreateMaskedStore(data.eval(m_ir), GetMemory(m_ir->CreateAnd(addr, ~0xfull)), llvm::Align(16), mask.eval(m_ir));
+	const auto block = m_ir->CreateAnd(addr, ~0xfull);
+	const auto off = m_ir->CreateAnd(addr, m_ir->getInt64(0xf));
+
+	// Store-left writes [off, 16) of the aligned block and nothing else: a
+	// neighbouring byte may belong to another thread, an SPU DMA or RSX.
+	emit_partial_vector_store(block, off, data.eval(m_ir), /*upward=*/true);
 
 }
 
@@ -3757,8 +3880,12 @@ void PPUTranslator::STVRX(ppu_opcode_t op)
 {
 	const auto addr = op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb);
 	const auto data = pshufb(get_vr<u8[16]>(op.vs), build<u8[16]>(255, 254, 253, 252, 251, 250, 249, 248, 247, 246, 245, 244, 243, 242, 241, 240) + vsplat<u8[16]>(trunc<u8>(value<u64>(addr) & 0xf)));
-	const auto mask = bitcast<bool[16]>(trunc<u16>(splat<u64>(0xffff) << (value<u64>(addr) & 0xf) >> 16));
-	m_ir->CreateMaskedStore(data.eval(m_ir), GetMemory(m_ir->CreateAnd(addr, ~0xfull)), llvm::Align(16), mask.eval(m_ir));
+	const auto block = m_ir->CreateAnd(addr, ~0xfull);
+	const auto off = m_ir->CreateAnd(addr, m_ir->getInt64(0xf));
+
+	// Store-right writes [0, off) of the aligned block; off == 0 writes
+	// nothing, and bytes outside the range are never rewritten.
+	emit_partial_vector_store(block, off, data.eval(m_ir), /*upward=*/false);
 
 }
 

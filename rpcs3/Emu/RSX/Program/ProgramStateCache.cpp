@@ -31,17 +31,33 @@ using namespace program_hash_util;
 
 usz program_hash_util::ucode_fingerprint(const void* data, u32 length)
 {
-	// FNV-1a.  The seed and prime are the 64-bit constants; RPCS3 is 64-bit only,
-	// so `usz` carries the full value.
+	// Word-wise FNV-1a over the seed and prime constants: eight bytes per
+	// multiply instead of one, which matters on the analyse path that runs
+	// this for every program switch.  The tail goes through the byte loop
+	// and the length is folded in at the end, so distinct lengths and
+	// single-byte changes still separate.  RPCS3 is 64-bit only, so `usz`
+	// carries the full value.
 	const u8* bytes = static_cast<const u8*>(data);
 	usz hash = 0xcbf29ce484222325ull;
 
-	for (u32 i = 0; i < length; ++i)
+	const u32 words = length / 8;
+
+	for (u32 i = 0; i < words; ++i)
+	{
+		u64 word = 0;
+		std::memcpy(&word, bytes + i * 8, sizeof(word));
+		hash ^= static_cast<usz>(word);
+		hash *= 0x100000001b3ull;
+	}
+
+	for (u32 i = words * 8; i < length; ++i)
 	{
 		hash ^= bytes[i];
 		hash *= 0x100000001b3ull;
 	}
 
+	hash ^= length;
+	hash *= 0x100000001b3ull;
 	return hash;
 }
 
@@ -507,7 +523,7 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 	{
 		const auto inst = v128::loadu(instBuffer, index);
 		const auto d0 = OPDEST::from_be32(inst._u32[0]);
-		const auto opcode_hi = (inst._u32[2] >> 23u) & 0x1u; // SRC1::from_be32(inst._u32[2]).opcode_hi
+		const auto opcode_hi = (inst._u32[2] >> 23u) & 0x1u; //:from_be32(inst._u32[2]).opcode_hi
 		const auto opcode = static_cast<rsx::assembler::FP_opcode>(d0.opcode | (opcode_hi << 6));
 
 		switch (opcode)

@@ -17,7 +17,7 @@ namespace mtl
 {
 	void texture_cache::set_blitter(blit_pass* pass, constants_heap* constants)
 	{
-		// N12: the read-back is a member call, so it uses this cache's own blitter.
+		// The read-back is a member call, so it uses this cache's own blitter.
 		// The old thread-local pointer left a caller on another thread with no
 		// scaler and a silent crop.
 		m_blitter.bind(pass, constants);
@@ -90,7 +90,7 @@ namespace mtl
 
 		// Every DXT format is four by four.  A level smaller than one block is
 		// still stored as one whole block, so the block count is the ceiling and
-		// never zero (TextureUtils.cpp:664-668).
+		// never zero.
 		constexpr u32 block_edge = 4;
 		const u32 blocks_x = std::max<u32>(1u, (level_width + block_edge - 1) / block_edge);
 		const u32 blocks_y = std::max<u32>(1u, (level_height + block_edge - 1) / block_edge);
@@ -135,11 +135,11 @@ namespace mtl
 	{
 		rsx::texture_uploader_capabilities caps
 		{
-			// P-13: the guest words are copied into staging untouched and exchanged
+			// The guest words are copied into staging untouched and exchanged
 			// on the GPU (swap_bytes) before the blit reads them, so the CPU no
 			// longer walks every uploaded byte.  A format the uploader has to decode
 			// or expand itself is unaffected: those paths break out before the plain
-			// copy and never report `require_swap` (TextureUtils.cpp:934-1063).
+			// copy and never report `require_swap`.
 			.supports_byteswap = true,
 			.supports_vtc_decoding = false,
 			.supports_hw_deswizzle = false,
@@ -148,7 +148,7 @@ namespace mtl
 			.alignment = 4
 		};
 
-		// MR1: this command writes only `dst`, so a batch of uploads to different
+		// This command writes only `dst`, so a batch of uploads to different
 		// textures does not need the intra-encoder edge between them.
 		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(root_texture_resource(dst->value()));
 		if (!encoder)
@@ -159,7 +159,7 @@ namespace mtl
 		// The uploader decodes one subresource per call, so every level has the
 		// same decoded row shape; only the extent changes.  Size them all first and
 		// carve one staging buffer: per level, a separate allocation also costs a
-		// heap search, a residency commit and a free-list splice (P2).
+		// heap search, a residency commit and a free-list splice.
 		const bool decoded_dxt = !caps.supports_dxt &&
 			(gcm_format == CELL_GCM_TEXTURE_COMPRESSED_DXT1 ||
 			 gcm_format == CELL_GCM_TEXTURE_COMPRESSED_DXT23 ||
@@ -184,16 +184,20 @@ namespace mtl
 			u32 row_pitch = 0;
 			u32 rows = 0;
 			u32 image_rows = 0;
-			// P-13: the element width the GPU exchanges after the uploader wrote
+			// The element width the GPU exchanges after the uploader wrote
 			// the guest words, or zero when the bytes are already host order.
 			u32 swap_element_size = 0;
 		};
 
-		// The depth packs are decoded on the CPU from the guest words, which the
-		// uploader now leaves in place, so they are excluded from the GPU exchange.
+		// The depth packs are decoded from the guest words the uploader
+		// leaves in place.  When the conversion kernel exists the staging
+		// words join the GPU exchange like every other span and the kernel
+		// decodes them into the planes; without it they stay guest-ordered
+		// for the CPU decode.
 		rsx::surface_depth_format2 depth_decode_format{};
 		const bool depth_decoded = get_depth_texture_decode_format(gcm_format, depth_decode_format) &&
 			depth_format_needs_decode(depth_decode_format);
+		const bool gpu_depth_decode = depth_decoded && cmd.can_decode_depth_upload();
 
 		std::vector<upload_span> spans(layouts.size());
 		u64 total_size = 0;
@@ -224,7 +228,7 @@ namespace mtl
 			}
 
 			// `rows` spans the whole volume for the allocation; a 3D copy advances
-			// its source by one image (one slice), not by the volume (T4).
+			// its source by one image (one slice), not by the volume.
 			span.rows = span.image_rows * layout.depth;
 			span.size = span.row_pitch * span.rows;
 
@@ -237,7 +241,7 @@ namespace mtl
 			total_size = utils::align<u64>(total_size + span.size, 16);
 		}
 
-		// R7: the guest bytes this upload reads.
+		// The guest bytes this upload reads.
 		stats::get().upload_bytes.fetch_add(total_size, std::memory_order_relaxed);
 
 		if (!total_size)
@@ -245,9 +249,9 @@ namespace mtl
 			return;
 		}
 
-		// MR2: one block from the slot's upload ring, not a fresh buffer per
+		// One block from the slot's upload ring, not a fresh buffer per
 		// upload.  The block lives until the slot is recycled.
-		const command_recorder::upload_allocation staging = cmd.alloc_upload(total_size);
+		const command_recorder::upload_allocation staging = cmd.alloc_upload(total_size, 16, command_recorder::upload_tag::texture);
 		if (!staging.data)
 		{
 			// A failed allocation skips the upload rather than faulting: the
@@ -280,33 +284,30 @@ namespace mtl
 			rsx::io_buffer io_buf(staging_data, span.size);
 			const rsx::texture_memory_info info = rsx::upload_texture_subresource(io_buf, layout, gcm_format, is_swizzled, caps);
 
-			// P-13: a plain copy of guest words needs the exchange the CPU used to
+			// A plain copy of guest words needs the exchange the CPU used to
 			// do.  The uploader reports it exactly for that path, and a decoded or
-			// expanded format reports none (TextureUtils.cpp:1195-1215).
-			if (info.require_swap && !depth_decoded)
+			// expanded format reports none.
+			if (info.require_swap && (gpu_depth_decode || !depth_decoded))
 			{
 				spans[index].swap_element_size = static_cast<u32>(info.element_size);
 			}
 
 		}
 
-		// PF-6: collect the exchanges of every plain subresource and run them as
+		// Collect the exchanges of every plain subresource and run them as
 		// one fenced batch.  The uploader has already written the guest words into
 		// the staging block, which is disjoint per subresource, so no swap depends
 		// on another and the copies below all read host-order bytes.
 		std::vector<command_recorder::swap_range> swap_ranges;
 
-		if (!depth_decoded)
+		for (const upload_span& span : spans)
 		{
-			for (const upload_span& span : spans)
+			if (!span.size || !span.swap_element_size)
 			{
-				if (!span.size || !span.swap_element_size)
-				{
-					continue;
-				}
-
-				swap_ranges.push_back({ staging.offset + span.offset, span.size, span.swap_element_size });
+				continue;
 			}
+
+			swap_ranges.push_back({ staging.offset + span.offset, span.size, span.swap_element_size });
 		}
 
 		if (!swap_ranges.empty() && !cmd.swap_bytes_batch(encoder, staging.buffer, swap_ranges))
@@ -344,64 +345,102 @@ namespace mtl
 				const u32 plane_pitch = layout.width_in_texel * 4;
 				const u32 plane_rows = layout.height_in_texel * layout.depth;
 				const command_recorder::upload_allocation plane =
-					cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows);
+					cmd.alloc_upload(static_cast<u64>(plane_pitch) * plane_rows, 16, command_recorder::upload_tag::texture);
 				if (!plane.data)
 				{
 					// A failed allocation skips the remaining uploads rather than
 					// faulting on a null CPU address.
 					rsx_log.error("Metal 4: the %llu byte depth upload plane buffer could not be created",
 						static_cast<unsigned long long>(plane_pitch) * plane_rows);
+
+					// Earlier layouts may already have written the destination.
+					if (surface* dst_surface = dynamic_cast<surface*>(dst); dst_surface && dst_surface->is_depth_surface())
+					{
+						dst_surface->note_depth_write();
+					}
+
 					return;
 				}
 
-				// The staging holds the guest words unchanged (P-13), so the decode
-				// reads big-endian rather than the host-order buffer it used to see.
-				decode_depth_plane(plane.data, staging_data,
-					layout.width_in_texel, plane_rows, span.row_pitch,
-					rsx::get_format_block_size_in_bytes(gcm_format), depth_decode_format, source_order::guest_big_endian);
+				const bool want_stencil = rsx::is_depth_stencil_format(depth_decode_format);
+				const u32 stencil_pitch = utils::align<u32>(layout.width_in_texel, 4);
+
+				// The stencil plane is a separate resource that the depth copy
+				// does not touch.  VK scatters the pack's stencil bytes into it;
+				// without that the uploaded texture keeps whatever its
+				// allocation held, which a later blit or read-back would expose.
+				const command_recorder::upload_allocation stencil =
+					want_stencil ? cmd.alloc_upload(static_cast<u64>(stencil_pitch) * plane_rows, 16, command_recorder::upload_tag::texture)
+						: command_recorder::upload_allocation{};
+
+				if (want_stencil && !stencil.data)
+				{
+					rsx_log.error("Metal 4: the %llu byte stencil upload plane buffer could not be created",
+						static_cast<unsigned long long>(stencil_pitch) * plane_rows);
+				}
+
+				bool gpu_decoded = false;
+
+				if (gpu_depth_decode)
+				{
+					// The exchange above put the staging words in host order,
+					// which is what the kernel reads.  A refused batch fell
+					// back to the CPU exchange over the same bytes, so the
+					// kernel input is host order either way.
+					gpu_decoded = cmd.decode_depth_upload(encoder,
+						staging.buffer, staging.offset + span.offset, span.row_pitch,
+						plane.buffer, plane.offset, plane_pitch,
+						stencil.data ? stencil.buffer : nullptr, stencil.offset, stencil_pitch,
+						layout.width_in_texel, plane_rows, depth_decode_format);
+				}
+
+				if (!gpu_decoded)
+				{
+					// Without the GPU route the staging holds the guest words
+					// unchanged, so the decode reads big-endian.  With it (the
+					// kernel was refused after the exchange ran) the words are
+					// already host order and the decode reads them natively.
+					const source_order order = gpu_depth_decode ? source_order::host_native : source_order::guest_big_endian;
+
+					decode_depth_plane(plane.data, staging_data,
+						layout.width_in_texel, plane_rows, span.row_pitch,
+						rsx::get_format_block_size_in_bytes(gcm_format), depth_decode_format, order);
+
+					if (stencil.data)
+					{
+						decode_stencil_plane(stencil.data, staging_data,
+							layout.width_in_texel, plane_rows, span.row_pitch,
+							rsx::get_format_block_size_in_bytes(gcm_format), stencil_pitch, order);
+					}
+				}
 
 				encoder->copyFromBuffer(plane.buffer, plane.offset, plane_pitch, plane_pitch * layout.height_in_texel,
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
 					dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z),
 					get_depth_plane_option(dst->value()->pixelFormat(), false));
 
-				if (rsx::is_depth_stencil_format(depth_decode_format))
+				if (stencil.data)
 				{
-					// The stencil plane is a separate resource that the depth copy
-					// does not touch.  VK scatters the pack's stencil bytes into it
-					// (VKTexture.cpp:361-426); without this the uploaded texture keeps
-					// whatever its allocation held, which a later blit or read-back
-					// would expose.
-					const u32 stencil_pitch = utils::align<u32>(layout.width_in_texel, 4);
-					const command_recorder::upload_allocation stencil =
-						cmd.alloc_upload(static_cast<u64>(stencil_pitch) * plane_rows);
-
-					if (stencil.data)
-					{
-						decode_stencil_plane(stencil.data, staging_data,
-							layout.width_in_texel, plane_rows, span.row_pitch,
-							rsx::get_format_block_size_in_bytes(gcm_format), stencil_pitch, source_order::guest_big_endian);
-
-						encoder->copyFromBuffer(stencil.buffer, stencil.offset, stencil_pitch, stencil_pitch * layout.height_in_texel,
-							MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
-							dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z),
-							get_depth_plane_option(dst->value()->pixelFormat(), true));
-					}
-					else
-					{
-						rsx_log.error("Metal 4: the %llu byte stencil upload plane buffer could not be created",
-							static_cast<unsigned long long>(stencil_pitch) * plane_rows);
-					}
+					encoder->copyFromBuffer(stencil.buffer, stencil.offset, stencil_pitch, stencil_pitch * layout.height_in_texel,
+						MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
+						dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z),
+						get_depth_plane_option(dst->value()->pixelFormat(), true));
 				}
 			}
 			else
 			{
-				// P-13: the exchange of every subresource ran as one batch above.
+				// The exchange of every subresource ran as one batch above.
 				encoder->copyFromBuffer(staging.buffer, staging.offset + span.offset,
 					span.row_pitch, span.row_pitch * span.image_rows,
 					MTL::Size::Make(layout.width_in_texel, layout.height_in_texel, layout.depth),
 					dst->value(), slice, layout.level, MTL::Origin::Make(0, 0, z));
 			}
+		}
+
+		// A destination that is a depth surface changed under its mirror.
+		if (surface* dst_surface = dynamic_cast<surface*>(dst); dst_surface && dst_surface->is_depth_surface())
+		{
+			dst_surface->note_depth_write();
 		}
 	}
 
@@ -427,7 +466,7 @@ namespace mtl
 		const u32 base_height = static_cast<u32>(image->value()->height());
 		const u32 base_depth = (type == MTL::TextureType3D) ? static_cast<u32>(image->value()->depth()) : 1u;
 
-		// MR1: the clear writes only `image`; consecutive clears of different
+		// The clear writes only `image`; consecutive clears of different
 		// images are disjoint.
 		MTL4::ComputeCommandEncoder* encoder = cmd.open_compute(root_texture_resource(image->value()));
 		if (!encoder)
@@ -456,11 +495,11 @@ namespace mtl
 			const u64 size = static_cast<u64>(extent.row_bytes) * extent.rows * extent.depth;
 
 			// A shared buffer's contents are undefined too, so the fill is
-			// explicit rather than an assumption about the allocator.  MR2: the
-			// block comes from the slot's upload ring.  PF-2: a zero clear is a
+			// explicit rather than an assumption about the allocator. The
+			// block comes from the slot's upload ring. A zero clear is a
 			// GPU fill, so the common case does not memset the ring on the CPU;
 			// only a non-zero poison pattern still needs the word loop.
-			const command_recorder::upload_allocation staging = cmd.alloc_upload(size, 4);
+			const command_recorder::upload_allocation staging = cmd.alloc_upload(size, 4, command_recorder::upload_tag::clear);
 			if (!staging.data)
 			{
 				return;
@@ -489,7 +528,7 @@ namespace mtl
 
 		// The reused image may hold tile content of the pass that wrote it, and the copies above are blits:
 		// the producer-side queue edge makes this encoder's writes visible to everything after it, matching
-		// the resolve path (MTLSurface.cpp:533) and clear_memory/load_background.  On untracked heaps there
+		// the resolve path and clear_memory/load_background.  On untracked heaps there
 		// is no other edge before the next sample of this image.
 		emit_producer_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageAll, MTL4::VisibilityOptionDevice });
 	}
@@ -524,7 +563,7 @@ namespace mtl
 				surf->memory_barrier(cmd, rsx::surface_access::transfer_read);
 			}
 
-			// N12: the guest layout is always the sample mosaic.  When host MSAA is
+			// The guest layout is always the sample mosaic.  When host MSAA is
 			// off the image is pixel-sized and when the resolution scale is not 100%
 			// it is scaled; either way the copy must not take a crop of it.
 			readback_width = width * surf->samples_x;
@@ -535,11 +574,11 @@ namespace mtl
 
 		// The read-back region is the guest grid.  If the host image does not have
 		// that shape, a scaled copy into a pooled temporary gives the read-back an
-		// image it can address (VKTextureCache.h:238-262).  A depth image cannot be
+		// image it can address.  A depth image cannot be
 		// a colour attachment, so a scaled depth read-back keeps the old crop.
 		if (target->width() != readback_width || target->height() != readback_height)
 		{
-			// C-17: the degradation to a clamped partial copy is announced once per
+			// The degradation to a clamped partial copy is announced once per
 			// shape, and the clamp below names the actual rectangle.  A silent
 			// partial read-back looked like a game bug in the capture.
 			const auto note_scaled_failure = [&](const char* why)
@@ -573,7 +612,7 @@ namespace mtl
 			}
 			else if (cmd.get_blitter())
 			{
-				// N12/F-4: the depth image cannot be a colour attachment, so its
+				// The depth image cannot be a colour attachment, so its
 				// scaled copy runs as a depth pass into a pooled image of the guest
 				// size.  A combined format also needs the source's stencil view, which
 				// the pass exports to the destination stencil attachment.
@@ -639,7 +678,7 @@ namespace mtl
 		u32 transfer_x = region.x;
 		u32 transfer_y = region.y;
 
-		// F-4: a host image that is smaller than the guest grid (an unscaled
+		// A host image that is smaller than the guest grid (an unscaled
 		// temporary, a declined depth scale, a failed allocation) must not be read
 		// past its extent: copyFromTexture is undefined outside the texture.  Clamp
 		// the rectangle and zero the staging rows below, so the guest sees a safe
@@ -667,7 +706,7 @@ namespace mtl
 		// A trimmed region can be empty: the section's confirmed range may not
 		// intersect the rectangle at all.  There is nothing to copy to guest memory,
 		// and asserting here aborts a title that simply flushed an empty section
-		// (C12).  The synchronization is still complete, so mark it as such and
+		// The synchronization is still complete, so mark it as such and
 		// tell flush() that this is a no-copy retirement; leaving synchronized
 		// false made flush_set() call flush() and its ensure() aborted the RSX
 		// thread.
@@ -679,22 +718,26 @@ namespace mtl
 			return;
 		}
 
-		// P-3: a second read-back can arrive before the first is mapped.  Complete
+		// A second read-back can arrive before the first is mapped.  Complete
 		// the pending one before this call can move or reuse its staging plane or
 		// its transformed-copy plane; otherwise the first copy's destination is
 		// freed while it is still pending.
+		bool readback_completed = true;
+
 		if (m_readback_cmd || m_readback_encode != readback_encode::none)
 		{
-			flush_deferred_readback();
+			readback_completed = flush_deferred_readback();
 		}
 
 		const u32 staging_size = std::max<u32>(rsx_pitch * readback_height, static_cast<u32>(get_section_size()));
 		if (!m_staging || m_staging->value()->length() < staging_size)
 		{
-			m_staging.reset();
-			m_staging = std::make_unique<buffer>(&cmd.resources());
-			m_staging->assign(cmd.resources().new_buffer(staging_size, MTL::StorageModeShared));
-			if (!m_staging->value())
+			// The completed buffer returns to the pool for the next section
+			// that needs its size; a timed-out copy can still write it, so
+			// that one takes the timeline release instead.
+			release_readback_buffers(readback_completed);
+			m_staging = acquire_readback_staging(cmd, staging_size);
+			if (!m_staging || !m_staging->value())
 			{
 				// assign() only stores the pointer; every later use dereferences it.
 				rsx_log.error("Metal 4: the %llu byte read-back staging buffer could not be created",
@@ -713,14 +756,14 @@ namespace mtl
 		}
 
 		// The staging buffer keeps the guest row pitch, so the base imp_flush is a
-		// straight memcpy (texture_cache_utils.h:1612).
+		// straight memcpy.
 		const u32 dst_offset = region.byte_offset;
 
-		// F-4: zero what this copy does not write before it runs.  A clamped copy
+		// Zero what this copy does not write before it runs.  A clamped copy
 		// leaves the right-hand columns (and any short rows) at a defined value
 		// rather than at whatever the pooled staging buffer held.
 		//
-		// PF-7: only the complement of the copied rectangle is cleared.  A full-row
+		// Only the complement of the copied rectangle is cleared.  A full-row
 		// copy used to memset the whole guest span for bytes it then overwrote.
 		if (void* staging = m_staging->value()->contents())
 		{
@@ -762,8 +805,8 @@ namespace mtl
 		MTL::Texture* source = target->value();
 		const MTL::PixelFormat format = source->pixelFormat();
 
-		// The guest depth pack is not the Metal depth plane (TX12, the texture-cache
-		// site of SF9).  z16_uint happens to share the word, but z16_float and both
+		// The guest depth pack is not the Metal depth plane.  z16_uint happens
+		// to share the word, but z16_float and both
 		// z24s8 forms need the upload decode inverted.  The plane copy is staged and
 		// waited for, then the CPU encodes it into the guest-pitch staging row.
 		rsx::surface_depth_format2 depth_format{};
@@ -811,6 +854,47 @@ namespace mtl
 					get_depth_plane_option(format, true));
 			}
 
+			// The kernel encodes the planes into the staging pack in this
+			// encoder, and the word exchange after it restores guest order.
+			// The element alignment the exchange needs must hold up front,
+			// or the CPU encode below stays in charge.
+			const u32 element_size = guest_endian_element_size(bpp);
+			const u64 pack_length = static_cast<u64>(rsx_pitch) * transfer_height;
+			const bool exchange_aligned = element_size == 0 ||
+				((dst_offset % element_size) == 0 && (pack_length % element_size) == 0);
+
+			if (exchange_aligned && cmd.can_encode_depth_readback() &&
+				cmd.encode_depth_readback(encoder,
+					plane->value(), 0, plane_pitch,
+					combined ? plane->value() : nullptr, depth_bytes, stencil_pitch,
+					m_staging->value(), dst_offset, rsx_pitch,
+					transfer_width, transfer_height, depth_format))
+			{
+				if (element_size)
+				{
+					if (cmd.swap_bytes(encoder, m_staging->value(), dst_offset, pack_length, element_size))
+					{
+						m_deferred_swap_element = 0;
+					}
+					else
+					{
+						// The GPU exchange is unavailable; the read-back wait
+						// makes the kernel's words valid and the CPU exchange
+						// at the map restores guest order.
+						m_deferred_swap_offset = dst_offset;
+						m_deferred_swap_length = pack_length;
+						m_deferred_swap_element = element_size;
+					}
+				}
+
+				publish_readback(cmd);
+
+
+				synchronized = true;
+				sync_timestamp = rsx::get_shared_tag();
+				return;
+			}
+
 			publish_readback(cmd);
 			m_readback_encode = readback_encode::depth;
 			m_readback_encode_dst = dst_offset;
@@ -830,8 +914,8 @@ namespace mtl
 
 		// A framebuffer-storage section is the surface itself; a packed colour surface
 		// stores blue in the high field of the Metal packed word, so the raw row copy
-		// misaligns the guest pack (TX12 is the depth site of the same boundary; the
-		// encode is its colour counterpart).
+		// misaligns the guest pack, so the encode below is its colour counterpart
+		// of the depth decode.
 		if (context == rsx::texture_upload_context::framebuffer_storage)
 		{
 			if (auto* surf = static_cast<surface*>(vram_texture); surf && !surf->is_depth_surface())
@@ -873,13 +957,13 @@ namespace mtl
 
 		// An R6G5B5 texture read back leaving a shader_read section takes the same
 		// boundary as the packed colour surface: the Apple upload expands the guest
-		// pack to BGRA8 (TX20), so the host image holds one expanded texel per guest
+		// pack to BGRA8, so the host image holds one expanded texel per guest
 		// texel and the raw row copy returns bytes the guest cannot read.  The encode
-		// narrows the plane back into the guest pack; this is the texture arm of the
-		// SF14 packed16 pair (the surface arm is the framebuffer_storage branch
+		// narrows the plane back into the guest pack; this is the texture arm of
+		// the packed16 pair (the surface arm is the framebuffer_storage branch
 		// above).  Every other format keeps the raw path: the packed 16-bit texture
 		// hosts stay packed on Apple, with the host word layout noted at
-		// get_texture_format (MTLFormats.cpp, the r5g6b5 host layout note).
+		// get_texture_format.
 #if defined(__APPLE__)
 		if (context == rsx::texture_upload_context::shader_read && gcm_format == CELL_GCM_TEXTURE_R6G5B5)
 		{
@@ -929,7 +1013,7 @@ namespace mtl
 					MTL::Size::Make(transfer_width, transfer_height, 1),
 					m_staging->value(), dst_offset, rsx_pitch, rsx_pitch * transfer_height);
 
-				// N2: the raw copy moved the host words unchanged.  A surface whose
+				// The raw copy moved the host words unchanged.  A surface whose
 				// guest layout is big-endian needs the word exchange the upload and
 				// write-back already do, or a flushed-then-reloaded surface comes
 				// back with reversed channels.  The depth and packed-16 branches above
@@ -975,9 +1059,11 @@ namespace mtl
 		// A second read-back can arrive before the first is mapped.  Apply the
 		// first one now, so neither reusing nor replacing the plane can free a
 		// buffer its copy is still reading.
+		bool completed = true;
+
 		if (m_readback_encode != readback_encode::none)
 		{
-			flush_deferred_readback();
+			completed = flush_deferred_readback();
 		}
 
 		if (m_readback_plane && m_readback_plane_capacity >= bytes)
@@ -985,19 +1071,111 @@ namespace mtl
 			return m_readback_plane.get();
 		}
 
-		m_readback_plane.reset();
-		auto plane = std::make_unique<buffer>(&cmd.resources());
-		plane->assign(cmd.resources().new_buffer(bytes, MTL::StorageModeShared));
-
-		if (!plane->value())
+		// Borrow the replacement from the pool (the freed plane itself is a
+		// candidate when it fits under a later request).  A plane whose copy
+		// timed out can still be written, so it takes the timeline release.
+		if (m_readback_plane)
 		{
+			if (completed && m_tex_cache)
+			{
+				static_cast<mtl::texture_cache*>(m_tex_cache)->release_readback_buffer(std::move(m_readback_plane));
+			}
+			else
+			{
+				m_readback_plane.reset();
+			}
+
+			m_readback_plane_capacity = 0;
+		}
+
+		m_readback_plane = acquire_readback_staging(cmd, bytes);
+
+		if (!m_readback_plane || !m_readback_plane->value())
+		{
+			m_readback_plane.reset();
 			m_readback_plane_capacity = 0;
 			return nullptr;
 		}
 
-		m_readback_plane = std::move(plane);
-		m_readback_plane_capacity = bytes;
+		m_readback_plane_capacity = m_readback_plane->value()->length();
 		return m_readback_plane.get();
+	}
+
+	void cached_texture_section::release_readback_buffers(bool completed)
+	{
+		mtl::texture_cache* cache = completed && m_tex_cache
+			? static_cast<mtl::texture_cache*>(m_tex_cache) : nullptr;
+
+		if (cache)
+		{
+			cache->release_readback_buffer(std::move(m_readback_plane));
+			cache->release_readback_buffer(std::move(m_staging));
+		}
+		else
+		{
+			m_readback_plane.reset();
+			m_staging.reset();
+		}
+
+		m_readback_plane_capacity = 0;
+	}
+
+	std::unique_ptr<buffer> cached_texture_section::acquire_readback_staging(command_recorder& cmd, u64 bytes)
+	{
+		if (m_tex_cache)
+		{
+			return static_cast<mtl::texture_cache*>(m_tex_cache)->acquire_readback_buffer(cmd, bytes);
+		}
+
+		auto staging = std::make_unique<buffer>(&cmd.resources());
+		staging->assign(cmd.resources().new_buffer(bytes, MTL::StorageModeShared));
+		return staging;
+	}
+
+	std::unique_ptr<buffer> texture_cache::acquire_readback_buffer(command_recorder& cmd, u64 bytes)
+	{
+		std::vector<u64> lengths;
+		lengths.reserve(m_readback_buffer_pool.size());
+
+		for (const auto& entry : m_readback_buffer_pool)
+		{
+			lengths.push_back(entry && entry->value() ? entry->value()->length() : 0);
+		}
+
+		const usz pick = readback_pool_pick(lengths, bytes);
+
+		if (pick < m_readback_buffer_pool.size())
+		{
+			std::unique_ptr<buffer> result = std::move(m_readback_buffer_pool[pick]);
+			m_readback_buffer_pool[pick] = std::move(m_readback_buffer_pool.back());
+			m_readback_buffer_pool.pop_back();
+			m_readback_pool_bytes -= lengths[pick];
+			return result;
+		}
+
+		auto result = std::make_unique<buffer>(&cmd.resources());
+		result->assign(cmd.resources().new_buffer(bytes, MTL::StorageModeShared));
+		return result;
+	}
+
+	void texture_cache::release_readback_buffer(std::unique_ptr<buffer> staging)
+	{
+		if (!staging || !staging->value() || !m_readback_pool_alive)
+		{
+			return;
+		}
+
+		const u64 length = staging->value()->length();
+
+		if (m_readback_pool_bytes + length > m_max_readback_pool_bytes)
+		{
+			// Past the cap the buffer is released here; its handle defers the
+			// GPU-visible release to the completion timeline.
+			return;
+		}
+
+		m_readback_pool_bytes += length;
+		m_readback_buffer_pool.push_back(std::move(staging));
 	}
 
 	void cached_texture_section::apply_deferred_encode()
@@ -1038,11 +1216,13 @@ namespace mtl
 
 	void cached_texture_section::publish_readback(command_recorder& cmd)
 	{
-		// PF-1: record the value the open buffer will signal when it is committed,
+		// Record the value the open buffer will signal when it is committed,
 		// but do not commit.  A read-back nobody maps is speculative and must not
 		// split the frame; `ensure_readback_committed` commits at the map.
 		m_readback_cmd = &cmd;
 		m_readback_value = cmd.open_commit_value();
+		m_readback_epoch = cmd.queue_epoch();
+		m_readback_stale_logged = false;
 		m_readback_committed = false;
 	}
 
@@ -1074,31 +1254,55 @@ namespace mtl
 	{
 		if (m_readback_cmd)
 		{
-			// PF-1: a speculative copy was recorded but never committed; commit it
+			// A queue recovery since the copy was recorded discarded it, and
+			// advanced the completion event past its value to release its
+			// waiters: waiting would report success over a staging plane the
+			// GPU never wrote.  The epoch check is what tells the two apart.
+			const bool stale = m_readback_cmd->queue_epoch() != m_readback_epoch ||
+				m_readback_cmd->device_lost();
+
+			// A speculative copy was recorded but never committed; commit it
 			// now, then wait for the copy and the work before it, never the draws
 			// encoded after it.  A value that a later commit already passes is a
 			// read of the event and costs nothing.
-			ensure_readback_committed();
-
-			if (!m_readback_cmd->await_readback_value(m_readback_value, "readback"))
+			if (!stale)
 			{
-				// C-6: a timeout or a lost device leaves the staging plane
+				ensure_readback_committed();
+			}
+
+			if (stale || !m_readback_cmd->await_readback_value(m_readback_value, "readback"))
+			{
+				// A timeout or a lost device leaves the staging plane
 				// undefined.  Applying the CPU transform or handing the bytes to
 				// the guest would publish stale memory, so drop the transaction
 				// and report the failure to the caller.
-				rsx_log.error("Metal 4: read-back for 0x%x timed out; guest memory left unchanged",
-					get_section_base());
+				if (stale)
+				{
+					if (!m_readback_stale_logged)
+					{
+						m_readback_stale_logged = true;
+						rsx_log.error("Metal 4: read-back for 0x%x was recorded on a replaced queue epoch %u (current %u); guest memory left unchanged",
+							get_section_base(), m_readback_epoch, m_readback_cmd->queue_epoch());
+					}
+				}
+				else
+				{
+					rsx_log.error("Metal 4: read-back for 0x%x timed out; guest memory left unchanged",
+						get_section_base());
+				}
 				// The deferred CPU transform must not run against a plane the GPU
 				// never filled.
 				m_readback_encode = readback_encode::none;
 				m_readback_cmd = nullptr;
 				m_readback_value = 0;
+				m_readback_epoch = 0;
 				m_readback_committed = false;
 				return false;
 			}
 
 			m_readback_cmd = nullptr;
 			m_readback_value = 0;
+			m_readback_epoch = 0;
 			m_readback_committed = false;
 		}
 
@@ -1111,28 +1315,28 @@ namespace mtl
 		ensure(m_staging);
 		ensure(offset + size <= m_staging->value()->length());
 
-		// ST-8: the guest read-backs per frame.  This is the site a title's
+		// The guest read-backs per frame.  This is the site a title's
 		// exposure probe reaches, so the counter names the reader directly.
 		stats::get().readbacks.fetch_add(1, std::memory_order_relaxed);
 
 		if (m_readback_cmd || m_readback_encode != readback_encode::none)
 		{
 
-			// P-3: the copy was committed as its own unit when it was encoded, so
+			// The copy was committed as its own unit when it was encoded, so
 			// this waits for that value alone.  A copy whose commit is already in
 			// flight costs a usually-already-signalled wait, not a new full-buffer
 			// commit and a wait for later draws.  The deferred CPU transform then
 			// runs against the plane the copy filled.
 			if (!flush_deferred_readback())
 			{
-				// C-6: never publish a staging plane the GPU did not fill.
+				// Never publish a staging plane the GPU did not fill.
 				return nullptr;
 			}
 		}
 
 		if (m_deferred_swap_element)
 		{
-			// P-13 fallback: the GPU could not exchange the words, and the wait
+			// Fallback: the GPU could not exchange the words, and the wait
 			// above makes the bytes valid, so the CPU restores guest order now.
 			swap_guest_words(static_cast<u8*>(m_staging->value()->contents()) + m_deferred_swap_offset,
 				m_deferred_swap_length, m_deferred_swap_element);
@@ -1152,7 +1356,7 @@ namespace mtl
 			}
 		}
 
-		// PF-19: a render target is laid out in 8-pixel tiles, so an extent that
+		// A render target is laid out in 8-pixel tiles, so an extent that
 		// is not a multiple of 8 wastes a partial tile per row.  The helper is
 		// only ever a copy source, addressed by explicit rectangles of the guest
 		// size, so the allocation can be padded; the logical extent stays in the
@@ -1197,7 +1401,7 @@ namespace mtl
 		temporary_texture* dst = nullptr;
 		const u64 match_key = encode_properties(format, dst_type, width, height, depth, mipmaps);
 
-		// PF-12: the shapes of a frame are few, so the index bucket is short; the
+		// The shapes of a frame are few, so the index bucket is short; the
 		// point is that a lookup no longer walks the whole pool.
 		const auto candidates = m_temporary_index.equal_range(match_key);
 
@@ -1215,8 +1419,14 @@ namespace mtl
 			auto data = std::make_unique<temporary_texture>(&cmd.resources());
 
 			MTL::TextureDescriptor* descriptor = make_descriptor(format, dst_type, width, height, depth, mipmaps);
+			data->bytes = cmd.resources().texture_bytes(descriptor);
 			data->assign(cmd.resources().new_texture(descriptor, MTL::StorageModePrivate));
 			descriptor->release();
+
+			if (!data->value())
+			{
+				data->bytes = 0;
+			}
 
 			data->set_format_class(rsx::classify_format(gcm_format));
 			data->set_guest_format(gcm_format);
@@ -1250,7 +1460,7 @@ namespace mtl
 	void texture_cache::copy_transfer_regions_impl(command_recorder& cmd, texture* dst_image, const rsx::simple_array<copy_region_descriptor>& sources) const
 	{
 
-		// A scaled region runs as a render pass (MTLBlit.h), and a pass ends the
+		// A scaled region runs as a render pass, and a pass ends the
 		// compute encoder this function copies through, so the encoder is taken per
 		// region rather than held across the loop (open_compute reuses it until
 		// something closes it).
@@ -1264,7 +1474,7 @@ namespace mtl
 		// still be sampling the image this copy overwrites.  The heaps are untracked,
 		// so nothing orders that pair on its own, and both halves cross an encoder:
 		// the edge is queue-scope, the same form every other copy in this backend
-		// takes (MTLSurface.cpp:155, REVIEW-FINDINGS.md I9).
+		// takes.
 		emit_queue_barrier(encoder, barrier_spec{ all_write_stages, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
 
 		const bool dst_3d = dst_image->value()->textureType() == MTL::TextureType3D;
@@ -1289,9 +1499,9 @@ namespace mtl
 			auto src_h = slice.src_h;
 
 			// Some regions are described in the destination's texel grid, because the
-			// code that generated them worked off the destination (texture_cache.h,
-			// surface_transform::coordinate_transform).  Convert to the source's own
-			// grid, exactly as VK does (VKTextureCache.cpp:486-495).
+			// code that generated them worked off the destination (the shared
+			// cache's coordinate transform).  Convert to the source's own grid,
+			// exactly as VK does.
 			rsx::flags32_t transform = slice.xform;
 			if (transform == rsx::surface_transform::coordinate_transform && src_texel && dst_texel)
 			{
@@ -1316,7 +1526,7 @@ namespace mtl
 				// Metal's texture copy needs one pixel format on both sides.  A
 				// typeless copy is a bit copy (or a depth conversion), so the
 				// recorder picks the route: buffer round trip for two colour
-				// formats, a compute conversion for depth ↔ colour (T6).  A
+				// formats, a compute conversion for depth ↔ colour.  A
 				// block-compressed format has no per-texel width, so it cannot
 				// take either route.
 				const auto depth_format_of = [](texture* image, MTL::PixelFormat format)
@@ -1328,7 +1538,7 @@ namespace mtl
 							return surf->get_surface_depth_format();
 						}
 
-						// N8: a non-surface depth texture carries its guest format
+						// A non-surface depth texture carries its guest format
 						// from the section that created it.  The pixel format alone
 						// cannot tell z24s8_uint from z24s8_float.
 						if (rsx::surface_depth_format2 decoded{};
@@ -1368,14 +1578,14 @@ namespace mtl
 				dst_region.depth = is_depth_format(dst_format);
 				dst_region.depth_format = depth_format_of(dst_image, dst_format);
 
-				// N6/R3-24: the call site checks the result.  A refusal is recovered
+				// The call site checks the result.  A refusal is recovered
 				// only when both sides are plain colour images, where the scaler can
 				// resample instead.  Any other refusal leaves the pooled temporary
 				// holding whatever an earlier user left there, so it is logged and the
 				// region is skipped rather than used as if it were converted.
 				if (!cmd.copy_typeless(cmd, src_region, dst_region))
 				{
-					// M-5(a): a resample preserves neither the format nor the bit
+					// A resample preserves neither the format nor the bit
 					// pattern, so it is only a recovery for two images of the same
 					// format class.  A cross-class replacement changes the data.
 					if (src_texel && dst_texel && !is_depth_format(src_format) && !is_depth_format(dst_format) &&
@@ -1391,7 +1601,7 @@ namespace mtl
 					}
 					else
 					{
-						// M-5(b): the pooled temporary still holds its previous user's
+						// The pooled temporary still holds its previous user's
 						// pixels.  Clearing the destination is defined and keeps the
 						// stale image from being sampled as if it were the conversion.
 						clear_texture(cmd, dst_image, dst_image->get_guest_format(),
@@ -1413,6 +1623,12 @@ namespace mtl
 			{
 				if (!encoder && !(encoder = cmd.open_compute()))
 				{
+					// Earlier regions may already have written the destination.
+					if (surface* dst_surface = dynamic_cast<surface*>(dst_image); dst_surface && dst_surface->is_depth_surface())
+					{
+						dst_surface->note_depth_write();
+					}
+
 					return;
 				}
 
@@ -1426,7 +1642,7 @@ namespace mtl
 
 			// A resample of the same format: the region is larger or smaller than
 			// its destination (resolution scaling upscales into the temporary).  VK
-			// runs vkCmdBlitImage with a nearest filter here (VKTextureCache.cpp:589),
+			// runs vkCmdBlitImage with a nearest filter here,
 			// and the built-in blitter is its Metal form.  The pass closes the
 			// compute encoder, so the pointer is dropped and taken again above.
 			if (!src_texel || !dst_texel)
@@ -1440,7 +1656,7 @@ namespace mtl
 
 			if (is_depth_format(src_format))
 			{
-				// M-5(f): a depth image cannot be a colour attachment, so the
+				// A depth image cannot be a colour attachment, so the
 				// resample runs as the depth pass.  That pass scales two whole
 				// images, so only a region that covers both is exact.
 				MTL::Texture* source_image = slice.src->value();
@@ -1485,6 +1701,12 @@ namespace mtl
 
 			encoder = nullptr;
 		}
+
+		// A destination that is a depth surface changed under its mirror.
+		if (surface* dst_surface = dynamic_cast<surface*>(dst_image); dst_surface && dst_surface->is_depth_surface())
+		{
+			dst_surface->note_depth_write();
+		}
 	}
 
 	texture_bind texture_cache::make_texture_bind(const texture* image, MTL::SamplerState* sampler)
@@ -1521,7 +1743,7 @@ namespace mtl
 			}
 
 			// The descriptor is legal without an image when it carries a deferred
-			// copy or gather (`sampled_image_descriptor::validate`, texture_cache.h:570).
+			// copy or gather.
 			// Materialize it before the render pass opens; the copy encoder is a
 			// queue-form producer, and the caller records its write below.
 			image = create_temporary_subresource(cmd, desc->external_subresource_desc);
@@ -1535,12 +1757,12 @@ namespace mtl
 		}
 
 		// A gamma texture can fetch through an sRGB view, so the hardware expands
-		// the value and the shader does not (VKDraw.cpp:383-397; GLDraw.cpp:391-408).
+		// the value and the shader does not.
 		// The decision lives in format_ex: the shader's control word is built from
-		// it after this resolve, and texture_bind has no room for a flag (T8).  The
-		// caller captures its sampler from the same format afterwards (L-1).
+		// it after this resolve, and texture_bind has no room for a flag.  The
+		// caller captures its sampler from the same format afterwards.
 		if (desc->upload_context == rsx::texture_upload_context::shader_read &&
-			desc->format_ex.hw_SRGB_possible())
+			desc->format_ex.hw_SRGB_possible() && !g_cfg.video.disable_hardware_texel_remapping.get())
 		{
 			const MTL::PixelFormat srgb_format = to_srgb(image->pixel_format());
 

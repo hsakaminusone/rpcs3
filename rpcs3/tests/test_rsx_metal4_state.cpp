@@ -1677,6 +1677,51 @@ TEST(MTLSamplerMapping, LatchHashTracksEveryField)
 	}
 }
 
+TEST(MTLSamplerRetire, EvictionDuringOpenCommitDefersRelease)
+{
+	// A sampler evicted while a commit is recording may still be named by that
+	// commit, and a Metal 4 command buffer holds no strong reference to it.
+	// The retire queue releases it only once its commit has completed; commit
+	// values are monotone, so completion is decided from the front.
+	mtl::retire_queue<int> queue;
+	int a = 1, b = 2, c = 3;
+	queue.push(&a, 7);
+	queue.push(&b, 9);
+	queue.push(&c, 8);
+
+	std::vector<int> released;
+	const auto release = [&released](int* object) { released.push_back(*object); };
+
+	// Nothing completes at value 7 yet: no releases.
+	queue.collect([](u64 value) { return value <= 6; }, release);
+	EXPECT_TRUE(released.empty());
+	EXPECT_EQ(queue.size(), 3u);
+
+	// The commit recording at eviction time completes: the front goes, and
+	// only the front (the next entry's commit 9 is still in flight).
+	queue.collect([](u64 value) { return value <= 7; }, release);
+	EXPECT_EQ(released, std::vector<int>{1});
+	EXPECT_EQ(queue.size(), 2u);
+
+	queue.collect([](u64 value) { return value <= 9; }, release);
+	EXPECT_EQ(released, std::vector<int>({1, 2, 3}));
+	EXPECT_TRUE(queue.empty());
+}
+
+TEST(MTLSamplerRetire, ReleaseAllFreesEverything)
+{
+	mtl::retire_queue<int> queue;
+	int a = 1, b = 2;
+	queue.push(&a, 5);
+	queue.push(&b, 6);
+
+	std::vector<int> released;
+	queue.release_all([&released](int* object) { released.push_back(*object); });
+
+	EXPECT_EQ(released, std::vector<int>({1, 2}));
+	EXPECT_TRUE(queue.empty());
+}
+
 // =============================================================================
 // 14. The depth-stencil latch, its equality and its hash
 //      (MTLDepthStencil.cpp:15-259; LLD-depth-rop §3.1)
@@ -3044,6 +3089,111 @@ TEST(MTLContract, VertexLayoutMustCarryTheBoundContext)
 	// clause the range is the one-vertex degenerate range.
 	block->attribute_stride = 16;
 	EXPECT_EQ(block->calculate_required_range(0, 4), std::make_pair(0u, 1u));
+}
+
+TEST(MTLContract, SwapBatchValidationRejectsTheWholeBatchForOneBadRange)
+{
+	// A batch exchange is all-or-nothing: one range past the buffer end, one
+	// with an unsupported element size, or one whose kernel is missing must
+	// refuse the batch before anything is encoded, because a caller that
+	// falls back to the CPU after a partial GPU exchange swaps those bytes
+	// twice.
+	using swap_range = mtl::command_recorder::swap_range;
+
+	const std::array<swap_range, 3> valid{{
+		{0, 16, 2},
+		{16, 32, 4},
+		{48, 16, 2},
+	}};
+	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, true, true, valid));
+
+	// One range running past the end refuses the whole batch.
+	const std::array<swap_range, 3> past_end{{
+		{0, 16, 2},
+		{16, 32, 4},
+		{48, 32, 2},
+	}};
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, true, past_end));
+
+	// A range starting at the end, and one whose offset would wrap, too.
+	const std::array<swap_range, 1> at_end{{
+		{64, 2, 2},
+	}};
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, true, at_end));
+
+	const std::array<swap_range, 1> wrapping{{
+		{~0ull - 3, 16, 4},
+	}};
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, true, wrapping));
+
+	// An unsupported element size.
+	const std::array<swap_range, 1> bad_element{{
+		{0, 12, 3},
+	}};
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, true, bad_element));
+
+	// A missing kernel refuses only the ranges that need it.
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, false, true, valid));
+	EXPECT_FALSE(mtl::command_recorder::swap_batch_valid(64, true, false, valid));
+
+	const std::array<swap_range, 1> only_four{{
+		{0, 32, 4},
+	}};
+	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, false, true, only_four));
+
+	// Empty ranges carry no exchange and never refuse the batch.
+	const std::array<swap_range, 2> with_empty{{
+		{0, 0, 2},
+		{0, 32, 4},
+	}};
+	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, true, true, with_empty));
+	EXPECT_TRUE(mtl::command_recorder::swap_batch_valid(64, false, false, std::span<const swap_range>{}));
+}
+
+TEST(MTLContract, ReadbackPoolPickChoosesTheSmallestFit)
+{
+	const std::array<u64, 4> lengths{4096, 65536, 8192, 262144};
+
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 4096), 0u);
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 4097), 2u);
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 65536), 1u);
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 262144), 3u);
+	EXPECT_EQ(mtl::readback_pool_pick(lengths, 262145), lengths.size());
+	EXPECT_EQ(mtl::readback_pool_pick(std::span<const u64>{}, 1), 0u);
+}
+
+TEST(MTLContract, HeapLiveSpanCountsCapacityMinusFree)
+{
+	const std::array<std::pair<u64, u64>, 2> spans{{{0, 4096}, {8192, 2048}}};
+
+	EXPECT_EQ(mtl::heap_pool::live_span_of(16384, spans), 10240u);
+	EXPECT_EQ(mtl::heap_pool::live_span_of(6144, spans), 0u);
+	EXPECT_EQ(mtl::heap_pool::live_span_of(16384, std::span<const std::pair<u64, u64>>{}), 16384u);
+}
+
+TEST(MTLContract, FatalEscalationNeedsTwoWeakTrimsAndSystemCritical)
+{
+	EXPECT_FALSE(mtl::trim_freed_little(100, 1000));
+	EXPECT_TRUE(mtl::trim_freed_little(49, 1000));
+	EXPECT_TRUE(mtl::trim_freed_little(0, 0));
+
+	EXPECT_FALSE(mtl::pressure_escalation_warranted(1, true));
+	EXPECT_FALSE(mtl::pressure_escalation_warranted(2, false));
+	EXPECT_FALSE(mtl::pressure_escalation_warranted(0, false));
+	EXPECT_TRUE(mtl::pressure_escalation_warranted(2, true));
+	EXPECT_TRUE(mtl::pressure_escalation_warranted(5, true));
+}
+
+TEST(MTLContract, DepthMirrorIdleExpiryNeedsTheFullAge)
+{
+	// A mirror sampled this frame, or one short of the age limit, is kept;
+	// one idle for the whole limit is freed.  A frame clock that moved
+	// backwards never frees.
+	EXPECT_FALSE(mtl::mirror_idle_expired(100, 100, 120));
+	EXPECT_FALSE(mtl::mirror_idle_expired(100, 219, 120));
+	EXPECT_TRUE(mtl::mirror_idle_expired(100, 220, 120));
+	EXPECT_TRUE(mtl::mirror_idle_expired(0, 120, 120));
+	EXPECT_FALSE(mtl::mirror_idle_expired(100, 99, 120));
 }
 
 #endif // RSX_ENABLE_METAL4

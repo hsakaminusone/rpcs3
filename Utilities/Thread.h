@@ -7,9 +7,32 @@
 #include <thread>
 #include <string>
 
+// Guest-memory faults the RSX access-violation handler serviced, process-wide.
+// Counted so a per-second line can report the rate: the fault round trip is
+// microseconds each, and the count decides whether write tracking redesigns
+// are worth their cost.  Reset by the reader that reports it.
+extern atomic_t<u64> g_rsx_faults;
+
 #if defined(__APPLE__)
 #include <pthread/qos.h>
+#include <mach/mach.h>
 #endif
+
+// Hand the core over, without giving up the priority class.
+//
+// XNU treats sched_yield() as a reason to depress the calling thread towards
+// priority 0 for milliseconds, so a waiter that yields to the thread it is
+// handing work to can delay exactly that thread.  A Mach thread switch with no
+// option is the same voluntary yield without the penalty.  Other platforms keep
+// the standard yield, which does not have this behaviour.
+inline void switch_thread()
+{
+#if defined(__APPLE__)
+	thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0);
+#else
+	std::this_thread::yield();
+#endif
+}
 
 // Hardware core layout
 enum class native_core_arrangement : u32

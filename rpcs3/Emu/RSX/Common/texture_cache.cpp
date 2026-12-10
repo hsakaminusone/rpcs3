@@ -2,6 +2,7 @@
 
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/system_config.h"
+#include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Utilities/address_range.h"
 #include "util/fnv_hash.hpp"
 
@@ -17,7 +18,7 @@ namespace rsx
 
 	namespace
 	{
-		// F6: whether a guest range covers whole host pages.  Locking a section
+		// Whether a guest range covers whole host pages.  Locking a section
 		// that does not takes the neighbouring guest data in the same host page
 		// with it, which on Apple's 16 KB pages is the common case for a 4 KB
 		// guest texture unit: the neighbour's access faults on a page the section
@@ -51,6 +52,11 @@ namespace rsx
 	{
 		ensure(memory_range.valid() && locked == false);
 
+		if (const auto* renderer = get_current_renderer())
+		{
+			multilane_hash = renderer->get_backend_config().supports_multilane_section_hash;
+		}
+
 		cpu_range = address_range32(memory_range);
 		confirmed_range.invalidate();
 		locked_range.invalidate();
@@ -65,7 +71,7 @@ namespace rsx
 		// typical 4 KB guest unit share its host page with a neighbour.  On a 4 KB
 		// host page most read-only sections would otherwise move to hash
 		// protection, which is a full-range hash per lookup on every backend
-		// (R3-7).  M-16: the Metal texture-cache traits own the condition, so a
+		// The Metal texture-cache traits own the condition, so a
 		// Vulkan or GL backend on the same host keeps the upstream strategy.
 		if (memory_range.length() < min_lockable_data_size ||
 			(requires_page_aligned_protection && !covers_host_pages(memory_range)))
@@ -203,32 +209,50 @@ namespace rsx
 		auto src = get_ptr<const char>(hash_range.start);
 		auto data64 = reinterpret_cast<const u64*>(src);
 
-		// PF-10: this runs for a section that cannot own its host pages, which on
+		// This runs for a section that cannot own its host pages, which on
 		// Apple silicon is most textures (16 KB host page over 4 KB guest units).
-		// The hash still covers every byte, but four independent FNV lanes break
-		// the serial multiply chain so the loop is limited by the load, not by the
-		// dependency latency.  Coverage is unchanged: sampling would be faster and
+		// The hash covers every byte either way: sampling would be faster and
 		// could silently miss a write, which is not acceptable for a texture.
-		usz h0 = rpcs3::fnv_seed;
-		usz h1 = rpcs3::hash64(h0, 0x9e3779b97f4a7c15ull);
-		usz h2 = rpcs3::hash64(h0, 0xc2b2ae3d27d4eb4full);
-		usz h3 = rpcs3::hash64(h0, 0x165667b19e3779f9ull);
+		// A backend that advertises the multilane hash breaks the serial
+		// multiply chain into four lanes so the loop is limited by the load,
+		// not by dependency latency.  Other backends keep the
+		// single-accumulator loop they shipped with until the lane version is
+		// measured on them; the hash value never leaves the process, so the
+		// two forms coexist safely.
+		usz hash;
 
-		unsigned i = 0;
-		for (; i + 4 <= cycles; i += 4)
+		if (multilane_hash)
 		{
-			h0 = rpcs3::hash64(h0, data64[i + 0]);
-			h1 = rpcs3::hash64(h1, data64[i + 1]);
-			h2 = rpcs3::hash64(h2, data64[i + 2]);
-			h3 = rpcs3::hash64(h3, data64[i + 3]);
-		}
+			usz h0 = rpcs3::fnv_seed;
+			usz h1 = rpcs3::hash64(h0, 0x9e3779b97f4a7c15ull);
+			usz h2 = rpcs3::hash64(h0, 0xc2b2ae3d27d4eb4full);
+			usz h3 = rpcs3::hash64(h0, 0x165667b19e3779f9ull);
 
-		for (; i < cycles; ++i)
+			unsigned i = 0;
+			for (; i + 4 <= cycles; i += 4)
+			{
+				h0 = rpcs3::hash64(h0, data64[i + 0]);
+				h1 = rpcs3::hash64(h1, data64[i + 1]);
+				h2 = rpcs3::hash64(h2, data64[i + 2]);
+				h3 = rpcs3::hash64(h3, data64[i + 3]);
+			}
+
+			for (; i < cycles; ++i)
+			{
+				h0 = rpcs3::hash64(h0, data64[i]);
+			}
+
+			hash = h0 ^ std::rotl(h1, 17) ^ std::rotl(h2, 31) ^ std::rotl(h3, 47);
+		}
+		else
 		{
-			h0 = rpcs3::hash64(h0, data64[i]);
-		}
+			hash = rpcs3::fnv_seed;
 
-		usz hash = h0 ^ std::rotl(h1, 17) ^ std::rotl(h2, 31) ^ std::rotl(h3, 47);
+			for (unsigned i = 0; i < cycles; ++i)
+			{
+				hash = rpcs3::hash64(hash, data64[i]);
+			}
+		}
 
 		if (rem) [[unlikely]] // Data often aligned to some power of 2
 		{

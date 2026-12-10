@@ -37,7 +37,7 @@ namespace mtl
 		if (flat)
 		{
 			// Flat shading rotates every primitive group and unrolls every strip
-			// into a list (Common/BufferUtils.cpp, expand_indexed_flat), so only
+			// into a list, so only
 			// a point keeps a non-list topology.
 			switch (mode)
 			{
@@ -69,19 +69,18 @@ namespace mtl
 		case rsx::primitive_type::line_strip:
 		case rsx::primitive_type::line_loop:
 			// line_loop expands to a strip with one closing segment
-			// (Common/BufferUtils.cpp:942-948).
+			//
 			return MTL::PrimitiveTypeLineStrip;
 		case rsx::primitive_type::triangles:
 		case rsx::primitive_type::triangle_fan:
 		case rsx::primitive_type::quads:
 		case rsx::primitive_type::polygon:
 			// A fan, a quad list and a polygon expand to a triangle list
-			// (Common/BufferUtils.cpp:949-957).
+			//
 			return MTL::PrimitiveTypeTriangle;
 		case rsx::primitive_type::triangle_strip:
 		case rsx::primitive_type::quad_strip:
-			// A quad strip is native and uploads untouched
-			// (Common/BufferUtils.cpp:823); CONFLICTS.md C5.
+			// A quad strip is native and uploads untouched.
 			return MTL::PrimitiveTypeTriangleStrip;
 		default:
 			rsx_log.error("Metal 4: unknown primitive type 0x%x", static_cast<u8>(mode));

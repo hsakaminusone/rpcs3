@@ -17,8 +17,8 @@ namespace mtl
 
 	u32 surface_state::color_attachment_count() const
 	{
-		// MRT1/2/3 select contiguous A..D prefixes, so the count is the mask
-		// population (rsx_methods.h:768-784, LLD-surface invariant 3).
+		// The first colour-target registers select contiguous A..D prefixes, so
+		// the count is the mask population.
 		return std::popcount(color_target_mask);
 	}
 

@@ -39,14 +39,14 @@ namespace mtl
 		}
 
 		// The snippets select their interface with #ifdef VULKAN.  glslang supplies
-		// that define itself whenever it compiles GLSL for Vulkan (glslang
-		// Versions.cpp: "#define VULKAN <vulkanGlsl>"), so the backend must not:
+		// that define itself whenever it compiles GLSL for Vulkan, so the backend
+		// must not:
 		// defining it again with another value is a preprocessor error ("Macro
 		// redefined; different substitutions: VULKAN").
 
 		// OverlayRenderVS.glsl reads `gl_VertexIndex` for its geometry and takes the
 		// per-draw block from the push constant; the Vulkan substitution is what this
-		// backend needs too (VKOverlays.cpp:295).
+		// backend needs too.
 		std::string overlay_vertex_source()
 		{
 			std::string src =
@@ -66,7 +66,7 @@ namespace mtl
 
 			src = replace_all(std::move(src), "%preprocessor", "// %preprocessor");
 			// The fragment half of the block starts where the vertex half ends, so
-			// both stages address one 128-byte block (VKOverlays.cpp:304).
+			// both stages address one 128-byte block.
 			src = replace_all(std::move(src), "%push_block_offset", "layout(offset=68)");
 			src = replace_all(std::move(src), "%push_block", "push_constant");
 			return src;
@@ -243,7 +243,7 @@ namespace mtl
 
 		// A first frame must not compile an overlay pipeline inside its pass.  The
 		// drawable format and the shapes the passes actually use are built here,
-		// with the device's archive lookup (O1).
+		// with the device's archive lookup.
 		const auto warm = [this](bool vertex_input, bool blend)
 		{
 			const u64 key = (static_cast<u64>(MTL::PixelFormatBGRA8Unorm) << 24) |
@@ -285,7 +285,7 @@ namespace mtl
 
 		if (vertex_input)
 		{
-			// Metal 4 has no setVertexBuffer (MTL4RenderCommandEncoder.hpp), so the
+			// Metal 4 has no setVertexBuffer, so the
 			// vertex data is an argument-table buffer and the descriptor names the
 			// index it lives at.
 			MTL::VertexDescriptor* layout = MTL::VertexDescriptor::alloc()->init();
@@ -306,7 +306,7 @@ namespace mtl
 
 		if (blend)
 		{
-			// The UI blend the Vulkan pass configures (VKOverlays.cpp:315): the
+			// The UI blend the Vulkan pass configures: the
 			// colour is src * srcA + dst * (1 - srcA) and the alpha is left alone.
 			attachment->setSourceRGBBlendFactor(MTL::BlendFactorSourceAlpha);
 			attachment->setDestinationRGBBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
@@ -392,8 +392,8 @@ namespace mtl
 
 		encoder->setRenderPipelineState(entry.state);
 		// The drawable pass carries no depth and the UI geometry winds both ways,
-		// so the encoder's cull state is turned off for the draw (CONFLICTS.md C7:
-		// cull mode is encoder state, and the RSX draw path sets it every draw).
+		// so the encoder's cull state is turned off for the draw.  Cull mode is
+		// encoder state, and the RSX draw path sets it every draw.
 		encoder->setCullMode(MTL::CullModeNone);
 
 		MTL::Viewport metal_viewport{};
@@ -406,7 +406,7 @@ namespace mtl
 		{
 			// The geometry is Vulkan clip space, whose NDC Y points down, and Metal's
 			// points up, so the viewport carries that one flip: the rectangle keeps its
-			// edge and its height is negated (kk_cmd_draw.c:785-793).  The scissor is a
+			// edge and its height is negated.  The scissor is a
 			// target-space rectangle, so it does not move.
 			metal_viewport.originY += metal_viewport.height;
 			metal_viewport.height = -metal_viewport.height;
@@ -450,7 +450,7 @@ namespace mtl
 		if (quad_list)
 		{
 			// The UI emits disjoint quads, and Vulkan emulates them with one
-			// 4-vertex strip per quad (VKOverlays.cpp:618).  Metal keeps the
+			// 4-vertex strip per quad.  Metal keeps the
 			// vertices and the indices the same.
 			for (u32 first = 0; first + 4 <= vertex_count; first += 4)
 			{
@@ -476,7 +476,7 @@ namespace mtl
 			return false;
 		}
 
-		// The icons the UI references by resource id (VKOverlays.cpp:382).
+		// The icons the UI references by resource id.
 		rsx::overlays::resource_config configuration;
 		configuration.load_files();
 
@@ -545,7 +545,7 @@ namespace mtl
 		}
 
 		// The source is tightly packed and the destination rows are the same width,
-		// so one region per layer carries it (VKOverlays.cpp:321).
+		// so one region per layer carries it.
 		for (u32 layer = 0; layer < layers; ++layer)
 		{
 			const MTL::Region region = MTL::Region::Make2D(0, 0, width, height);
@@ -602,7 +602,7 @@ namespace mtl
 				// Up to three frames are in flight, and a dirty image is rewritten
 				// by the CPU.  Writing into the cached texture would race a slot
 				// that still samples it, so the update goes to a new object and the
-				// old one is released once the current slot retires (L5).
+				// old one is released once the current slot retires.
 				resources.defer_release(cached->second);
 
 				MTL::Texture* replacement = make_texture(resources, desc->get_data(), desc->w, desc->h, 1, false);
@@ -826,7 +826,7 @@ namespace mtl
 			src.size() > 1 && src[1] ? src[1] : m_null_2d,
 		};
 
-		// R3-34: the pass uploads the whole fixed-size block, and `output_config`
+		// The pass uploads the whole fixed-size block, and `output_config`
 		// is shorter than it.  Copy through a zeroed block so the read never runs
 		// past the stack object and the padding is defined.
 		alignas(16) u8 uniform[overlay_uniform_size]{};
@@ -849,13 +849,13 @@ namespace mtl
 		const areau& viewport, MTL::Texture* target, MTL::Texture* src)
 	{
 		// Gamma 1 with full range is the calibration pass with nothing to do, so the
-		// one pass serves both the scaled and the calibrated present (HLD-06 §2.4).
+		// one pass serves both the scaled and the calibrated present.
 		output_config config{};
 		config.gamma = 1.0f;
 
 		const std::vector<MTL::Texture*> sources{ src ? src : m_null_2d, m_null_2d };
 
-		// R3-34: see the calibration pass; the ring block is `overlay_uniform_size`
+		// See the calibration pass; the ring block is `overlay_uniform_size`
 		// bytes even though this structure is shorter.
 		alignas(16) u8 uniform[overlay_uniform_size]{};
 		std::memcpy(uniform, &config, sizeof(config));

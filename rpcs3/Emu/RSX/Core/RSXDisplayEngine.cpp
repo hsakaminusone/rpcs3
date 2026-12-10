@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "RSXDisplayEngine.h"
 #include "RSXDisplayOutput.h"
 #include "RSXPowerMgmt.h"
@@ -390,7 +391,7 @@ namespace rsx
 				}
 				else if (wait_for >= host_min_quantum / 3 * 2)
 				{
-					std::this_thread::yield();
+					switch_thread();
 				}
 
 				if (Emu.IsPaused())

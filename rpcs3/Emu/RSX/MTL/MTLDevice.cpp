@@ -14,6 +14,8 @@
 #include "util/vm.hpp"
 #include "Utilities/File.h"
 
+#include <dispatch/dispatch.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
@@ -42,11 +44,28 @@ namespace mtl
 
 	std::atomic<bool> g_abandoned_worker{false};
 
+	// The operating system's memory-pressure level: 0 normal, 1 warning,
+	// 2 critical.  Written by the dispatch source the device creates, read
+	// by the present thread's pressure check.  A process atomic rather than
+	// device state, so a handler that runs during teardown touches nothing
+	// that is being destroyed.
+	std::atomic<u32> g_system_pressure_level{0};
+
+	// The source is its own context, so the handler needs no object pointer.
+	void system_pressure_handler(void* context)
+	{
+		const u64 data = dispatch_source_get_data(static_cast<dispatch_source_t>(context));
+
+		g_system_pressure_level.store(
+			(data & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2u : (data & DISPATCH_MEMORYPRESSURE_WARN) ? 1u : 0u,
+			std::memory_order_release);
+	}
+
 	u32 msl_math_mode_id()
 	{
 		// The legacy checkbox pins Safe; otherwise the enum is the input.  The
 		// value is part of every archive and shader-cache key, so a settings
-		// experiment cannot load a binary built under another mode (C14).
+		// experiment cannot load a binary built under another mode.
 		if (g_cfg.video.disable_msl_fast_math.get())
 		{
 			return 2;
@@ -74,14 +93,16 @@ namespace mtl
 
 #ifndef NDEBUG
 		// A development build changes its emitters between commits, so the
-		// commit is part of the key and every build starts cold (C14).
+		// commit is part of the key and every build starts cold.
 		return fmt::format("g%u-m%u-i%u-%s%s", MTL_GENERATOR_VERSION, math, invariance,
 			rpcs3::get_commit_and_hash().second, RPCS3_CACHE_FLAVOUR);
 #else
 		// A release carries only the inputs a user can change, so an update that
 		// does not touch the generator keeps its warm cache.  The flavour tag
-		// keeps a dev archive out of a release cache (RE-6).
-		return fmt::format("g%u-m%u-i%u%s", MTL_GENERATOR_VERSION, math, invariance, RPCS3_CACHE_FLAVOUR);
+		// keeps a dev archive out of a release cache.  The generator
+		// fingerprint changes whenever an emitter source changes.
+		return fmt::format("g%u-m%u-i%u-%s%s", MTL_GENERATOR_VERSION, math, invariance,
+			MTL_GENERATOR_FP, RPCS3_CACHE_FLAVOUR);
 #endif
 	}
 
@@ -99,7 +120,7 @@ namespace mtl
 		return fmt::format("%s (%s, code %lld)", text, domain, static_cast<long long>(error->code()));
 	}
 
-	// G-7: the OS build, not only its major version.  A point release can carry a
+	// The OS build, not only its major version.  A point release can carry a
 	// different Metal compiler, and an archive keyed only on "27" would then load
 	// binaries another build produced.
 	static std::string macos_build()
@@ -115,7 +136,7 @@ namespace mtl
 		return std::string(build);
 	}
 
-	// G-7: two devices can share a registryID value across boots, and a machine
+	// Two devices can share a registryID value across boots, and a machine
 	// that switches GPUs would then load the other device's archive.  The name is
 	// part of the key, hashed because it contains spaces and can be long.
 	static u64 device_name_key(MTL::Device* device)
@@ -131,7 +152,7 @@ namespace mtl
 		return hash;
 	}
 
-	// G-7: an archive whose key does not match this device, OS build and code
+	// An archive whose key does not match this device, OS build and code
 	// generation can never be loaded, and nothing else prunes it.  A stale
 	// archive is not just wasted disk: an old one can hold a pipeline this build
 	// no longer generates.
@@ -184,9 +205,9 @@ namespace mtl
 
 	bool metal4_supported()
 	{
-		// G-12: KosmicKrisp refuses allocations on macOS 26 that can trigger a
-		// known kernel panic (WA20), and WA12/WA18 apply there too.  The product
-		// floor is 27, so the backend follows it rather than the raw API floor.
+		// KosmicKrisp refuses allocations on macOS 26 that can trigger a
+		// known kernel panic; the same refusals apply here.  The product
+		// floor is macOS 27, so the backend follows it rather than the raw API floor.
 		if (__builtin_available(macOS 27.0, *))
 		{
 			return true;
@@ -212,7 +233,7 @@ namespace mtl
 	std::unique_ptr<device> device::create()
 	{
 		// init creates many autoreleased framework objects on the RSX thread, which
-		// has no pool of its own (L6).
+		// has no pool of its own.
 		NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
 		auto dev = std::unique_ptr<device>(new device());
 		const bool ok = dev->init();
@@ -228,7 +249,15 @@ namespace mtl
 
 	device::~device()
 	{
-		// M-14: the archive writer owns every serializer it was handed, so it must
+		if (m_pressure_source)
+		{
+			dispatch_source_t source = static_cast<dispatch_source_t>(m_pressure_source);
+			dispatch_source_cancel(source);
+			dispatch_release(source);
+			m_pressure_source = nullptr;
+		}
+
+		// The archive writer owns every serializer it was handed, so it must
 		// finish before the generations and the device are released.
 		stop_flush_worker();
 
@@ -240,7 +269,7 @@ namespace mtl
 
 		// Release in dependency order: the task options name the archive, the
 		// compiler names the serializer, and the guest window is a view of the
-		// device's address space (L6).
+		// device's address space.
 		auto release = [](auto*& object)
 		{
 			if (object)
@@ -254,7 +283,7 @@ namespace mtl
 		release(m_archive);
 
 		// The aliases name the current generation, so only the generations are
-		// released (C29).
+		// released.
 		m_compiler = nullptr;
 		m_serializer = nullptr;
 
@@ -268,8 +297,9 @@ namespace mtl
 
 		release(m_window.buffer);
 		m_window.gpu_address = 0;
+		m_window_counted = 0;
 
-		// ST-3: a replaced queue is released only here, so a feedback block that
+		// A replaced queue is released only here, so a feedback block that
 		// was delivered from it has finished by the time the device goes.
 		for (MTL4::CommandQueue* retired : m_retired_queues)
 		{
@@ -343,7 +373,7 @@ namespace mtl
 		}
 
 
-		// G-19: the debug layer's environment was set by the launcher before any
+		// The debug layer's environment was set by the launcher before any
 		// thread existed (apply_debug_layer_environment).  Setting it here raced
 		// getenv in every other thread, so it is deliberately not done again.
 
@@ -352,6 +382,26 @@ namespace mtl
 		{
 			rsx_log.error("No usable Metal device was found.");
 			return false;
+		}
+
+		m_tier_multiplier = ::mtl::memory_tier_multiplier(m_device->recommendedMaxWorkingSetSize());
+
+		// The operating system's own pressure reading, beside the device
+		// totals: the budget ratio alone cannot tell a steady scene that
+		// fits from a machine that is actually out of memory, and only the
+		// second may drive the destructive escalation.
+		{
+			dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+				DISPATCH_MEMORYPRESSURE_CRITICAL | DISPATCH_MEMORYPRESSURE_WARN,
+				dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+
+			if (source)
+			{
+				dispatch_set_context(source, source);
+				dispatch_source_set_event_handler_f(source, &system_pressure_handler);
+				dispatch_resume(source);
+				m_pressure_source = source;
+			}
 		}
 
 		if (!m_device->supportsFamily(MTL::GPUFamily::GPUFamilyMetal4))
@@ -363,7 +413,7 @@ namespace mtl
 
 		// Let the compiler keep more than one pipeline in flight.  The default is
 		// NO, which serialises library and link work behind the RSX thread's
-		// submission rate (C30).  P-5: on a 1P or 2P machine the compilers would
+		// submission rate. On a 1P or 2P machine the compilers would
 		// take the only fast cores, so leave the default there and let the pool
 		// cap below keep the work small.
 		if (const u32 p_cores = performance_core_count(); p_cores > 2)
@@ -384,36 +434,36 @@ namespace mtl
 		m_queue = m_device->newMTL4CommandQueue();
 		if (!m_queue)
 		{
-			// L-15: init reports failure; it does not abort the process.  The
+			// Init reports failure; it does not abort the process.  The
 			// renderer's on_init translates this into a normal backend failure.
 			rsx_log.error("Metal 4: MTL4 command queue creation failed");
 			note_lost();
 			return false;
 		}
 
-		// N40: a second queue for the present side.  A drawable wait is a queue-wide
+		// A second queue for the present side.  A drawable wait is a queue-wide
 		// stall, so a present that waits on its drawable must not share the queue
 		// the RSX thread commits to.  The present side is ordered behind the frame
 		// it composes by a wait on the RSX completion event instead.
 		m_present_queue = m_device->newMTL4CommandQueue();
 		if (!m_present_queue)
 		{
-			// L-15: a second queue is an optimisation, never a requirement.  Fall
+			// A second queue is an optimisation, never a requirement.  Fall
 			// back to the RSX queue, where queue order already provides the
 			// ordering the present thread's event wait would have given.
 			rsx_log.error("Metal 4: MTL4 present queue creation failed; presenting on the RSX queue");
 			m_present_queue = m_queue;
 		}
 
-		// The L3 driver pipeline cache (HLD-07 §4.2).  The prefix carries the GPU,
+		// The driver pipeline cache.  The prefix carries the GPU,
 		// the OS version and every input that changes the generated code, because
-		// an archive is a device slice and a stale one silently runs old binaries
-		// (06 §2.4; C14).  Each session and each flush writes its own file, so a
-		// crash loses at most the pipelines compiled since the last flush (C29).
+		// an archive is a device slice and a stale one silently runs old binaries.
+		// Each session and each flush writes its own file, so a
+		// crash loses at most the pipelines compiled since the last flush.
 		if (const std::string cache_root = rpcs3::cache::get_ppu_cache();
 			g_cfg.video.metal_pipeline_archive && !g_cfg.video.disable_on_disk_shader_cache && !cache_root.empty())
 		{
-			// G-7: the directory is scanned once, so the pruning below uses the
+			// The directory is scanned once, so the pruning below uses the
 			// same spelling the files have.
 			const std::string archive_directory = cache_root + "shaders_cache/metal";
 			const u64 name_key = device_name_key(m_device);
@@ -431,12 +481,13 @@ namespace mtl
 			// normal archive a probe run still wants to keep.
 			prune_stale_archives(archive_directory, archive_key_prefix);
 
-			// N48: the PID separates two sessions that start in the same second,
+			// The PID separates two sessions that start in the same second,
 			// which the previous one-second stamp could not.  A restart within a
 			// second no longer overwrites the earlier session's -0.bin.
 			m_session_stamp = fmt::format("%llu-%d", static_cast<unsigned long long>(std::time(nullptr)), static_cast<int>(::getpid()));
 
-			// Two compilers may coexist only where W11 is fixed (macOS 27).
+			// Two compilers may coexist only on macOS 27 and later, where
+			// concurrent compilers no longer corrupt the heap.
 			m_rotation_enabled = macos_major() >= 27;
 		}
 
@@ -451,7 +502,7 @@ namespace mtl
 			MTL4::PipelineDataSetSerializerDescriptor* serializer_descriptor = MTL4::PipelineDataSetSerializerDescriptor::alloc()->init();
 			// CaptureBinaries alone.  The archive holds binaries, and asking for
 			// the descriptors as well makes the flush fail with no error at all
-			// (HLD-07 §4.2).
+			//
 			serializer_descriptor->setConfiguration(MTL4::PipelineDataSetSerializerConfigurationCaptureBinaries);
 			generation.serializer = m_device->newPipelineDataSetSerializer(serializer_descriptor);
 
@@ -465,8 +516,8 @@ namespace mtl
 			}
 		}
 
-		// One compiler per device (docs/research/metal4/06 §2.5; workaround W11:
-		// concurrent MTL4Compiler instances corrupt the heap on macOS 26).
+		// One compiler per device: concurrent MTL4Compiler instances corrupt
+		// the heap on macOS 26.
 		generation.compiler = m_device->newCompiler(descriptor, nullptr);
 		if (!generation.compiler)
 		{
@@ -504,7 +555,7 @@ namespace mtl
 		}
 
 		// Load every archive of this device, OS and code generation, newest first,
-		// so a crash only loses the last flush (C29).  The session that wrote an
+		// so a crash only loses the last flush.  The session that wrote an
 		// archive may have been killed, so nothing beyond the file name is assumed.
 		const std::filesystem::path directory = std::filesystem::path(m_archive_prefix).parent_path();
 		const std::string file_prefix = std::filesystem::path(m_archive_prefix).filename().string();
@@ -518,11 +569,11 @@ namespace mtl
 		std::vector<archive_file> files;
 		std::error_code error_code;
 
-		// R3-29: a `.tmp` is only an interrupted write when its session is gone.
+		// A `.tmp` is only an interrupted write when its session is gone.
 		// The session stamp is `<time>-<pid>`, and a second instance writing the
 		// same cache directory has a live PID: deleting its in-progress archive
 		// would abort that session's flush.
-		// L-21: a PID is reused, so a lock-free "is the process alive" probe alone
+		// A PID is reused, so a lock-free "is the process alive" probe alone
 		// would keep a dead run's `.tmp` for as long as some other process holds
 		// its number.  The stamp's own time separates two runs that share a PID.
 		const std::string current_time = m_session_stamp.substr(0, m_session_stamp.find('-'));
@@ -566,7 +617,7 @@ namespace mtl
 				return false;
 			}
 
-			// L-21: this process's own PID with another start time is an earlier run
+			// This process's own PID with another start time is an earlier run
 			// that was killed, not a live writer.
 			if (pid == current_pid && session_time != current_time)
 			{
@@ -592,7 +643,7 @@ namespace mtl
 				continue;
 			}
 
-			// N48/R3-29: a `.tmp` is a write that a crash interrupted.  It is not a
+			// A `.tmp` is a write that a crash interrupted.  It is not a
 			// loadable archive; drop it instead of letting the directory grow, but
 			// leave a live instance's in-progress flush alone.
 			if (entry.path().extension() == ".tmp")
@@ -623,7 +674,7 @@ namespace mtl
 				return a.time > b.time;
 			});
 
-		// N48: keep the newest thirty-two and load every one of them.  There is no
+		// Keep the newest thirty-two and load every one of them.  There is no
 		// compaction here: archives past the window are deleted outright, so a
 		// pipeline that only they carry is compiled again rather than recovered.
 		// The old comment claimed compaction never lost a pipeline, which this
@@ -649,10 +700,10 @@ namespace mtl
 
 			if (!archive)
 			{
-				// A rejected archive is a cold start, not a failure (HLD-07 §7).
+				// A rejected archive is a cold start, not a failure.
 				rsx_log.error("Metal: the pipeline archive %s was rejected: %s", files[index].path, archive_error_text(error));
 
-				// N48: a file the driver rejects will be rejected on every boot, so
+				// A file the driver rejects will be rejected on every boot, so
 				// it is deleted rather than retried forever.
 				std::filesystem::remove(files[index].path, error_code);
 				continue;
@@ -689,7 +740,7 @@ namespace mtl
 			return false;
 		}
 
-		// M-14: hand the serializer to the writer.  The path is fixed here, on the
+		// Hand the serializer to the writer.  The path is fixed here, on the
 		// RSX thread, so the numbering follows the flush order; the destructive
 		// write itself no longer stalls a frame.
 		const std::string path = fmt::format("%s%s-%u.bin", m_archive_prefix, m_session_stamp, m_flush_index);
@@ -726,7 +777,7 @@ namespace mtl
 		m_flush_worker = std::thread([this]
 		{
 #ifdef __APPLE__
-			// PF-9: archive flushes are pure background I/O, so they must not
+			// Archive flushes are pure background I/O, so they must not
 			// compete with the emulated threads for the performance cores.
 			pthread_setname_np("Metal Archive");
 			pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
@@ -749,7 +800,7 @@ namespace mtl
 						continue;
 					}
 
-					// N-14/PF-9: flush in submission order.  The pop used to take
+					// Flush in submission order.  The pop used to take
 					// the newest task, so a backlog drained backwards and the
 					// archive a draw waited on could be the last one written.
 					task = std::move(m_flush_queue.front());
@@ -785,10 +836,10 @@ namespace mtl
 
 
 		// The flush builds URLs, strings and error objects; the worker has no
-		// autorelease pool of its own (L6).
+		// autorelease pool of its own.
 		NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
 
-		// N48: write beside the final name and rename only after the driver has
+		// Write beside the final name and rename only after the driver has
 		// closed the file.  A crash mid-write then leaves a `.tmp` the next boot
 		// deletes, not a truncated `.bin` it loads and rejects.
 		const std::string temporary = task.path + ".tmp";
@@ -801,7 +852,7 @@ namespace mtl
 				NS::URL::fileURLWithPath(NS::String::string(temporary.c_str(), NS::UTF8StringEncoding)), &error))
 		{
 			// The flush is destructive, so a second call reports "nothing to
-			// serialize"; each generation is therefore written once (HLD-07 §4.2).
+			// serialize"; each generation is therefore written once.
 			rsx_log.error("Metal: the pipeline archive %s was not written: %s", temporary, archive_error_text(error));
 			std::filesystem::remove(temporary, error_code);
 			pool->release();
@@ -828,7 +879,7 @@ namespace mtl
 	void device::flush_pipeline_archive()
 	{
 		// Every generation that has not been retired yet is written, including
-		// generation zero, which only reaches the disk here (C29).
+		// generation zero, which only reaches the disk here.
 		for (archive_generation& generation : m_generations)
 		{
 			flush_generation(generation);
@@ -844,7 +895,7 @@ namespace mtl
 
 		if (!jobs_idle)
 		{
-			// M-14: only a continuous idle window flushes the boot generation.
+			// Only a continuous idle window flushes the boot generation.
 			m_idle_since = {};
 			return;
 		}
@@ -904,7 +955,7 @@ namespace mtl
 
 		// Retire the current generation.  It is idle, so no link can still be using
 		// its compiler; its serializer is written now, which is the crash-safe
-		// window (C29).  The index is captured before the push, because the vector
+		// window.  The index is captured before the push, because the vector
 		// may reallocate and a reference would dangle.
 		const u32 retired_index = m_current_generation;
 		m_generations.push_back(next);
@@ -938,16 +989,16 @@ namespace mtl
 
 	bool device::import_guest_window()
 	{
-		// HLD-02 §2.1.  Import the unprotected mirror, not the guest view: the no-copy
+		// Import the unprotected mirror, not the guest view: the no-copy
 		// import requires every page of the range writable (Metal returns nil otherwise),
 		// and the guest view carries protection::no pages — macOS/ARM reserves guest
-		// memory PROT_NONE (upstream 8d6b42e78).  The mirror aliases the same guest RAM
-		// (vm.cpp:846) and is how the renderers reach guest memory (vm::get_super_ptr).
+		// memory PROT_NONE.  The mirror aliases the same guest RAM
+		// and is how the renderers reach guest memory (vm::get_super_ptr).
 		// The emulator owns the region, so the deallocator must not free it.  Make the
 		// mirror read-write first; memory_protect is the mprotect alone, where
 		// memory_commit would also prefault all 4 GiB with MADV_WILLNEED.
 		//
-		// G-21: this makes the whole mirror writable, so the PROT_NONE trick that
+		// This makes the whole mirror writable, so the PROT_NONE trick that
 		// the guest view uses for fault detection is gone here.  That is deliberate:
 		// the mirror is only a window onto guest RAM for the GPU, never an access
 		// check.  Whether a guest page is mapped is decided from the guest view's
@@ -955,7 +1006,7 @@ namespace mtl
 		// code may infer it from this range's protection.
 		utils::memory_protect(vm::g_sudo_addr, guest_address_space, utils::protection::rw);
 
-		// M-8: the no-copy import may or may not count against currentAllocatedSize.
+		// The no-copy import may or may not count against currentAllocatedSize.
 		// Record both sides once, so a pressure threshold that is off by 4 GiB is
 		// visible in the log instead of being inferred.
 		const u64 allocated_before = m_device->currentAllocatedSize();
@@ -968,7 +1019,7 @@ namespace mtl
 		}
 
 #ifndef NDEBUG
-		// G-21: the import aliases the mirror; a driver that copied the range
+		// The import aliases the mirror; a driver that copied the range
 		// would leave the GPU reading a stale snapshot while every guest write
 		// went to the original pages.
 		ensure(m_window.buffer->storageMode() == MTL::StorageModeShared);
@@ -976,24 +1027,44 @@ namespace mtl
 #endif
 
 		const u64 allocated_after = m_device->currentAllocatedSize();
-		rsx_log.notice("Metal 4: guest window accounting: allocated %llu before, %llu after a %llu byte import",
+
+		// The import's share of the driver's total, as the driver reports it: zero
+		// when a no-copy import is free, the address space when it is not.  Every
+		// budget comparison subtracts this, so the answer is used instead of being
+		// logged and then guessed at.
+		m_window_counted = allocated_after > allocated_before ? allocated_after - allocated_before : 0;
+
+		rsx_log.notice("Metal 4: guest window accounting: allocated %llu before, %llu after a %llu byte import (%llu counted)",
 			static_cast<unsigned long long>(allocated_before),
 			static_cast<unsigned long long>(allocated_after),
-			static_cast<unsigned long long>(guest_address_space));
+			static_cast<unsigned long long>(guest_address_space),
+			static_cast<unsigned long long>(m_window_counted));
 
 		m_window.gpu_address = m_window.buffer->gpuAddress();
 		return true;
 	}
 
-	rsx::problem_severity device::memory_load_severity() const
+	bool device::system_memory_critical() const
 	{
-		// §8.6: a user budget of zero means "auto", which is the device's own
+		return g_system_pressure_level.load(std::memory_order_acquire) >= 2;
+	}
+
+	rsx::problem_severity device::memory_load_severity(u64 live_bytes) const
+	{
+		// A user budget of zero means "auto", which is the device's own
 		// recommendation; a non-zero budget caps it, so a title can be kept below
 		// the size that starts paging.
 		const u64 recommended = m_device->recommendedMaxWorkingSetSize();
 		const u64 configured = static_cast<u64>(g_cfg.video.metal_memory_budget_mb.get()) * 0x100000;
 		const u64 budget = configured ? (recommended ? std::min(configured, recommended) : configured) : recommended;
-		const u64 allocated = m_device->currentAllocatedSize();
+		// The live spans when the caller has them: the driver total also
+		// counts idle heap reservations (which a trim just emptied but the
+		// 120-frame release has not taken yet), so the ratio would never fall
+		// on those alone.  The import stays in both numbers: it is part of
+		// the driver's total and of its working-set limit, and comparing a
+		// backend-only numerator against the whole budget would understate
+		// the pressure by the full 4 GiB the import accounts for.
+		const u64 allocated = live_bytes ? live_bytes + m_window_counted : m_device->currentAllocatedSize();
 
 		if (!budget || !allocated)
 		{
@@ -1020,7 +1091,7 @@ namespace mtl
 
 		// The ratio alone is not the whole answer: enough headroom for the next
 		// scale's surfaces means there is no pressure, and a little headroom keeps
-		// the basic resources (VKResourceManager.cpp:237-253).
+		// the basic resources.
 		const f32 res_scale = rsx::get_current_renderer()->resolution_scaling_config.scale_factor();
 		constexpr u64 _1M = 0x100000;
 		const u64 threshold_1 = static_cast<u64>(256 * res_scale * res_scale) * _1M;
@@ -1039,6 +1110,22 @@ namespace mtl
 		return severity;
 	}
 
+	bool device::can_allocate(u64 bytes) const
+	{
+		if (!m_device)
+		{
+			return false;
+		}
+
+		// The driver total, import included: the 95% cap mirrors the driver's
+		// own working-set limit, and the import counts against that limit
+		// whether this backend allocated it or not.  Subtracting it here
+		// would raise the refusal threshold past the driver's limit and turn
+		// graceful refusals into hard out-of-memory commit failures.
+		return allocation_fits_working_set(m_device->currentAllocatedSize(),
+			m_device->recommendedMaxWorkingSetSize(), bytes);
+	}
+
 	void device::fill_backend_config(rsx::backend_configuration& cfg) const
 	{
 		// Metal 4 has no multi-draw command, and nothing in the tree reads this flag
@@ -1046,54 +1133,58 @@ namespace mtl
 		// records the hardware fact rather than selecting a path.
 		cfg.supports_multidraw = false;
 
-		// The host sample count follows the video MSAA setting (surface::create,
-		// MTLSurface.cpp:63-65), so a 1-sample target must not claim hardware MSAA
-		// or hardware A2C: the core would then set ROP_MULTISAMPLED and declare a
-		// multisample texture against a single-sample surface (RSXGraphEngine.cpp:
-		// 933-970), and hardware A2C would be a silent no-op.  VK and GL gate the
-		// same two flags (VKGSRender.cpp:746-752, GLGSRender.cpp:50-56).
+		// The host sample count follows the video MSAA setting, so a 1-sample
+		// target must not claim hardware MSAA or hardware A2C: the core would
+		// then set ROP_MULTISAMPLED and declare a multisample texture against a
+		// single-sample surface, and hardware A2C would be a silent no-op.  VK
+		// and GL gate the same two flags.
 		const bool host_multisampled = g_cfg.video.antialiasing_level != msaa_level::none;
 		cfg.supports_hw_msaa = host_multisampled;
 		cfg.supports_hw_a2c = host_multisampled;
-		cfg.supports_hw_a2c_1spp = false; // unverified at 1 spp; GL disables it too (GLGSRender.cpp:54)
+		cfg.supports_hw_a2c_1spp = false; // unverified at 1 spp; GL disables it too
 		cfg.supports_hw_a2one = true;
 		cfg.supports_hw_instanced_rendering = true;
-		cfg.supports_programmable_blending = true; // framebuffer fetch [[color(n)]] (HLD-01 §4.3)
+		cfg.supports_programmable_blending = true; // framebuffer fetch [[color(n)]]
 		cfg.supports_normalized_barycentrics = true;
 		// Metal validates `MTLViewport.znear/zfar` to [0,1] and has no unrestricted
 		// depth range, so the general clip range is the shader zclip/depth-range
-		// transform (LLD-raster §3.2, invariant 4; VKDraw.cpp:1305-1320).
+		// transform.
 		cfg.supports_extended_depth_range = false;
 		cfg.supports_framebufferless_rendering = true;
 		// Every encoder in this backend is encoded on the slot's one command buffer
 		// and its one queue, so there is no async path to advertise.  VK sets this
-		// only when it really owns a second queue (VKGSRender.cpp:788-793).
+		// only when it really owns a second queue.
 		cfg.supports_asynchronous_compute = false;
 
 		// Metal has no logic-op state, so the ROP emulates it by reading the
 		// destination colour through the framebuffer fetch the programmable-blend
-		// path already owns (REVIEW-FINDINGS.md C1).
+		// path already owns.
 		cfg.supports_native_logic_op = false;
 
-		// Forced-off on Metal 4 bring-up (docs/research/metal4/10 §2.2):
+		// The range hashes run on every draw and section lookup; Metal's
+		// implementation cost is measured, so it takes the full forms.
+		cfg.supports_full_range_vertex_fingerprint = true;
+		cfg.supports_multilane_section_hash = true;
+
+		// Forced-off on Metal 4 bring-up:
 		cfg.supports_hw_renormalization = false;   // Apple silicon is not NV silicon
-		cfg.supports_passthrough_dma = false;      // no host-pointer device DMA (HLD-02 §2.1)
+		cfg.supports_passthrough_dma = false;      // no host-pointer device DMA
 		// Metal's [[flat]] interpolant comes from the first vertex, while RSX takes
 		// the last; the draw path rotates every primitive group so the two agree
-		// (MTL/MTLGSRender.cpp, Common/BufferUtils.cpp expand_indexed_flat).
+		//.
 		cfg.supports_last_provoking_vertex = true;
-		// P-2: the vertex stage reads the query's visibility counter and discards the
+		// The vertex stage reads the query's visibility counter and discards the
 		// primitive when it is zero, so the shared evaluation never has to drain the
 		// GPU on the RSX thread.  The predicate slot is always bound (zcull's
 		// all-ones word outside a conditional region).
 		cfg.supports_hw_conditional_render = true;
 		// The guest label is memory the CPU parser reads at the acquire.  A host
 		// store at the release is visible to that read immediately, which is what
-		// VK and GL do by default (VK: nv47_sync.hpp:83 with the setting off;
+		// VK and GL do by default (VK:  with the setting off;
 		// GL: its host DMA writer).  The GPU write is the opt-in path: it is
 		// ordered against the work it releases, but the acquire must then wait
 		// for the GPU to land the word, and that wait holds the FIFO reader
-		// (L135, L138).  Honor the setting; do not force the cost on every run.
+		// Honor the setting; do not force the cost on every run.
 		cfg.supports_host_gpu_labels = !!g_cfg.video.host_label_synchronization;
 	}
 } // namespace mtl

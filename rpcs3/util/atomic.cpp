@@ -168,8 +168,16 @@ namespace
 	};
 #endif
 
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+	// Apple silicon lines are 128 bytes: one wait entry per line keeps the
+	// neighbours from contending on the same host line.
+	static constexpr usz wait_table_align = 128;
+#else
+	static constexpr usz wait_table_align = 64;
+#endif
+
 	// Essentially a fat semaphore
-	struct alignas(64) cond_handle
+	struct alignas(wait_table_align) cond_handle
 	{
 		struct fat_ptr
 		{
@@ -354,7 +362,7 @@ namespace
 	};
 
 #ifndef USE_STD
-	static_assert(sizeof(cond_handle) == 64);
+	static_assert(sizeof(cond_handle) == wait_table_align);
 #endif
 }
 
@@ -638,7 +646,7 @@ namespace
 	static constexpr u64 max_distance = 500;
 
 	// Thread list
-	struct alignas(64) root_info
+	struct alignas(wait_table_align) root_info
 	{
 		// Allocation bits (least significant)
 		atomic_t<slot_allocator> bits;
@@ -654,7 +662,7 @@ namespace
 		static auto slot_search(uptr iptr, F func) noexcept;
 	};
 
-	static_assert(sizeof(root_info) == 64);
+	static_assert(sizeof(root_info) == wait_table_align);
 }
 
 // Main hashtable for atomic wait.

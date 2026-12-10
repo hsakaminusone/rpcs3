@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 
 #include "Emu/Memory/vm.h"
 #include "Common/BufferUtils.h"
@@ -79,7 +80,7 @@ namespace rsx
 				if (m_enqueued_count.load() == m_processed_count.load())
 				{
 					m_processed_count.notify_all();
-					std::this_thread::yield();
+					switch_thread();
 				}
 			}
 

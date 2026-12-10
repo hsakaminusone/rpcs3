@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "IdManager.h"
 #include "emu_callbacks.h"
 #include "System.h"
@@ -1098,7 +1099,7 @@ bool vfs::host::rename(const std::string& from, const std::string& to, const lv2
 	auto retry_report = retry_start;
 	u64 retry_count = 0;
 
-	for (;; std::this_thread::yield())
+	for (;; switch_thread())
 	{
 		if (fs::rename(from, to, overwrite))
 		{

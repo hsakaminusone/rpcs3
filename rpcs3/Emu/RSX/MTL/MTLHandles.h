@@ -18,7 +18,7 @@ namespace mtl
 	// strong reference to the resources it uses, so an object must survive until the
 	// frame that used it completes.  The handle therefore returns the allocation to
 	// the resource manager, which releases it after the frame ring is idle
-	// (HLD-02 I7).  A handle is never copied, because it owns the allocation.
+	// A handle is never copied, because it owns the allocation.
 	class handle
 	{
 	public:
@@ -73,30 +73,30 @@ namespace mtl
 	};
 
 	// The Metal channel order of a guest format, A-R-G-B, composed with the RSX
-	// remap vector (GLTexture.cpp:894).
+	// remap vector.
 	std::array<MTL::TextureSwizzle, 4> apply_swizzle_remap(const std::array<MTL::TextureSwizzle, 4>& layout, const rsx::texture_channel_remap_t& decoded_remap);
 
 	// Reverse every 16- or 32-bit element in place.  It is the CPU half of the
-	// byte-exchange kernel (P-13): a staging buffer that holds guest big-endian
+	// byte-exchange kernel: a staging buffer that holds guest big-endian
 	// words is brought to host order before the GPU reads it.  Callers use it
 	// when the kernel is unavailable, so the bytes a blit reads are never wrong
-	// (C-16).
+	//
 	void swap_guest_words(void* data, u64 size, u32 element_size);
 
 	// Every texture (root or view) gets a manager-unique id.  An id is never
 	// reused, so a unit's resolved binding can be matched against a retirement
-	// without keeping a pointer that the retirement destroys.  C-23: the source
+	// without keeping a pointer that the retirement destroys. The source
 	// lives on the resource manager, because the draw and present sides each own
 	// their own retirement ring.
 
 	// The retirement ring that used to live here is now a member of
 	// `resource_manager`: the draw and present sides have separate managers, and a
-	// view retired by one is never sampled by the other (C-23).
+	// view retired by one is never sampled by the other.
 
 	// One Metal texture.  It is the surface store's image_storage_type, so it is
-	// always owned by a std::unique_ptr (HLD-01 §3.3; HLD-02 §3.2).  It is
+	// always owned by a std::unique_ptr.  It is
 	// polymorphic because the generic store cross-casts an image to rsx::ref_counted
-	// (surface_utils.h:504), and only the most derived object holds that base.
+	// and only the most derived object holds that base.
 	class texture : public handle
 	{
 	public:
@@ -110,7 +110,7 @@ namespace mtl
 		// after the object is gone.
 		u64 view_id() const { return m_view_id; }
 
-		// F-2: a view can still be named by an argument table or an in-flight
+		// A view can still be named by an argument table or an in-flight
 		// command buffer when its root dies (a section purge destroys the root),
 		// so the root hands the views to the timeline on the way out.
 		virtual ~texture() { retire_views(); }
@@ -124,15 +124,15 @@ namespace mtl
 		u32 height() const { return static_cast<u32>(value()->height()); }
 		u32 sample_count() const { return static_cast<u32>(value()->sampleCount()); }
 		MTL::PixelFormat pixel_format() const { return value()->pixelFormat(); }
-		// The shared descriptor holds the sample count as a u8 (TextureUtils.h:223).
+		// The shared descriptor holds the sample count as a u8.
 		u8 samples() const { return static_cast<u8>(sample_count()); }
 
 		// The root image of a view, so the generic cache recovers the section's
-		// allocation from a swizzled view (texture_cache.h:589).
+		// allocation from a swizzled view.
 		texture* image() const { return m_image; }
 
 		// OGL and Metal both swizzle at the view, so no packed map is needed
-		// (glutils/image.h:472).
+		//
 		u32 encoded_component_map() const { return 0u; }
 
 		virtual rsx::format_class format_class() const { return m_format_class; }
@@ -140,7 +140,7 @@ namespace mtl
 
 		// The guest format a section was created for.  The depth conversion needs it
 		// to tell a z24s8_float texture from z24s8_uint, because both live in
-		// Depth32Float_Stencil8 (N8).
+		// Depth32Float_Stencil8.
 		void set_guest_format(u32 gcm_format) { m_gcm_format = gcm_format; }
 		u32 get_guest_format() const { return m_gcm_format; }
 
@@ -178,17 +178,16 @@ namespace mtl
 
 		std::array<MTL::TextureSwizzle, 4> get_native_component_layout() const { return m_native_layout; }
 
-		// The sampled view for one unit's remap (GLTexture.cpp:450).  The view is
+		// The sampled view for one unit's remap.  The view is
 		// cached on the root and released with it.
 		texture* get_view(const rsx::texture_channel_remap_t& remap);
 
 		// The same image under another pixel format, with the view's channel map.
-		// Used for the sRGB sample of a gamma texture (T8).  The view is cached on
+		// Used for the sRGB sample of a gamma texture.  The view is cached on
 		// the object it was asked of and released with it.
 		texture* get_format_view(MTL::PixelFormat format);
 
-		// The stencil read of a redirected depth unit (REALISATION.md, "The
-		// depth/stencil-as-texture cluster").  Only a depth surface has a castable
+		// The stencil read of a redirected depth unit.  Only a depth surface has a castable
 		// stencil view, so the base returns null and a sampled view delegates to
 		// its root, which is the surface.
 		virtual texture* stencil_view();
@@ -199,7 +198,7 @@ namespace mtl
 		texture* m_image = nullptr;
 		u64 m_view_id = 0;
 		std::unordered_map<u32, std::unique_ptr<texture>> m_views;
-		// C-33: one format view per (pixel format, channel map), owned by the root
+		// One format view per (pixel format, channel map), owned by the root
 		// image.  The key is built in get_format_view().
 		std::unordered_map<u64, std::unique_ptr<texture>> m_format_views;
 		u32 m_gcm_format = 0;
@@ -216,7 +215,7 @@ namespace mtl
 
 	// One Metal buffer.  It is the surface store's buffer_object_type.  The guest
 	// window covers every guest range, so a DMA buffer object borrows it and records
-	// the range instead of owning an allocation (HLD-02 §3.5).
+	// the range instead of owning an allocation.
 	class buffer : public handle
 	{
 	public:
@@ -226,7 +225,7 @@ namespace mtl
 
 		// A borrowed import is owned by the resource manager, not by this object
 		// (the guest window, or a per-block import that a later mapping
-		// notification drops).  N34: the handle must not own it either.  Retaining
+		// notification drops). The handle must not own it either.  Retaining
 		// it made ~handle call defer_release, and that path removes the allocation
 		// from the persistent residency set, so a DMA buffer that borrowed the
 		// guest window evicted every buffer binding.  The caller keeps the import
@@ -241,9 +240,9 @@ namespace mtl
 
 		MTL::Buffer* value() const { return static_cast<MTL::Buffer*>(allocation()); }
 
-		// The guest range this object covers (surface_cache_dma.hpp:60,104).
+		// The guest range this object covers.
 		u32 base_address = 0;
-		// N35: the guest address and the offset inside the imported buffer are
+		// The guest address and the offset inside the imported buffer are
 		// different numbers.  A no-copy import starts at an offset into the guest
 		// window; a per-block import starts at zero in its own buffer.  Mixing
 		// them into base_address made a read-back write the wrong guest range.

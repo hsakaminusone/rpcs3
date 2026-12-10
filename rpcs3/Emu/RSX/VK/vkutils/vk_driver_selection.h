@@ -1,17 +1,11 @@
 #pragma once
 
 /*
- * vk_driver_selection.h — dependency-free seams for MoltenVK / KosmicKrisp coexistence.
+ * Dependency-free seams for MoltenVK / KosmicKrisp coexistence.
  *
  * This header deliberately contains NO Vulkan headers, NO GPU access and NO mutable
- * globals. It is pure logic over plain data ("seams") that the future KosmicKrisp
- * integration in `VK/vkutils/{device,instance,swapchain,chip_class}.cpp`,
- * `VK/VKGSRender.cpp` and `rpcs3qt/render_creator.cpp` is expected to consume.
- *
- * See `docs/research/04-backend-selection-design.md` and
- * `docs/research/11-mvk-kk-coexistence.md` (problem catalogue C1..C10) for the spec.
- * Every function below maps back to one of those items; the regression tests in
- * `tests/test_vk_driver_selection.cpp` name them explicitly.
+ * globals. It is pure logic over plain data ("seams") that the Vulkan backend's
+ * device, instance, swapchain and chip-class code is expected to consume.
  *
  * Facts encoded here (as of 2026-10-15):
  *   - VkDriverId: MoltenVK = 14, Mesa Honeykrisp = 26, Mesa KosmicKrisp = 28.
@@ -33,7 +27,7 @@
 namespace vk::driver_selection
 {
 	// -------------------------------------------------------------------------
-	// C2/C3 — driver identity
+	// Driver identity
 	// -------------------------------------------------------------------------
 
 	enum class driver_kind
@@ -56,7 +50,7 @@ namespace vk::driver_selection
 	inline constexpr std::uint32_t driver_id_vulkan_sc_emulation     = 27;
 	inline constexpr std::uint32_t driver_id_mesa_kosmickrisp        = 28;
 
-	// C2 — replaces the hard-coded `#ifdef __APPLE__ return driver_vendor::MVK;`.
+	// Replaces the hard-coded `#ifdef __APPLE__ return driver_vendor::MVK;`.
 	// 0 is the "unset/unknown" driver id (VkDriverId is never 0 for a real driver).
 	[[nodiscard]] constexpr driver_kind classify_driver_id(std::uint32_t driver_id) noexcept
 	{
@@ -70,7 +64,7 @@ namespace vk::driver_selection
 		}
 	}
 
-	// C1 — stable human-readable vendor tag used inside adapter labels.
+	// Stable human-readable vendor tag used inside adapter labels.
 	[[nodiscard]] constexpr const char* driver_display_name(driver_kind kind) noexcept
 	{
 		switch (kind)
@@ -97,7 +91,7 @@ namespace vk::driver_selection
 		return "unknown";
 	}
 
-	// C1 — the two drivers report the same deviceName; the label must disambiguate.
+	// The two drivers report the same deviceName; the label must disambiguate.
 	[[nodiscard]] inline std::string make_adapter_label(std::string_view device_name, driver_kind kind)
 	{
 		std::string out(device_name);
@@ -107,7 +101,7 @@ namespace vk::driver_selection
 		return out;
 	}
 
-	// C1 — inverse of make_adapter_label(): recovers the raw deviceName from a label,
+	// Inverse of make_adapter_label(): recovers the raw deviceName from a label,
 	// so selection can still match on (driver, name). A plain name is returned as-is.
 	[[nodiscard]] inline std::string adapter_label_name(std::string_view label)
 	{
@@ -125,7 +119,7 @@ namespace vk::driver_selection
 	}
 
 	// -------------------------------------------------------------------------
-	// C3 — chip class per driver (replaces `#ifdef __APPLE__ return APPLE_MVK;`)
+	// Chip class per driver (replaces `#ifdef __APPLE__ return APPLE_MVK;`)
 	// -------------------------------------------------------------------------
 
 	enum class chip_family
@@ -156,7 +150,7 @@ namespace vk::driver_selection
 	}
 
 	// -------------------------------------------------------------------------
-	// C4 — driver-specific workaround profile (keyed on driver_kind, never __APPLE__)
+	// Driver-specific workaround profile (keyed on driver_kind, never __APPLE__)
 	// -------------------------------------------------------------------------
 
 	struct workaround_profile
@@ -206,7 +200,7 @@ namespace vk::driver_selection
 			break;
 
 		case driver_kind::kosmickrisp:
-			// C4: must mirror the Honeykrisp/Apple entries, NOT fall into `default`.
+			// Must mirror the Honeykrisp/Apple entries, NOT fall into `default`.
 			p.unroll_loops = true;
 			p.optimal_group_size = 256;
 			p.supports_hw_conditional_render = true;
@@ -234,7 +228,7 @@ namespace vk::driver_selection
 	}
 
 	// -------------------------------------------------------------------------
-	// C5/C7 — ICD manifest parsing + rewriting
+	// ICD manifest parsing + rewriting
 	// -------------------------------------------------------------------------
 
 	inline constexpr const char* bundle_frameworks_prefix = "../../../Frameworks/";
@@ -555,7 +549,7 @@ namespace vk::driver_selection
 		}
 	}
 
-	// C7 — infer the driver from the ICD manifest filename as seen in the wild:
+	// Infer the driver from the ICD manifest filename as seen in the wild:
 	//   MoltenVK_icd.json, libkosmickrisp_icd.json, kosmickrisp_mesa_icd.aarch64.json
 	[[nodiscard]] inline driver_kind classify_manifest_filename(std::string_view filename)
 	{
@@ -657,7 +651,7 @@ namespace vk::driver_selection
 		return out;
 	}
 
-	// C7 — rewrite a manifest `library_path` for the bundled layout.
+	// Rewrite a manifest `library_path` for the bundled layout.
 	//   "./libMoltenVK.dylib"                  -> "../../../Frameworks/libMoltenVK.dylib"
 	//   "libvulkan_kosmickrisp.dylib"          -> "../../../Frameworks/libvulkan_kosmickrisp.dylib"
 	//   "../../../Frameworks/x.dylib"          -> unchanged (already rewritten)
@@ -695,7 +689,7 @@ namespace vk::driver_selection
 		return prefix + std::string(path);
 	}
 
-	// C7 — serialize back, injecting the rewritten library_path.
+	// Serialize back, injecting the rewritten library_path.
 	[[nodiscard]] inline std::string render_icd_manifest(const icd_manifest& manifest, bool rewrite = true)
 	{
 		const std::string lib = rewrite ? rewrite_library_path(manifest.library_path) : manifest.library_path;
@@ -712,7 +706,7 @@ namespace vk::driver_selection
 		return out;
 	}
 
-	// C5 — the loader searches the app bundle first and ignores system ICDs with the
+	// The loader searches the app bundle first and ignores system ICDs with the
 	// same *manifest filename*. Model that: keep the first occurrence of each filename
 	// (bundle entries first), drop later duplicates.
 	[[nodiscard]] inline std::vector<icd_manifest> dedup_by_filename(std::vector<icd_manifest> manifests)
@@ -732,7 +726,7 @@ namespace vk::driver_selection
 		return out;
 	}
 
-	// C5 — number of *distinct* manifests for a given driver kind. > 1 means the
+	// Number of *distinct* manifests for a given driver kind. > 1 means the
 	// duplicate-ICD hazard (bundled + system, or two Mesa manifests) is present.
 	[[nodiscard]] inline std::size_t count_kind(const std::vector<icd_manifest>& manifests, driver_kind kind)
 	{
@@ -740,7 +734,7 @@ namespace vk::driver_selection
 	}
 
 	// -------------------------------------------------------------------------
-	// C6 — loader requirement / portability gate
+	// Loader requirement / portability gate
 	// -------------------------------------------------------------------------
 
 	// KosmicKrisp is a pure ICD and does not export the public vk* API, so shipping it
@@ -782,7 +776,7 @@ namespace vk::driver_selection
 	}
 
 	// -------------------------------------------------------------------------
-	// C8/C10 — host gating
+	// Host gating
 	// -------------------------------------------------------------------------
 
 	enum class host_arch
@@ -799,7 +793,7 @@ namespace vk::driver_selection
 		return arch == host_arch::arm64 && macos_major >= kosmickrisp_min_macos_major;
 	}
 
-	// C10: the arm64 bundle carries both ICDs; the x86_64 bundle keeps MoltenVK only.
+	// The arm64 bundle carries both ICDs; the x86_64 bundle keeps MoltenVK only.
 	[[nodiscard]] constexpr bool bundle_should_include(driver_kind kind, host_arch arch) noexcept
 	{
 		if (kind == driver_kind::kosmickrisp)
@@ -816,7 +810,7 @@ namespace vk::driver_selection
 	}
 
 	// -------------------------------------------------------------------------
-	// C5 — bundle-only ICD discovery
+	// Bundle-only ICD discovery
 	// -------------------------------------------------------------------------
 
 	// The bundled loader searches `<bundle>/Contents/Resources/vulkan/icd.d` first
@@ -874,7 +868,7 @@ namespace vk::driver_selection
 		return bundle_has_icd_manifests && !user_override_present;
 	}
 
-	// C9 — RPCS3 requests VK_API_VERSION_1_2; a higher driver version is fine.
+	// RPCS3 requests VK_API_VERSION_1_2; a higher driver version is fine.
 	// Vulkan compares major.minor for instance compatibility and ignores the patch
 	// field (low 12 bits), so a driver exposing 1.4 satisfies a 1.2 request.
 	[[nodiscard]] constexpr bool driver_api_version_compatible(std::uint32_t requested, std::uint32_t exposed) noexcept
@@ -1054,7 +1048,7 @@ namespace vk::driver_selection
 		return result;
 	}
 
-	// C1 — selection must never match on deviceName alone. Returns the index of the
+	// Selection must never match on deviceName alone. Returns the index of the
 	// first device matching (kind, name), or -1.
 	[[nodiscard]] inline int find_adapter_index(const std::vector<device_info>& devices, driver_kind kind, std::string_view name)
 	{
@@ -1071,7 +1065,7 @@ namespace vk::driver_selection
 		return -1;
 	}
 
-	// C5 — collapse devices that are indistinguishable to the user. Two physical
+	// Collapse devices that are indistinguishable to the user. Two physical
 	// devices enumerated under the same (driver_kind, name) are one GPU seen through
 	// two ICD manifests (bundled + system), so keep the first occurrence.
 	[[nodiscard]] inline std::vector<device_info> dedup_devices(const std::vector<device_info>& devices)
@@ -1092,7 +1086,7 @@ namespace vk::driver_selection
 		return out;
 	}
 
-	// C1 — the UI adapter list: exactly one label per distinct (driver_kind, name).
+	// The UI adapter list: exactly one label per distinct (driver_kind, name).
 	// A name owned by more than one driver gets the vendor suffix so the entries stay
 	// unambiguous; a name owned by a single driver keeps its plain name.
 	[[nodiscard]] inline std::vector<std::string> build_adapter_labels(const std::vector<device_info>& devices)
@@ -1117,7 +1111,7 @@ namespace vk::driver_selection
 		return labels;
 	}
 
-	// C6 — the Apple adapter list: the driver is chosen by its own setting, so the list
+	// The Apple adapter list: the driver is chosen by its own setting, so the list
 	// names devices only. Every distinct deviceName yields exactly one plain label,
 	// regardless of how many drivers expose it. Non-Apple keeps build_adapter_labels().
 	[[nodiscard]] inline std::vector<std::string> build_device_labels(const std::vector<device_info>& devices)

@@ -1,22 +1,17 @@
 // The prepare half of the Metal 4 draw path: end_draw and the per-draw
-// prepare it owns — the F6 pre-invalidation of every guest range the draw
-// reads, the pipeline key, the draw census and the patch probes.
+// prepare it owns — the pre-invalidation of every guest range the draw reads,
+// the pipeline key, the draw census and the patch probes.
 //
-// Split out of MTLDraw.cpp so the prepare phase and the encoder share no
-// translation unit: the guest reads here run before a pass opens, and the
-// code that opens one cannot silently grow another read.
-
-// The draw path of the Metal 4 backend: the per-draw encode loop (end_draw) and
-// the geometry expansion (emit_geometry), with the diagnostic machinery they
-// carry.  Split out of MTLGSRender.cpp: the renderer shell there owns the
-// device, the frame lifecycle and the context callbacks, and the draw path is
-// the one place that touches the guest command stream, so the two halves are
-// separate translation units.
+// Separate from the encode half so the prepare phase and the encoder share
+// no translation unit: the guest reads here run before a pass opens, and the
+// code that opens one cannot silently grow another read.  The renderer shell
+// owns the device, the frame lifecycle and the context callbacks; the draw
+// path is the one place that touches the guest command stream.
 //
-// The window-scoped diagnostic state the frame lifecycle also resets lives in
-// MTLWindowDiagnostics.h; the budgets this file fills are cleared from there.
+// The window-scoped diagnostic state the frame lifecycle also resets is shared
+// with the present side; the budgets this file fills are cleared from there.
 
-// metal-cpp must be reached before GSRender.h: gcm_enums.h:1183 has
+// metal-cpp is reached before the renderer header here: that header pulls in
 // `using namespace gcm`, which makes Objective-C's `Method` ambiguous in a TU
 // that reaches metal-cpp afterwards.
 #include "MTLDevice.h"
@@ -92,9 +87,10 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include "Utilities/Thread.h"
 
 // The two media-capture triggers are owned by the Qt side and the shared report
-// path (RSXThread.cpp:43, VKPresent.cpp:16).
+// path.
 extern atomic_t<bool> g_user_asked_for_screenshot;
 extern atomic_t<recording_mode> g_recording_mode;
 
@@ -108,7 +104,7 @@ namespace mtl
 	{
 
 
-		// The PSO key of one draw (HLD-05 §3.5).  Every field is a latch the encoder
+		// The PSO key of one draw.  Every field is a latch the encoder
 		// state does not carry, so the key holds exactly the pipeline's inputs.
 		pipeline_properties capture_pipeline_properties(const rsx::context& ctx, const surface_state& surface, const RSXVertexProgram& vertex)
 		{
@@ -137,7 +133,7 @@ namespace mtl
 
 			// The class names the draw's primitive family, which the encoder's draw
 			// call restates.  A vertex program whose output mask declares the
-			// point-size output writes [[point_size]] (MTLVertexProgram.cpp:408), and
+			// point-size output writes [[point_size]], and
 			// the Metal compiler accepts that output with the point or the unspecified
 			// class only: "Vertex shader writes point size but inputPrimitiveTopology
 			// is MTLPrimitiveTopologyClassTriangle" (measured on the target device).
@@ -156,7 +152,7 @@ namespace mtl
 			// The RSX culls triangles only and Metal has no cull-both mode, so a
 			// triangle-class cull-both draw drops the rasteriser while a point or
 			// line draw keeps it (VK_CULL_MODE_FRONT_AND_BACK spares them too;
-			// VKGSRender.cpp:212-218).  The draw's family decides this, not the class
+			// -218).  The draw's family decides this, not the class
 			// the point-size rule above may have put in the key.
 			properties.raster_enabled = !(culls_both_faces(raster) && draw_class == MTL::PrimitiveTopologyClassTriangle);
 
@@ -165,26 +161,40 @@ namespace mtl
 				properties.write_mask[index] = capture_color_write_mask(ctx.draw_state.blend.color_mask[index]);
 			}
 
+			// A depth-only pass binds a transient dummy colour target so the
+			// fragment stage's sample-mask write takes effect, and the
+			// pipeline must declare that same attachment: one attachment in
+			// the dummy format (the eight-bit guest format maps to it), with
+			// no colour writes and no blending.  Without the declaration the
+			// pass and the pipeline disagree on attachment zero.
+			if (properties.attachment_count == 0 && surface.zeta.address != 0)
+			{
+				properties.attachment_count = 1;
+				properties.color_format = rsx::surface_color_format::b8;
+				properties.write_mask[0] = MTL::ColorWriteMaskNone;
+				properties.blend.enable_mask &= ~1u;
+			}
+
 			return properties;
 		}
 	}
 
 
-	// A-2: the pre-pass.  Every guest range the clause's encode will read is
+	// The pre-pass.  Every guest range the clause's encode will read is
 	// resolved here, before this draw opens its own pass.  A previous draw's
 	// encoder may still be open; a flush here ends it, and the encoder-mismatch
 	// check in end_draw then opens a fresh pass.  That is the intended cost of a
 	// real flush, not a miss.
 	//
-	// The encode stages each subdraw inside the open pass (A-2 step 2), so the
+	// The encode stages each subdraw inside the open pass, so the
 	// index array, the vertex stream, the transform-constant source and the
 	// fragment ucode are read with an encoder open.  A read that hits a page the
 	// texture cache protects flushes the section behind it, and the flush ends
-	// the encoder (texture_cache.h:795 -> copy_texture -> open_compute).  The
+	// the encoder.  The
 	// draw would then encode into an ended encoder.  Resolving the same ranges
 	// first makes the encode's reads fault-free (`pass_restarts == 0`).
 	//
-	// The ranges are computed with the same walk the encode uses.  A-7: the
+	// The ranges are computed with the same walk the encode uses. The
 	// index array is staged into the ring and cached here, so the encode does
 	// not read or convert the guest indices a second time.
 	//
@@ -239,7 +249,7 @@ namespace mtl
 
 		m_profiler.start();
 
-		// PF-17: the staging of this clause runs here, before the draw opens its
+		// The staging of this clause runs here, before the draw opens its
 		// pass, so the ring fills cannot force a tile store and reload in the
 		// middle of a render pass.  The encode replays what this walk staged.
 		m_prepared_staging.clear();
@@ -265,7 +275,7 @@ namespace mtl
 
 			// A masked guest address can name a span that wraps the 32-bit window.
 			// Clamp to the bytes that remain.
-			// L-23: the guest window ends at 4 GiB, not at 0xFFFFFFFF, so the last
+			// The guest window ends at 4 GiB, not at 0xFFFFFFFF, so the last
 			// byte at 0xFFFFFFFF was excluded.
 			const u64 length = std::min<u64>(size, 0x1'0000'0000ull - address);
 
@@ -280,7 +290,7 @@ namespace mtl
 		};
 
 		// The fragment ucode is a host pointer into the guest image, and the
-		// encode's constant fill reads it (ProgramStateCache.cpp:700).  The vertex
+		// encode's constant fill reads it.  The vertex
 		// program's `data` is a host-side copy the core already made, so only the
 		// fragment image is still a guest read here.
 		pre_invalidate(m_ctx->program.fragment_program.get_data(), m_ctx->program.fragment_program.ucode_length);
@@ -313,7 +323,7 @@ namespace mtl
 			});
 		}
 
-		// PF-17: the fragment literal block is the same block for every subdraw of
+		// The fragment literal block is the same block for every subdraw of
 		// the clause, and it is a CPU fill into the frame ring.  Staging it here
 		// keeps the fill out of the open pass; the encode only reads the offset.
 		{
@@ -324,7 +334,7 @@ namespace mtl
 			m_prepared_fragment.count = count;
 		}
 
-		// The vertex state of this subdraw (GLDraw.cpp:730-760).  The encode runs
+		// The vertex state of this subdraw.  The encode runs
 		// the same update from the same registers.
 		const auto update_layout = [&](rsx::flags32_t vertex_state)
 		{
@@ -350,7 +360,7 @@ namespace mtl
 			}
 		};
 
-		// A-7: stage this subdraw's index array once, here, and cache the result
+		// Stage this subdraw's index array once, here, and cache the result
 		// for the encode.  The guest indices are read and converted a single time
 		// per draw; the encode replays the ring offset instead of converting them
 		// again.  The bounds the visitor computes are still needed before the pass
@@ -387,7 +397,7 @@ namespace mtl
 			input.ring_dropped = index_ring_dropped;
 			frame.prepared_inputs.push_back(input);
 
-			// PF-17: this subdraw's vertex ring fill (and the transform-constant
+			// This subdraw's vertex ring fill (and the transform-constant
 			// block it depends on) runs now, with no encoder open.  A subdraw with
 			// no vertices still pushes an empty entry so the encode's index stays
 			// aligned.
@@ -400,7 +410,7 @@ namespace mtl
 
 			// The vertex upload.  A converted strip already baked the base into
 			// every index, so its minimum is the guest vertex the upload starts at;
-			// adding the base again would move the window off the data (R3-17).
+			// adding the base again would move the window off the data.
 			u32 vertex_base = input.min_index;
 			const u32 vertex_count = (input.max_index - input.min_index) + 1;
 
@@ -464,7 +474,7 @@ namespace mtl
 
 		// A hardware-instanced draw encodes only subdraw 0, and a single-subdraw
 		// clause has no later registers to walk, so the live state is resolved
-		// directly and left untouched (R3-14).
+		// directly and left untouched.
 		if (!first_subdraw_only && draw_call.pass_count() > 1)
 		{
 			// Save the registers the dependency walk mutates.  `latch` is scratch:
@@ -539,12 +549,12 @@ namespace mtl
 			resolve_subdraw(0u);
 		}
 
-		// A-7: a ring growth starts a fresh buffer and leaves every earlier
+		// A ring growth starts a fresh buffer and leaves every earlier
 		// offset naming the retired one.  The encode cannot replay a mixture of
 		// generations, so the whole cache is discarded and re-staged there.
 		const bool generation_held = frame.constants.index_ring().generation() == index_generation;
 
-		// PF-14: the GPU pre-pass that fills the ring runs while no render pass is
+		// The GPU pre-pass that fills the ring runs while no render pass is
 		// open.  A conversion that cannot be encoded discards the cache, so the
 		// encode re-stages the same draws on the CPU instead of binding stale ring
 		// bytes.
@@ -574,7 +584,7 @@ namespace mtl
 			return false;
 		}
 
-		// ST-1: if begin_frame failed to recycle the slot (a lost device or a
+		// If begin_frame failed to recycle the slot (a lost device or a
 		// present fence that never settled) the frame was never opened, and a
 		// draw must not encode into command buffers that were not reset.
 		if (!m_frame_open)
@@ -585,29 +595,28 @@ namespace mtl
 		frame_resources& frame = *m_frame_resources;
 		auto& draw_call = m_ctx->register_state->current_draw_clause;
 
-		// C-2: a draw that can write depth invalidates the depth-input mirror.
+		// A draw that can write depth invalidates the depth-input mirror.
 		// The shared write serial only bumps once per framebuffer bind, so it
 		// cannot serve as a depth generation.  Bump per depth-writing draw.
 		if (m_ctx->draw_state.depth_stencil.depth_write_enabled)
 		{
 			if (mtl::surface* depth = frame.attachments.depth())
 			{
-				depth->note_depth_write();
+				depth->note_depth_write(frame.recorder.pass_serial());
 			}
 		}
 
 		// end_draw owns the draw clause's state machine for this frame: every
-		// range-relative query below (the F6 pre-invalidation, the probe
+		// range-relative query below (the pre-invalidation, the probe
 		// diagnostics and emit_geometry) needs the clause begun first.  begin()
 		// only resets the iterators; next()/end() still walk the ranges as before.
 		draw_call.begin();
 
-		// N14/R3-19: the core's bind_framebuffer fast path returns before calling
+		// The core's bind_framebuffer fast path returns before calling
 		// on_framebuffer_bound when the context and the config are unchanged, so a
 		// blit into a bound target can leave `require_unresolve` set without the
 		// bind hook observing it.  Test the flag at draw begin, before any pass
-		// opens, exactly as VKDraw.cpp:1333-1342 does.  On the common path the
-		// barrier is a flag test.
+		// opens.  On the common path the barrier is a flag test.
 		if (frame.attachments.valid())
 		{
 			for (u32 index = 0; index < frame.attachments.color_count(); ++index)
@@ -632,8 +641,8 @@ namespace mtl
 			frame.encoder = nullptr;
 		}
 
-		// A-2: the pre-pass below resolves every guest range the encode reads, so
-		// nothing in this function needs the F6 index/ucode invalidation any more.
+		// The pre-pass below resolves every guest range the encode reads, so
+		// nothing in this function needs the index/ucode pre-invalidation any more.
 		// It runs before any pass this draw owns opens, and the texture cache
 		// flushes a CPU-written section while the boundary is still clean.
 
@@ -660,12 +669,12 @@ namespace mtl
 		// The shader mode chooses how a first-use miss is covered.  The interpreter
 		// renders the clause through the shared body while the real pipeline links;
 		// `interpreter_only` never builds a real program at all
-		// (LLD-shader-interpreter.md §10).
+		//
 		const shader_mode shadermode = g_cfg.video.shadermode.get();
-		// A-1: the shared Shader Mode is the only switch.  `async_with_interpreter`
+		// The shared Shader Mode is the only switch.  `async_with_interpreter`
 		// always covers its first-use miss with the interpreter; the Metal-only
 		// "Interpreter Mode" setting that used to gate this duplicated it and is
-		// gone (METAL4-BACKEND-REVIEW-FINAL.md §7.3).
+		// gone.
 		const bool interpreter_enabled =
 			shadermode == shader_mode::interpreter_only ||
 			shadermode == shader_mode::async_with_interpreter;
@@ -682,7 +691,7 @@ namespace mtl
 
 		// The real pipeline is resolved first.  The interpreter is a cover for a
 		// real-pipeline miss, so a ready pipeline never pays for a request, a
-		// cache probe, or a link (C17; VKDraw.cpp:572-590).
+		// cache probe, or a link.
 		//
 		// A first-use miss yields once while the registry links.  A real build is
 		// synchronous only for the two non-async modes and the interpreter-only
@@ -690,11 +699,11 @@ namespace mtl
 		// failed).
 		//
 		// The interpreter does not emulate the depth range
-		// (MTLShaderInterpreter.cpp, the rejection set), so a program that needs
+		//, so a program that needs
 		// it has no cover for an async first-use miss: the draw would yield and
 		// drop a frame's worth of geometry.  Vulkan compiles those programs
-		// synchronously for the same reason (VKGSRender.cpp:2045-2047).
-		// P-4: depth-range emulation is no longer a reason to compile on the RSX
+		// synchronously for the same reason.
+		// Depth-range emulation is no longer a reason to compile on the RSX
 		// thread.  The interpreter refuses it, so an async miss skips the draw for
 		// the frame or two the link takes, exactly as plain async does.
 		const bool compile_async = shadermode != shader_mode::recompiler;
@@ -702,20 +711,20 @@ namespace mtl
 		// Metal has no depth-bounds pipeline field before GPU family Apple10, so
 		// the fragment stage emulates the test there; from Apple10 the encoder has
 		// the native setter and the emulation (and its depth mirror) is skipped
-		// (PF-5/K-9).  The sample mask has no native form at all and is always
+		// The sample mask has no native form at all and is always
 		// emulated.  Both cost hidden-surface removal, so the draw's program key
-		// carries a bit for each only when this draw needs it (N4).  The copy is
+		// carries a bit for each only when this draw needs it.  The copy is
 		// the cache key; the shared guest program is left untouched.
 		RSXFragmentProgram fragment_key = m_ctx->program.fragment_program;
 		if (!m_device->f().native_depth_bounds &&
 			m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled && frame.attachments.has_depth())
 		{
-			// M-12: the emulated test reads the *stored* depth from the depth mirror,
+			// The emulated test reads the *stored* depth from the depth mirror,
 			// so the draw needs a depth attachment to mirror.  With none the hardware
 			// test leaves the coverage mask untouched, which is what happens here.
 			fragment_key.ctrl |= RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION;
 
-			// C-7: the mirror repeats the attachment's type and sample count, so a
+			// The mirror repeats the attachment's type and sample count, so a
 			// multisampled depth buffer needs the multisampled declaration and the
 			// per-sample fetch.  The promotion is the one the graph engine already
 			// applies to the emulated depth compare; without it this variant would
@@ -728,7 +737,7 @@ namespace mtl
 		}
 		// The guest bit can be set while the bound surface is still single-sample;
 		// a mask write on a one-sample target has no effect but still forces the
-		// shader variant and costs hidden-surface removal (R3-13).
+		// shader variant and costs hidden-surface removal.
 		if (m_ctx->draw_state.multisample.msaa_enabled &&
 			m_ctx->fb.layout.aa_mode != rsx::surface_antialiasing::center_1_sample &&
 			m_ctx->draw_state.multisample.sample_mask != 0xFFFF)
@@ -737,10 +746,10 @@ namespace mtl
 		}
 
 		// The hint returns the previously compiled fragment program without
-		// comparing keys, and a draw-state group change does not clear it.  The N4
-		// bits are not part of the guest program, so a toggle between draws has to
-		// invalidate it here or the old variant is reused (R3-8).
-		// C-7: the multisampled promotion is added here rather than by the core, so
+		// comparing keys, and a draw-state group change does not clear it.  The
+		// emulation bits are not part of the guest program, so a toggle between
+		// draws has to invalidate it here or the old variant is reused.
+		// The multisampled promotion is added here rather than by the core, so
 		// it is part of what the hint must notice changing between draws.
 		const u32 emulation_bits = fragment_key.ctrl &
 			(RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION | RSX_SHADER_CONTROL_SAMPLE_MASK_EMULATION |
@@ -769,7 +778,7 @@ namespace mtl
 			compiled_fragment = std::get<2>(data);
 
 			// A miss is the compile the user is about to wait on, so the HUD hint is
-			// raised here, exactly as the Vulkan path does it (VKGSRender.cpp:2058-2069).
+			// raised here, exactly as the Vulkan path does it.
 			if (frame.programs.check_cache_missed() && g_cfg.misc.show_shader_compilation_hint &&
 				RSX(m_ctx)->overlay_manager())
 			{
@@ -782,7 +791,7 @@ namespace mtl
 			build_real(compile_async);
 		}
 
-		// N20: what the interpreter said about this request.  `pending` is the only
+		// What the interpreter said about this request.  `pending` is the only
 		// state interpreter-only mode may wait on; a refusal or a failed link is
 		// what the synchronous real build covers.
 		interpreter_status interpreter_state = interpreter_status::refused;
@@ -792,7 +801,7 @@ namespace mtl
 		{
 			// Only a miss reaches the interpreter.  `try_get` queues a first-use
 			// library or link on the compiler and reports `pending` without
-			// waiting, so the RSX thread never stalls here (C17/C26).
+			// waiting, so the RSX thread never stalls here.
 			if (interpreter_enabled &&
 				frame.interpreter.build_request(*m_ctx, m_ctx->program.vertex_program, fragment_key,
 					m_ctx->program.vp_metadata, m_ctx->program.fp_metadata, interpreted_request))
@@ -809,7 +818,7 @@ namespace mtl
 			}
 		}
 
-		// PF-3: the RSX thread never waits for an interpreter link.  A link that is
+		// The RSX thread never waits for an interpreter link.  A link that is
 		// still in flight leaves `interpreted` null, and the miss is covered by the
 		// asynchronous real compile that the cache miss already queued: the draw is
 		// skipped for this frame and drawn once the link publishes.  The 16 ms
@@ -817,20 +826,20 @@ namespace mtl
 		// draw of a heavy frame is a first-use miss.
 		if (interpreter_only && !(program && program->state) && interpreter_state != interpreter_status::ready)
 		{
-			// LLD §10.4: interpreter-only has no real pipeline to fall back to, so it
+			// Interpreter-only has no real pipeline to fall back to, so it
 			// keeps its no-skip guarantee with the one synchronous build the mode
 			// exists to avoid in the other modes.
 			build_real(false);
 		}
 
-		// P-4: a program the interpreter refused must not be compiled on the RSX
+		// A program the interpreter refused must not be compiled on the RSX
 		// thread.  The async job was already queued by the cache miss, so skip
 		// this draw and let end()/begin() publish the link, which is plain
 		// async's contract.  Interpreter-only keeps its no-skip guarantee below.
 		if (!interpreter_only && interpreter_enabled && !interpreted && !(program && program->state))
 		{
 			mtl::stats::get().draws_skipped_compiling.fetch_add(1, std::memory_order_relaxed);
-			std::this_thread::yield();
+			switch_thread();
 			return false;
 		}
 
@@ -849,7 +858,7 @@ namespace mtl
 			// The host miss contract yields once; the link is on Metal's compiler
 			// threads.  Do not drain here: the next end()/begin() publishes.
 			mtl::stats::get().draws_skipped_compiling.fetch_add(1, std::memory_order_relaxed);
-			std::this_thread::yield();
+			switch_thread();
 			return false;
 		}
 
@@ -862,7 +871,7 @@ namespace mtl
 			frame.transform_constants_valid = false;
 		}
 
-		// QW2/P-1: the interpreter and the recompiler read the same ABI blocks,
+		// The interpreter and the recompiler read the same ABI blocks,
 		// but a toggle is the one point where the latch keys are not obviously
 		// comparable, so the next draw refills them.
 		if (frame.interpreter_active != use_interpreter)
@@ -874,7 +883,7 @@ namespace mtl
 		}
 
 		// The fragment constants are relocated against the compiled fragment
-		// program for the same reason (ProgramStateCache.h:141).
+		// program for the same reason.
 		if (frame.interpreter_active != use_interpreter ||
 			(!use_interpreter && frame.compiled_fragment != compiled_fragment))
 		{
@@ -902,7 +911,7 @@ namespace mtl
 			// The instruction blocks of this clause.  A block is 16 header bytes
 			// followed by the guest ucode; the header carries the guest addresses
 			// and the per-clause state the body switches on
-			// (VKShaderInterpreter.cpp:2255-2293).
+			//
 			byte_ring& ring = frame.constants.instruction_ring();
 
 			interpreter_block_key vertex_key;
@@ -914,7 +923,7 @@ namespace mtl
 			vertex_key.param2 = m_ctx->program.vertex_program.output_mask;
 			vertex_key.param3 = m_ctx->register_state->two_side_light_en() ? 1u : 0u;
 
-			// QW6/P-8: the block a program resolves to is stable within a frame,
+			// The block a program resolves to is stable within a frame,
 			// so a repeated draw skips the hashed lookup.  The latch is reset at
 			// begin_frame with the per-frame ring.
 			if (frame.interpreter_vertex_key == vertex_key && frame.interpreter_vertex_address)
@@ -986,7 +995,7 @@ namespace mtl
 			}
 			else
 			{
-				// C-10: the ucode is copied once, and every step after that reads the
+				// The ucode is copied once, and every step after that reads the
 				// copy.  Hashing the live guest image and then copying it read the same
 				// bytes twice, so a guest write between the two staged a block the key
 				// did not describe, and the draw was dropped until the cache
@@ -1058,15 +1067,15 @@ namespace mtl
 		}
 
 
-		// C3: a draw cannot sample an attachment the open encoder is still rendering.
+		// A draw cannot sample an attachment the open encoder is still rendering.
 		// Metal has no feedback primitive and a stage barrier cannot make tile memory
 		// samplable, so the encoder closes first.  The store plus the recorder's
 		// boundary barrier then make the stored image legal input to the fresh pass
-		// (H2).  The same-clause copy (L204) covers the case where the cache already
+		// The same-clause copy covers the case where the cache already
 		// resolved the unit to a temporary: that copy closed the encoder itself.
 		const auto samples_open_pass = [&]() -> bool
 		{
-			// C6: the attachment set the layout describes is the one the draw is
+			// The attachment set the layout describes is the one the draw is
 			// about to bind, even when the cache has not materialised a surface for
 			// it yet.  Test the sampled guest range against those addresses as well,
 			// so a target that appears only at bind time cannot be sampled inside
@@ -1165,9 +1174,9 @@ namespace mtl
 			return false;
 		};
 
-		// A-2: resolve every guest range the encode will read, before the first
+		// Resolve every guest range the encode will read, before the first
 		// encoder opens.  The pre-pass walks the clause's dependencies with no
-		// copies, so the reads inside the pass cannot fault (R3-14).  A
+		// copies, so the reads inside the pass cannot fault.  A
 		// hardware-instanced draw resolves only its first subdraw.
 		prepare_draw_phase(draw_call.is_trivial_instanced_draw && m_config.supports_hw_instanced_rendering);
 
@@ -1175,7 +1184,7 @@ namespace mtl
 		// since the top of this function; the pointer is only valid while the
 		// recorder still owns it.  A copy, upload, readback, framebuffer change or a
 		// re-entered slot closes the encoder behind this pointer, so the recorder is
-		// the authority (C1).  The depth mirror above is one such close: it runs in
+		// the authority.  The depth mirror above is one such close: it runs in
 		// its own encoder.  The pre-pass can fault too, so the check runs after
 		// it.
 		if (frame.encoder &&
@@ -1184,19 +1193,21 @@ namespace mtl
 			frame.encoder = nullptr;
 		}
 
-		// The emulated depth compare and the emulated depth-bounds test (M-12) both
-		// read the depth surface, which this pass also holds as its depth attachment.
-		// A render pass cannot read its own attachment, so the surface is copied to a
-		// mirror in its own encoder first and the shader reads the mirror
-		// (REALISATION.md, "The depth/stencil-as-texture cluster").  The bounds test
-		// compares that stored value, not the fragment's own depth.
+		// The emulated depth compare and the emulated depth-bounds test both
+		// read the depth surface, which this pass also holds as its depth
+		// attachment.  A pass that never stores depth can bind that attachment
+		// as the sampled image; once the pass writes, the stored value moves
+		// under the shader and the surface is copied to a mirror in its own
+		// encoder instead.  The bounds test compares that stored value, not the
+		// fragment's own depth.
 		//
-		// PF-5: the copy runs before this draw's pass opens and is keyed on the
+		// The copy runs before this draw's pass opens and is keyed on the
 		// pass, so a depth-writing draw inside a pass does not split it again.  A
 		// copy on a draw that could have joined the open pass closes that pass and
 		// makes this draw open the next one, which is why the target serial is the
 		// next pass in that case.
 		frame.depth_input = {};
+		frame.depth_input_direct = false;
 		if (((m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE) ||
 			(m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled && !m_device->f().native_depth_bounds)) &&
 			frame.attachments.has_depth())
@@ -1206,28 +1217,47 @@ namespace mtl
 			const bool encoder_owned =
 				frame.encoder && static_cast<MTL4::CommandEncoder*>(frame.encoder) == frame.recorder.current_encoder();
 			const bool candidate_join = encoder_owned && frame.attachments.can_absorb() && !samples_open_pass();
-			const bool will_copy = !depth_surface->depth_mirror_is_current() &&
-				!(depth_surface->depth_mirror_pass() == current_pass && depth_surface->depth_mirror_ready());
-			// A copy closes the current encoder, so the pass that follows is the
-			// next serial; a draw that joins the open pass keeps the current one.
-			const u32 target_pass = (candidate_join && !will_copy) ? current_pass : current_pass + 1;
 
-			const MTL::ResourceID mirror = depth_surface->mirror_depth(frame.recorder, target_pass);
+			// The pass this draw lands in: the open one when it can absorb it,
+			// otherwise the one the draw opens.
+			const u32 target_pass = candidate_join ? current_pass : current_pass + 1;
 
-			// C-8: the read is a `texelFetch`, so no sampler is needed.  Requiring
-			// one could leave slot 50 unbound while the shader still emitted the
-			// fetch, which reads unit 0 or zero.
-			if (mirror._impl)
+			// A pass that has not stored depth keeps the attachment itself as the
+			// sampled image.  Its value stays put for as long as the pass does not
+			// write, so the read needs no copy and costs no pass split.
+			if (!m_ctx->draw_state.depth_stencil.depth_write_enabled &&
+				!depth_surface->depth_written_in_pass(target_pass))
 			{
+				// The read is a `texelFetch`, so no sampler is needed.  Requiring
+				// one could leave slot 50 unbound while the shader still emitted the
+				// fetch, which reads unit 0 or zero.
 				MTL::SamplerState* sampler = frame.samplers.get(stencil_mirror_sampler());
-				frame.depth_input = { mirror, sampler ? sampler->gpuResourceID() : MTL::ResourceID{} };
+				frame.depth_input = { depth_surface->resource_id(), sampler ? sampler->gpuResourceID() : MTL::ResourceID{} };
+				frame.depth_input_direct = true;
 			}
-
-			// The copy ran in its own encoder, so the open pass (if any) is gone.
-			if (frame.encoder &&
-				static_cast<MTL4::CommandEncoder*>(frame.encoder) != frame.recorder.current_encoder())
+			else
 			{
-				frame.encoder = nullptr;
+				const bool will_copy = !depth_surface->depth_mirror_is_current() &&
+					!(depth_surface->depth_mirror_pass() == current_pass && depth_surface->depth_mirror_ready());
+				// A copy closes the current encoder, so the pass that follows is
+				// the next serial; a draw that joins the open pass keeps the
+				// current one.
+				const u32 mirror_pass = (candidate_join && !will_copy) ? current_pass : current_pass + 1;
+
+				const MTL::ResourceID mirror = depth_surface->mirror_depth(frame.recorder, mirror_pass);
+
+				if (mirror._impl)
+				{
+					MTL::SamplerState* sampler = frame.samplers.get(stencil_mirror_sampler());
+					frame.depth_input = { mirror, sampler ? sampler->gpuResourceID() : MTL::ResourceID{} };
+				}
+
+				// The copy ran in its own encoder, so the open pass (if any) is gone.
+				if (frame.encoder &&
+					static_cast<MTL4::CommandEncoder*>(frame.encoder) != frame.recorder.current_encoder())
+				{
+					frame.encoder = nullptr;
+				}
 			}
 		}
 
@@ -1237,7 +1267,7 @@ namespace mtl
 		policy.pass_key_matches = policy.encoder_open && frame.attachments.can_absorb();
 		policy.samples_attachment = policy.encoder_open && samples_open_pass();
 
-		// L-2: the split above only runs for an open encoder, but the contract it
+		// The split above only runs for an open encoder, but the contract it
 		// enforces applies to the pass this draw is about to open as well.  The
 		// shared cache copies a feedback read, so audit builds assert that no
 		// referenced unit is one of the draw's own attachments.
@@ -1267,13 +1297,13 @@ namespace mtl
 			{
 
 				// Returning false runs the NOP draw and the shared bookkeeping
-				// (VKDraw.cpp:1283-1288).
+				//
 				return false;
 			}
 
 			frame.encoder = encoder;
 
-			// QW4/P-3/P-4: a new encoder starts from the default state and a null
+			// A new encoder starts from the default state and a null
 			// argument table, so the latches must not claim otherwise even if the
 			// driver reuses the previous encoder's address.
 			frame.state_encoder = nullptr;
@@ -1286,21 +1316,22 @@ namespace mtl
 			// only writes are attachment writes, ordered by the hardware's defined
 			// raster order, and a sampled attachment is copied before the pass opens.
 			// So the notes are recorded once per pass, and the recorder's boundary
-			// barrier orders the few pass transitions (C2/C6).
+			// barrier orders the few pass transitions.
 			record_pass_hazards(true);
 		}
 
 
 		// The mirror copy ran in the encoder that open_pass closed, so the pass reads
-		// the mirror across a queue-scope edge.
-		if (frame.depth_input.texture._impl)
+		// the mirror across a queue-scope edge.  An attachment read has no copy in
+		// front of it and needs no such edge.
+		if (frame.depth_input.texture._impl && !frame.depth_input_direct)
 		{
 			emit_queue_barrier(encoder, barrier_spec{ MTL::StageBlit, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
 		}
 
 		MTL::RenderPipelineState* const pipeline = use_interpreter ? interpreted->state : program->state;
 
-		// QW4/P-3: a draw that joins the open pass re-applies only the state the
+		// A draw that joins the open pass re-applies only the state the
 		// previous draw did not already leave on this encoder.
 		const bool fresh_encoder = (encoder != frame.state_encoder);
 
@@ -1309,7 +1340,7 @@ namespace mtl
 			encoder->setRenderPipelineState(pipeline);
 			frame.last_pipeline = pipeline;
 
-			// C-27: an MTL4 encoder holds no reference to the pipeline it is set
+			// An MTL4 encoder holds no reference to the pipeline it is set
 			// to, and the cache that owns this state may evict or replace it while
 			// this frame's command buffers are still recorded.  The slot retains it
 			// until its last commit completes.
@@ -1342,7 +1373,7 @@ namespace mtl
 		frame.last_scissor = scissor;
 
 
-		// A-2: the subdraw loop stages and encodes each subdraw inside this pass.
+		// The subdraw loop stages and encodes each subdraw inside this pass.
 		// Every guest range it reads was resolved by the pre-pass above, so the
 		// encoder cannot be ended from under it.  A defensive check in
 		// emit_geometry drops a subdraw if one ever is.
@@ -1350,7 +1381,7 @@ namespace mtl
 
 		// The indexed-constant tables of a hardware-instanced draw.  The shared
 		// helper replays the clause, so it runs before the subdraw loop
-		// (RSXDrawCommands.cpp:743-751).
+		//
 		frame.draw_dropped = false;
 
 		if (m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS)
@@ -1380,7 +1411,7 @@ namespace mtl
 				std::copy_n(&state.transform_constants[0][0], saved_constants.size(), saved_constants.begin());
 			}
 
-			// N29: the shared filler writes through whatever the callback returns,
+			// The shared filler writes through whatever the callback returns,
 			// so a failed allocation must still hand it `size` writable bytes.
 			// The write goes to a scratch block and the draw is dropped below.
 			thread_local std::vector<std::byte> lookup_scratch;
@@ -1419,9 +1450,9 @@ namespace mtl
 			});
 
 			// A null program asks for a full re-upload, which is always correct
-			// (RSXDrawCommands.cpp:752-754).  The compiled program supplies the
+			// The compiled program supplies the
 			// relocation table, so the instance tables stride like the shader
-			// (RSXDrawCommands.cpp:755-756; VKGSRender.cpp:2167-2168).
+			//
 			RSX(m_ctx)->GRAPH_frontend().fill_constants_instancing_buffer(lookup, constants, frame.compiled_vertex);
 
 			state.decode(NV4097_SET_VERTEX_DATA_BASE_INDEX, saved_base_index);
@@ -1454,14 +1485,14 @@ namespace mtl
 		}
 
 
-		// A-2: one loop.  emit_geometry runs this subdraw's pipeline dependencies,
+		// One loop.  emit_geometry runs this subdraw's pipeline dependencies,
 		// stages its index array and vertex stream, binds and draws, all inside
 		// the pass.  A clause with no vertex inputs consumes its remaining
 		// dependencies itself and drops the subdraws.
 		//
-		// A-2 step 3: the counter is process-wide, so the audit compares against
-		// the value this draw started with.  A reset would hide the history the
-		// overlay reports.
+		// The counter is process-wide, so the audit compares against the value
+		// this draw started with.  A reset would hide the history the overlay
+		// reports.
 		const u64 restarts_before = mtl::stats::get().pass_restarts.load(std::memory_order_relaxed);
 
 		u32 sub_index = 0;
@@ -1485,7 +1516,7 @@ namespace mtl
 		// The post-draw instruments (tape, pixel probes, the first-draw dumps) read
 		// the attachment after the draw, so they need the pass closed.  They are the
 		// only post-draw reason to end a pass: every other draw leaves the encoder
-		// open for the next one, which is where the pass count collapses (C1).
+		// open for the next one, which is where the pass count collapses.
 		constexpr bool close_for_diagnostics = false;
 
 		if (close_for_diagnostics)
@@ -1498,7 +1529,7 @@ namespace mtl
 		// The draw wrote the attachments, so the surfaces now hold the newest pixels
 		// for their guest ranges.  A later sample resolves to them only if the store
 		// says so: its write tag is what wins the tie against a cached copy
-		// (texture_cache.h:2680, VKDraw.cpp:1424).
+		//
 		frame.cache.on_write(m_ctx->fb.layout.color_write_enabled, m_ctx->fb.layout.zeta_write_enabled);
 
 		return true;

@@ -53,11 +53,77 @@ TEST(MTLInterpreter, FragmentLoopIsBounded)
 	EXPECT_NE(glsl.find("++instruction_guard > MTL_INTERPRETER_MAX_STEPS"), std::string::npos);
 	EXPECT_NE(glsl.find("instruction_aborted = true;"), std::string::npos);
 	EXPECT_NE(glsl.find("if (instruction_aborted)"), std::string::npos);
+
+	// The address check must come after every rewrite of ip (the flow-control
+	// jumps) and before the fetch, or a jump to an out-of-range target reads
+	// fp_instructions unchecked.
+	const usz rewrite = glsl.find("ip = loop_start_addr;");
+	const usz check_pos = glsl.find("if (uint(ip) >= instruction_count");
+	const usz fetch = glsl.find("fp_instructions[ip]");
+	ASSERT_NE(rewrite, std::string::npos);
+	ASSERT_NE(check_pos, std::string::npos);
+	ASSERT_NE(fetch, std::string::npos);
+	EXPECT_LT(rewrite, check_pos);
+	EXPECT_LT(check_pos, fetch);
 	// The literal read is guarded, so a program without a trailing literal cannot
 	// read the next allocation.
 	EXPECT_NE(glsl.find("uint(ip) + 1u < instruction_count"), std::string::npos);
 
 	const std::string msl = compile_to_msl(glsl, false);
+	EXPECT_FALSE(msl.empty());
+}
+
+TEST(MTLInterpreter, StepCapIsMetalOnly)
+{
+	// The step cap is opt-in: only a backend that defines
+	// MTL_INTERPRETER_MAX_STEPS gets it (today only Metal does, because an
+	// unbounded interpreter loop hangs the GPU).  Vulkan and OpenGL compile the
+	// same shared body with their own define sets and must not silently gain
+	// the cap, so the shared body carries no default for the macro and the
+	// guard increment appears only inside the macro definition that expands
+	// to nothing without it.
+	const std::string shared = program_common::interpreter::get_fragment_interpreter();
+
+	EXPECT_EQ(shared.find("#ifndef MTL_INTERPRETER_MAX_STEPS"), std::string::npos);
+	EXPECT_NE(shared.find("#define INTERPRETER_STEP_LIMIT_CHECK"), std::string::npos);
+
+	for (usz pos = shared.find("instruction_guard >"); pos != std::string::npos;
+		pos = shared.find("instruction_guard >", pos + 1))
+	{
+		const usz line_begin = shared.rfind('\n', pos) + 1;
+		const std::string line = shared.substr(line_begin, shared.find('\n', pos) - line_begin);
+		EXPECT_NE(line.find("#define INTERPRETER_STEP_LIMIT_CHECK"), std::string::npos)
+			<< "step-cap text outside the opt-in macro definition: " << line;
+	}
+
+	// Metal sets the cap, so its generated source carries both the define and
+	// the guard arm.
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	const std::string glsl = mtl::interpreter_cache::build_fragment_source(key);
+
+	EXPECT_NE(glsl.find("#define MTL_INTERPRETER_MAX_STEPS 4096u"), std::string::npos);
+	EXPECT_NE(glsl.find("++instruction_guard > MTL_INTERPRETER_MAX_STEPS"), std::string::npos);
+}
+
+TEST(MTLInterpreter, VertexStepCapIsMetalOnly)
+{
+	// The vertex cap is opt-in through its own macro, because the vertex budget
+	// (544 instructions, each reachable eight times) differs from the fragment
+	// one.  Only Metal defines it; the shared body compiles unchanged for
+	// Vulkan and OpenGL.
+	const std::string shared = program_common::interpreter::get_vertex_interpreter();
+	EXPECT_NE(shared.find("#ifdef MTL_INTERPRETER_MAX_VP_STEPS"), std::string::npos);
+	EXPECT_EQ(shared.find("#define MTL_INTERPRETER_MAX_VP_STEPS"), std::string::npos);
+
+	const std::string glsl = mtl::interpreter_cache::build_vertex_source(0);
+	EXPECT_NE(glsl.find("#define MTL_INTERPRETER_MAX_VP_STEPS 4352u"), std::string::npos);
+	EXPECT_NE(glsl.find("vp_steps > MTL_INTERPRETER_MAX_VP_STEPS"), std::string::npos);
+
+	const std::string msl = compile_to_msl(glsl, true);
 	EXPECT_FALSE(msl.empty());
 }
 
@@ -387,6 +453,40 @@ TEST(MTLInterpreter, BlockKeySeparatesEveryHeaderField)
 	{
 		EXPECT_FALSE(base == variant);
 	}
+}
+
+TEST(MTLInterpreter, GeneratorOutputHashPinsTheGeneratorVersion)
+{
+	// The pipeline archive key carries MTL_GENERATOR_VERSION.  If any
+	// generator's output changes without a bump, stale archived shaders are
+	// served silently, so the combined output of the generators is pinned
+	// here: a mismatch means the output changed and the version must move.
+	constexpr u64 kExpectedGeneratorHash = 3304567243098625086ull;
+
+	const auto fnv1a = [](u64 hash, std::string_view text)
+	{
+		for (const char c : text)
+		{
+			hash ^= static_cast<unsigned char>(c);
+			hash *= 1099511628211ull;
+		}
+
+		return hash;
+	};
+
+	mtl::interpreter_fragment_key key;
+	key.options = program_common::interpreter::COMPILER_OPT_ENABLE_TEXTURES;
+	key.output_count = 1;
+	key.mapping = mtl::interpreter_texture_mapping::from_mask(0x0001, 0x1);
+
+	u64 hash = 1469598103934665603ull;
+	hash = fnv1a(hash, mtl::interpreter_cache::build_fragment_source(key));
+	hash = fnv1a(hash, mtl::interpreter_cache::build_vertex_source(0));
+	hash = fnv1a(hash, program_common::interpreter::get_fragment_interpreter());
+	hash = fnv1a(hash, program_common::interpreter::get_vertex_interpreter());
+
+	EXPECT_EQ(hash, kExpectedGeneratorHash)
+		<< "shader output changed: bump MTL_GENERATOR_VERSION and update kExpectedGeneratorHash";
 }
 
 #endif // RSX_ENABLE_METAL4

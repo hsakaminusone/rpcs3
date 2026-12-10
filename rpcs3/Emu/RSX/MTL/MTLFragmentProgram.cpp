@@ -60,7 +60,7 @@ namespace mtl
 
 		// The stencil mirror and the depth input are separate textures rather than
 		// combined image samplers, so they are read with an unfiltered texel fetch
-		// (REVIEW-FINDINGS.md, A9).  The extension also carries textureSize and
+		// The extension also carries textureSize and
 		// textureSamples on a separate texture.
 		if (properties.redirected_sampler_mask ||
 			(m_prog.ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE | RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION)))
@@ -123,7 +123,7 @@ namespace mtl
 					// The mirror is a separate texture, not a combined image sampler: a
 					// combined one takes a sampler index of its own, and MSL caps that
 					// index at 15 while the 16 units already use every one of them
-					// (REVIEW-FINDINGS.md, A9).  It is a 2D depth image.
+					// It is a 2D depth image.
 					if (samplerType != "sampler2D" && samplerType != "sampler2DMS")
 					{
 						rsx_log.error("Metal: unexpected redirected image type '%s'", samplerType);
@@ -140,9 +140,9 @@ namespace mtl
 
 		if (m_prog.ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE | RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION))
 		{
-			// A separate texture, for the same reason as the mirror (REVIEW-FINDINGS.md
-			// A9): the shared ROP epilogue and the depth-bounds test (M-12) both read
-			// it with texelFetch, so it carries no sampler.
+			// A separate texture, for the same reason as the mirror: the shared
+			// ROP epilogue and the depth-bounds test both read it with texelFetch,
+			// so it carries no sampler.
 			const auto frag_depth_type = (m_prog.ctrl & RSX_SHADER_CONTROL_ROP_MULTISAMPLED)
 				? "texture2DMS"
 				: "texture2D";
@@ -153,9 +153,9 @@ namespace mtl
 		if (m_prog.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_LOGIC_OP))
 		{
 			// The post-pass turns each subpass input into a [[color(i)]] fetch
-			// (HLD-05 §2.4, §3.2), so the Vulkan binding is an intermediate.  The
+			// so the Vulkan binding is an intermediate.  The
 			// programmable-blend path reads the destination it blends with; the
-			// logic-op path reads every output (REVIEW-FINDINGS.md C1).
+			// logic-op path reads every output.
 			const std::string_view att_type = (m_prog.ctrl & RSX_SHADER_CONTROL_ROP_MULTISAMPLED)
 				? "subpassInputMS"sv
 				: "subpassInput"sv;
@@ -210,10 +210,10 @@ namespace mtl
 
 		if (m_prog.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_LOGIC_OP))
 		{
-			// MSL has no push constants; MTLShader.cpp maps this block onto the
-			// substituted slot fragment_blend_slot (HLD-05 §3.3, §3.2 †).  The op
+			// MSL has no push constants; the translation stage maps this block
+			// onto the substituted slot fragment_blend_slot.  The op
 			// travels here so a change of op does not recompile the shader
-			// (REVIEW-FINDINGS.md C1).
+			//
 			OS <<
 				"layout(push_constant) uniform push_constants_block\n"
 				"{\n"
@@ -289,7 +289,7 @@ namespace mtl
 		m_shader_props.emulate_shadow_compare = device_props.emulate_depth_compare || device_props.emulated_depth_storage;
 
 		// Apple silicon executes a discarded fragment's stores, so the discard is
-		// deferred to the end of main (HLD-05 F1).
+		// deferred to the end of main.
 		m_shader_props.disable_early_discard = true;
 		m_shader_props.supports_native_fp16 = device_props.has_native_half_support;
 
@@ -342,10 +342,10 @@ namespace mtl
 
 		// The shared snippets read the stencil mirror with texture() on a combined
 		// image sampler, which MSL cannot express without spending a sampler index the
-		// 16 units already use (REVIEW-FINDINGS.md, A9).  The mirror is a separate
+		// 16 units already use.  The mirror is a separate
 		// texture, so the two macros that read it are re-defined here.  Its state is
 		// clamp-to-border with an opaque black border, nearest, no mip
-		// (MTLSamplerState.cpp:187-196), so a coordinate outside the texture reads zero
+		// so a coordinate outside the texture reads zero
 		// and one inside reads the nearest texel.
 		if (m_shader_props.require_depth_conversion)
 		{
@@ -528,7 +528,7 @@ namespace mtl
 		if (m_prog.ctrl & RSX_SHADER_CONTROL_DISABLE_EARLY_Z)
 		{
 			// A pseudo-barrier sequence disables early-Z; depth export has stronger
-			// semantics than discard (VKFragmentProgram.cpp:578-585).
+			// semantics than discard.
 			OS <<
 				"	// Insert pseudo-barrier sequence to disable early-Z\n"
 				"	gl_FragDepth = gl_FragCoord.z;\n\n";
@@ -552,10 +552,10 @@ namespace mtl
 
 		// Metal has no depth-bounds or sample-mask pipeline state.  The draw
 		// appends the bounds and the guest mask beside the stipple pattern
-		// (MTLConstants.h), and the fragment stage performs the test itself.  A
+		//, and the fragment stage performs the test itself.  A
 		// `discard` or a [[sample_mask]] write disables hidden-surface removal
 		// and early-Z on Apple's TBDR GPUs, so each is emitted only for a draw
-		// whose key says it is needed (N4).  The values stay in the block.
+		// whose key says it is needed.  The values stay in the block.
 		const bool depth_bounds_active =
 			(m_prog.ctrl & RSX_SHADER_CONTROL_DEPTH_BOUNDS_EMULATION) != 0;
 		const bool sample_mask_active =
@@ -570,7 +570,7 @@ namespace mtl
 
 		if (depth_bounds_active)
 		{
-			// M-12: EXT_depth_bounds_test compares the depth value stored at the
+			// EXT_depth_bounds_test compares the depth value stored at the
 			// location given by the fragment (x, y), and it has no dependency on the
 			// fragment window-space depth (EXT_depth_bounds_test overview; the Vulkan
 			// depth bounds test reads z_a from the depth/stencil attachment at the
@@ -622,7 +622,7 @@ namespace mtl
 	{
 		// Apple silicon executes fp16 arithmetic natively, so the low precision
 		// setting can use f16 registers instead of widening every intermediate
-		// (VKFragmentProgram.cpp:76; HLD-05 F6).  Depth compare and depth storage
+		// Depth compare and depth storage
 		// are native, so the two depth emulation paths stay off.
 		device_props.shader_precision = g_cfg.video.shader_precision.get();
 		device_props.has_native_half_support = (g_cfg.video.shader_precision == gpu_preset_level::low);

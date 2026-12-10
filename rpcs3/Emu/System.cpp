@@ -30,6 +30,10 @@
 #include "Emu/Cell/Modules/cellGame.h"
 #include "Emu/Cell/Modules/cellSysutil.h"
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
 #include "Emu/title.h"
 #include "Emu/IdManager.h"
 #include "Emu/RSX/Capture/rsx_replay.h"
@@ -1235,6 +1239,23 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 	// Enable logging
 	rpcs3::utils::configure_logs(true);
+
+#ifdef __APPLE__
+	// The performance/efficiency core split decides where compile and SPU
+	// worker defaults should sit; log it once per boot so a support report
+	// names the machine class without a separate probe.
+	{
+		u32 perf_cores = 0;
+		u32 eff_cores = 0;
+		usz size = sizeof(perf_cores);
+
+		if (sysctlbyname("hw.perflevel0.physicalcpu", &perf_cores, &size, nullptr, 0) == 0 &&
+			sysctlbyname("hw.perflevel1.physicalcpu", &eff_cores, &size, nullptr, 0) == 0)
+		{
+			sys_log.notice("Apple silicon topology: %u performance cores, %u efficiency cores", perf_cores, eff_cores);
+		}
+	}
+#endif
 
 	m_ar.reset();
 

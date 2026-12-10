@@ -40,7 +40,7 @@ namespace rsx
 		FF_16BIT_CHANNELS_BIT,
 
 		// Metal has three sampler border colours, so a guest colour that is not
-		// one of them is returned by the shader, one bit per axis (T11).  Other
+		// one of them is returned by the shader, one bit per axis.  Other
 		// backends take a custom border colour and never set these.
 		BORDER_S,
 		BORDER_T,
@@ -236,7 +236,7 @@ namespace rsx
 		requires std::is_integral_v<T>&& std::is_integral_v<U>
 	u8 renormalize_color8(T input, U base)
 	{
-		// Base will be some POT-1 value
+		// Base will be a power-of-two-minus-one value
 		const int value = static_cast<u8>(input & base);
 		return static_cast<u8>((value * 255) / base);
 	}

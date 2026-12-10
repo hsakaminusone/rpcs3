@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "SPURecompiler.h"
 
 #include "Emu/System.h"
@@ -4884,7 +4885,7 @@ public:
 		if (res > 1500 && g_cfg.core.spu_loop_detection)
 		{
 			_spu->state += cpu_flag::wait;
-			std::this_thread::yield();
+			switch_thread();
 			static_cast<void>(_spu->test_stopped());
 		}
 

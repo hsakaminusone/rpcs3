@@ -478,7 +478,7 @@ namespace rsx
 		atomic_t<u32> m_unreleased_texture_objects = { 0 }; //Number of invalidated objects not yet freed from memory
 		atomic_t<u64> m_texture_memory_in_use = { 0 };
 
-		// PF-8: the frame-end paths compare this to learn whether they destroyed or
+		// The frame-end paths compare this to learn whether they destroyed or
 		// replaced anything a sampler could still be bound to.
 		u64 memory_in_use() const { return m_texture_memory_in_use.load(); }
 
@@ -575,7 +575,7 @@ namespace rsx
 			}
 		}
 
-		// PF-8: return whether anything was destroyed, so the caller can leave the
+		// Return whether anything was destroyed, so the caller can leave the
 		// sampler registers valid when the frame released nothing.
 		bool purge_unreleased_sections()
 		{
@@ -640,7 +640,7 @@ namespace rsx
 			return !textures_to_remove.empty();
 		}
 
-		// PF-8: return whether the trim destroyed or replaced any resources, so a
+		// Return whether the trim destroyed or replaced any resources, so a
 		// flip that changed nothing need not invalidate the sampler registers.
 		bool trim_sections()
 		{
@@ -922,6 +922,10 @@ namespace rsx
 		section_protection_strategy protection_strat = section_protection_strategy::lock;
 		u64 mem_hash = 0;
 
+		// Read once when the section is reset, from the running backend's
+		// configuration, so the hash loop never asks which renderer is active.
+		bool multilane_hash = false;
+
 		bool locked = false;
 		void init_lockable_range(const address_range32& range);
 		u64  fast_hash_internal() const;
@@ -931,7 +935,7 @@ namespace rsx
 		buffered_section() = default;
 		~buffered_section() = default;
 
-		// M-16: `requires_page_aligned_protection` is the backend trait for a host
+		// `requires_page_aligned_protection` is the backend trait for a host
 		// page larger than the guest's 4 KB unit.  Only such a backend has to move
 		// a sub-page section to hash protection.
 		void reset(const address_range32& memory_range, bool requires_page_aligned_protection = false);
@@ -1697,7 +1701,7 @@ namespace rsx
 
 			// copy_texture() completed the synchronization but the confirmed range
 			// did not intersect the read-back rectangle, so there are no bytes to
-			// copy (C12).  Retire the section normally; asserting here killed the
+			// copy.  Retire the section normally; asserting here killed the
 			// RSX thread on the first such empty flush.
 			if (flush_skipped)
 			{

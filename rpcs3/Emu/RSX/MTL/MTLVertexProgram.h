@@ -17,7 +17,7 @@
 
 namespace mtl
 {
-	// The varying-register location table (HLD-05 §3.2).  The vertex and fragment
+	// The varying-register location table.  The vertex and fragment
 	// stages must agree on the location of every varying, so the table is shared
 	// and the fragment unit reuses it.
 	int varying_location(std::string_view name);
@@ -25,14 +25,14 @@ namespace mtl
 	// The texture unit index encoded in an RSX texture variable name ("tex3").
 	int texture_index(std::string_view name);
 
-	// RSX vertex ucode -> Vulkan-rule GLSL 450 (HLD-05 §2.3 route A).  The seam
-	// mtl::decompile_vertex_program (MTLProgramPipeline.cpp) calls this and feeds
+	// RSX vertex ucode -> Vulkan-rule GLSL 450.  The seam
+	// mtl::decompile_vertex_program calls this and feeds
 	// the text to spirv::compile_glsl_to_spv.  The relocation table and the
 	// indexed-constants flag are the shared constant upload's inputs
-	// (GLVertexProgram.cpp:344-345).
+	//
 	std::string decompile_vertex_glsl(const RSXVertexProgram& prog, std::vector<u16>* constant_ids = nullptr, bool* has_indexed_constants = nullptr);
 
-	// The subclass the base-class contract names (VertexProgramDecompiler.h:9-18).
+	// The subclass the base-class contract names.
 	// It emits GLSL text only; the SPIR-V, MSL and library steps stay in
 	// MTLProgramPipeline.
 	struct MTLVertexDecompilerThread : public VertexProgramDecompiler
@@ -42,7 +42,7 @@ namespace mtl
 		void Task();
 
 		// The shader-interpreter source shares the decompiler's declarations but
-		// not its generated main (LLD-shader-interpreter.md §6).  These two seams
+		// not its generated main.  These two seams
 		// emit the same header/constants/inputs and the same legacy helpers the
 		// real program uses, so the interpreter body sees one ABI.
 		void emitInterpreterPrelude(std::stringstream& OS);

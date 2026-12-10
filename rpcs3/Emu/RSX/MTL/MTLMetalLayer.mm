@@ -4,8 +4,8 @@
 // size of the client area.
 //
 // The project builds this file with -Werror, and the AppKit and QuartzCore
-// headers are not ours, so the diagnostics are neutralised locally (the
-// VK/vkutils/metal_layer.mm idiom).
+// headers are not ours, so the diagnostics are neutralised locally (the same
+// idiom this project's Vulkan layer unit uses).
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wold-style-cast"
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -68,7 +68,7 @@ namespace
 
 namespace mtl
 {
-	// L4: the layer's size and visibility are owned by the main thread and
+	// The layer's size and visibility are owned by the main thread and
 	// published to the RSX thread through atomics.  AppKit may only be read on the
 	// main thread, so the RSX thread never calls hiddenOrHasHiddenAncestor, reads
 	// occlusionState or writes drawableSize.  The state is one frame stale at
@@ -77,16 +77,16 @@ namespace mtl
 	{
 		// The layer the record belongs to.  One window is one layer, but recording it
 		// makes a read for a second layer an explicit miss instead of a wrong value
-		// (L4).
+		//
 		std::atomic<void*> layer{nullptr};
-		// M-11(c): width and height are one drawable size, so one atomic carries
+		// Width and height are one drawable size, so one atomic carries
 		// both.  Separate atomics let a reader see the new width with the old
 		// height and acquire a drawable of the wrong extent.
 		std::atomic<u64> size{0};
 		std::atomic<u32> format{0};
 		std::atomic<bool> visible{true};
 		std::atomic<bool> refresh_pending{false};
-		// R3-37: one screen refresh in seconds.  NSScreen is AppKit, so the
+		// One screen refresh in seconds.  NSScreen is AppKit, so the
 		// main-thread refresh publishes it for the RSX thread.
 		std::atomic<f64> interval{1.0 / 60.0};
 	} g_published_layer_state;
@@ -128,7 +128,7 @@ namespace mtl
 			g_published_layer_state.format.store(static_cast<u32>(layer.pixelFormat), std::memory_order_relaxed);
 		}
 
-		// R3-37: the adaptive present paces to this, and only the main thread may
+		// The adaptive present paces to this, and only the main thread may
 		// read NSScreen.
 		f64 interval = 1.0 / 60.0;
 
@@ -147,8 +147,8 @@ namespace mtl
 	}
 
 	// The CAMetalLayer a view presents with.  Qt keeps the layer it gave the window
-	// as the view's content layer, and it wraps that layer in a container layer
-	// (Qt, qnsview_drawing.mm, setLayer), so the layer is not always the view's own.
+	// as the view's content layer, and it wraps that layer in a container layer,
+	// so this backend's layer is not always the view's own.
 	static CAMetalLayer* find_metal_layer(NSView* ns_view)
 	{
 		CALayer* layer = ns_view.layer;
@@ -182,7 +182,7 @@ namespace mtl
 			return nullptr;
 		}
 
-		// N42: every AppKit and CoreAnimation touch happens on the main thread.
+		// Every AppKit and CoreAnimation touch happens on the main thread.
 		// The caller is the RSX thread at init, and it needs the layer back before
 		// it can present, so this one is synchronous.  No main-thread path waits on
 		// the RSX thread at this point, which is what makes that safe; detach is
@@ -207,23 +207,23 @@ namespace mtl
 			}
 
 			// The adopted layer may belong to Qt, but this backend keeps it across the
-			// session, so it takes its own reference (L4).  detach_metal_layer releases it.
+			// session, so it takes its own reference.  detach_metal_layer releases it.
 			[layer retain];
 
 			layer.device = static_cast<id<MTLDevice>>(device);
 			// The drawable is the output pass's render target and is never sampled, so
-			// the framebuffer-only fast path stays available (HLD-04 §4.1).
+			// the framebuffer-only fast path stays available.
 			layer.framebufferOnly = YES;
 			// The guest output is opaque and fills the whole drawable, and an opaque layer
 			// is what the direct-to-display path requires (Apple, presenting metal
 			// drawables); a non-opaque layer is always composited by the window server.
-			// C-30: KosmicKrisp sets this NO to work around a Metal 4 presentation bug,
+			// KosmicKrisp sets this NO to work around a Metal 4 presentation bug,
 			// so the switch exists to A/B that behaviour against the direct path.
 			layer.opaque = YES;
 			layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 			// One drawable per frame slot, so the ring never starves the pool; a vsynced
 			// present; and a bounded acquire, because a nil drawable is a dropped frame
-			// and not a stall on the RSX thread (HLD-06 §2.2).
+			// and not a stall on the RSX thread.
 			layer.maximumDrawableCount = 3;
 			layer.displaySyncEnabled = YES;
 			layer.allowsNextDrawableTimeout = YES;
@@ -245,7 +245,7 @@ namespace mtl
 		}
 		else
 		{
-			// M-11(a): dispatch_sync deadlocks against shutdown.  The main thread
+			// A synchronous dispatch here deadlocks against shutdown.  The main thread
 			// may already be joining the RSX thread when the attach is requested,
 			// and neither side can make progress.  The emulator's blocking call is
 			// stop-aware, so it returns without running the attach when the session
@@ -266,7 +266,7 @@ namespace mtl
 
 		// A CAMetalLayer is main-thread state, so the RSX thread never writes it.
 		// The write is queued and the presenter's published size covers the gap
-		// until the main thread has applied it (L4).
+		// until the main thread has applied it.
 		g_published_layer_state.size.store((static_cast<u64>(width) << 32) | height, std::memory_order_relaxed);
 		g_published_layer_state.layer.store(layer, std::memory_order_release);
 		g_published_layer_state.format.store(format, std::memory_order_relaxed);
@@ -298,7 +298,7 @@ namespace mtl
 		}
 
 		// One refresh in flight at a time.  The RSX thread calls this once per
-		// frame; the main thread reads AppKit and publishes the result (L4).
+		// frame; the main thread reads AppKit and publishes the result.
 		if (g_published_layer_state.refresh_pending.exchange(true, std::memory_order_acq_rel))
 		{
 			return;
@@ -323,7 +323,7 @@ namespace mtl
 			return;
 		}
 
-		// R3-37: CAMetalLayer is main-thread state.  The setting is only re-read
+		// CAMetalLayer is main-thread state.  The setting is only re-read
 		// on an emu flip, so the queued write is applied before the next present
 		// and the RSX thread never touches the layer.
 		if ([NSThread isMainThread])
@@ -342,7 +342,7 @@ namespace mtl
 
 	f64 metal_layer_refresh_interval(void* view)
 	{
-		// R3-37: the main-thread refresh publishes this value; reading NSScreen
+		// The main-thread refresh publishes this value; reading NSScreen
 		// from the RSX thread is not allowed.  Before the first refresh the
 		// default is the same 60 Hz fallback this used to return.
 		(void)view;
@@ -356,7 +356,7 @@ namespace mtl
 			return;
 		}
 
-		// N42: the view and the layer are AppKit/CoreAnimation state, so the writes
+		// The view and the layer are AppKit/CoreAnimation state, so the writes
 		// and releases happen on the main thread.  The block retains the view for
 		// its own lifetime, because shutdown may release it before the block runs.
 		// It is asynchronous: shutdown can run while the main thread is joining the
@@ -367,7 +367,7 @@ namespace mtl
 		const auto detach = ^{
 			// The layer Qt gave the window belongs to Qt, which tears it down with the
 			// window, so only a layer from attach_metal_layer leaves the view here.  The
-			// reference attach took is released in both cases (L4).
+			// reference attach took is released in both cases.
 			if (owned)
 			{
 				if (retained_view)
@@ -433,13 +433,13 @@ namespace mtl
 				CAMetalDisplayLink* link = [[CAMetalDisplayLink alloc] initWithMetalLayer:metal_layer];
 				link.delegate = delegate;
 
-				// A-9: two frames ahead keeps acquisition off the present thread's
+				// Two frames ahead keeps acquisition off the present thread's
 				// critical path without letting a stalled present build a drawable
 				// queue.  The display link replaces the blocking nextDrawable, so
 				// acquisition follows the display's cadence rather than a timeout.
 				link.preferredFrameLatency = 2.0f;
 
-				// PF-8: the display link is a pacing source of its own, and without
+				// The display link is a pacing source of its own, and without
 				// a preferred range it ticks at the panel's maximum (120 Hz on
 				// ProMotion) while the guest produces 60 or 50.  Match the guest's
 				// rate so the two pacing sources agree and the fanless machine is
@@ -501,7 +501,7 @@ namespace mtl
 
 	bool metal_layer_visible(void*)
 	{
-		// L4: the AppKit read happens on the main thread in publish_layer_state().
+		// The AppKit read happens on the main thread in publish_layer_state().
 		// The RSX thread only observes the published value.  The initial value is
 		// visible so the first frame is not dropped before the first refresh lands.
 		return g_published_layer_state.visible.load(std::memory_order_acquire);

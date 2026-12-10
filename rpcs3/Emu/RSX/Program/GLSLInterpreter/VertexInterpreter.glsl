@@ -449,16 +449,28 @@ void main()
 		dest[i] = vec4(0., 0., 0., 1.);
 	}
 
+	// Defined zeros for the temporary file and the return stack: a guest
+	// read of an unwritten element must not meet an uninitialized array.
+	for (int i = 0; i < 32; ++i)
+	{
+		temp[i] = vec4(0.);
+	}
+
 	int callstack[MAX_STACK_DEPTH];
+	for (int i = 0; i < MAX_STACK_DEPTH; ++i)
+	{
+		callstack[i] = 0;
+	}
 	int stack_ptr = 0;
 	int current_instruction = int(entry - base_address);
 
 	d3.end = false;
 
-	// ST-2: the address bound alone does not terminate a guest branch cycle
-	// (BRA/CAL can revisit the same instructions).  4352 is 544 x 8, enough for
-	// the largest program with every branch taken; a vertex that exceeds it is
-	// clipped instead of hanging the GPU.
+	// The address bound alone does not terminate a guest branch cycle (BRA/CAL
+	// can revisit the same instructions).  A backend that defines
+	// MTL_INTERPRETER_MAX_VP_STEPS gets a step cap; a vertex past it is clipped
+	// instead of hanging the GPU.  Vulkan and OpenGL define neither, so their
+	// behaviour is unchanged.
 	uint vp_steps = 0u;
 
 	while (current_instruction >= 0 && current_instruction < 544) // NOTE: CEX can hold upto 544 instructions
@@ -468,11 +480,13 @@ void main()
 			break;
 		}
 
-		if (++vp_steps > 4352u)
+#ifdef MTL_INTERPRETER_MAX_VP_STEPS
+		if (++vp_steps > MTL_INTERPRETER_MAX_VP_STEPS)
 		{
 			gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
 			return;
 		}
+#endif
 
 		instr = vp_instructions[current_instruction];
 		current_instruction++;

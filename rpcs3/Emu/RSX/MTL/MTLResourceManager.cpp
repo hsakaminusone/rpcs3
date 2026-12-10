@@ -11,6 +11,7 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+#include "Utilities/Thread.h"
 
 namespace mtl
 {
@@ -42,11 +43,17 @@ namespace mtl
 		return storage == MTL::StorageModePrivate ? MTL::ResourceStorageModePrivate : MTL::ResourceStorageModeShared;
 	}
 
-	void heap_pool::init(MTL::Device* device, MTL::StorageMode storage, u64 block_size)
+	void heap_pool::init(MTL::Device* raw_device, MTL::StorageMode storage, u64 block_size, const device* owner)
 	{
-		m_device = device;
+		m_device = raw_device;
+		m_owner_device = owner;
 		m_storage = storage;
 		m_block_size = block_size;
+	}
+
+	void heap_pool::set_refusal_callback(std::function<void()> callback)
+	{
+		m_on_refused = std::move(callback);
 	}
 
 	void heap_pool::shutdown()
@@ -65,9 +72,24 @@ namespace mtl
 		m_device = nullptr;
 	}
 
+	u64 heap_pool::live_span_bytes() const
+	{
+		u64 live = 0;
+
+		for (const block& entry : m_blocks)
+		{
+			if (entry.heap)
+			{
+				live += live_span_of(entry.heap->size(), entry.free_spans);
+			}
+		}
+
+		return live;
+	}
+
 	void heap_pool::garbage_collect()
 	{
-		// M-2: release a pooled block that has been completely free for 120 frames.
+		// Release a pooled block that has been completely free for 120 frames.
 		// It is a reservation, not live data, so releasing it is what lets the
 		// device's allocated size fall after a scene change.  The block entry stays
 		// behind so the block indices already handed out keep naming their span,
@@ -105,7 +127,7 @@ namespace mtl
 		}
 
 		// The removal reaches the set before the object goes, so the set never names
-		// a released heap (L7).
+		// a released heap.
 		if (m_residency)
 		{
 			for (MTL::Heap* heap : m_empty_heaps)
@@ -131,6 +153,21 @@ namespace mtl
 
 	MTL::Heap* heap_pool::create_heap(u64 size)
 	{
+		// Refuse past 95% of the recommended working set.  Sub-allocations
+		// inside existing heaps do not grow the committed size and stay allowed;
+		// only growing the committed set hits this cap.
+		if (m_owner_device && !m_owner_device->can_allocate(size))
+		{
+			rsx_log.warning("Metal 4: heap of %llu bytes refused, past 95%% of the working set", size);
+
+			if (m_on_refused)
+			{
+				m_on_refused();
+			}
+
+			return nullptr;
+		}
+
 		MTL::HeapDescriptor* descriptor = MTL::HeapDescriptor::alloc()->init();
 		descriptor->setType(MTL::HeapTypePlacement);
 		descriptor->setStorageMode(m_storage);
@@ -152,13 +189,13 @@ namespace mtl
 
 	MTL::Heap* heap_pool::allocate(u64 size, u64 alignment, u64& offset, u32& block_index)
 	{
-		// A request over half a block gets a dedicated heap (01 §3.2), so it cannot
+		// A request over half a block gets a dedicated heap, so it cannot
 		// fragment the pool.
 		if (size * 2 > m_block_size)
 		{
-			// M-7: an empty dedicated heap of the same size class already completed
+			// An empty dedicated heap of the same size class already completed
 			// its last user, so reuse it before growing the pool again.
-			// M-3: the driver may report a rounded size, so a heap up to twice the
+			// The driver may report a rounded size, so a heap up to twice the
 			// request is as good as an exact match.
 			MTL::Heap* dedicated = nullptr;
 
@@ -187,7 +224,7 @@ namespace mtl
 			offset = 0;
 
 			// A retired dedicated heap leaves its entry behind so the block indices
-			// already handed out stay valid; the entry is reused here (L7).
+			// already handed out stay valid; the entry is reused here.
 			for (usz index = 0; index < m_blocks.size(); ++index)
 			{
 				block& entry = m_blocks[index];
@@ -215,7 +252,7 @@ namespace mtl
 		{
 			block& entry = m_blocks[index];
 
-			// PF-12: a block whose largest free span cannot hold the request cannot
+			// A block whose largest free span cannot hold the request cannot
 			// satisfy it, so the span walk is skipped.
 			if (!entry.heap || entry.largest_free < size + alignment)
 			{
@@ -237,7 +274,7 @@ namespace mtl
 				{
 					span->second = padding;
 
-					// PF-12: a request that ends exactly at the span's end leaves no
+					// A request that ends exactly at the span's end leaves no
 					// tail.  Inserting a zero-length span made every such allocation
 					// add an entry the scan then had to skip.
 					if (remaining > 0)
@@ -259,7 +296,7 @@ namespace mtl
 				block_index = static_cast<u32>(index);
 				entry.empty_since = 0;
 
-				// PF-12: the best span may have shrunk.  Recompute the block's
+				// The best span may have shrunk.  Recompute the block's
 				// maximum so the skip above stays exact.
 				u64 largest = 0;
 				for (const auto& remaining_span : entry.free_spans)
@@ -278,8 +315,8 @@ namespace mtl
 			return nullptr;
 		}
 
-		// Offset zero is aligned, and the request is at most half a block.  M-2:
-		// a pooled entry a previous idle release emptied is reused so the block
+		// Offset zero is aligned, and the request is at most half a block.  A
+		// pooled entry a previous idle release emptied is reused so the block
 		// table does not grow without bound.
 		block* reused = nullptr;
 
@@ -299,7 +336,7 @@ namespace mtl
 		entry.requested_size = 0;
 		entry.empty_since = 0;
 
-		// PF-12: the pooled path only takes requests up to half a block, so the
+		// The pooled path only takes requests up to half a block, so the
 		// tail is never empty; the guard keeps a future change to that rule from
 		// reintroducing a zero-length span.
 		if (m_block_size > size)
@@ -315,7 +352,7 @@ namespace mtl
 	void heap_pool::free(u32 block_index, u64 offset, u64 size)
 	{
 		// The index is the one the allocation recorded.  A block is only dropped at
-		// shutdown, so it still names the same heap (P3).
+		// shutdown, so it still names the same heap.
 		if (static_cast<usz>(block_index) >= m_blocks.size())
 		{
 			return;
@@ -352,7 +389,7 @@ namespace mtl
 			}
 		}
 
-		// PF-12: a freed span can only raise the block's maximum free span.
+		// A freed span can only raise the block's maximum free span.
 		u64 largest = entry.largest_free;
 		for (const auto& candidate : spans)
 		{
@@ -360,7 +397,7 @@ namespace mtl
 		}
 		entry.largest_free = largest;
 
-		// M-2: a pooled block that is now one whole free span has been empty since
+		// A pooled block that is now one whole free span has been empty since
 		// this frame, and is released after the grace period.
 		if (!entry.dedicated)
 		{
@@ -370,8 +407,8 @@ namespace mtl
 		// A dedicated heap holds one span, so a free that returns the whole heap
 		// leaves it empty.  It is retired once the ring reaches a safe point; the
 		// entry stays behind so the block indices already handed out keep naming
-		// their heap (L7).
-		// M-3: compare the span against the request that created the heap.  A
+		// their heap.
+		// Compare the span against the request that created the heap.  A
 		// driver that rounds heap->size() up would otherwise leave the heap live
 		// forever.
 		const u64 expected = entry.requested_size ? entry.requested_size : entry.heap->size();
@@ -482,7 +519,7 @@ namespace mtl
 
 		if (m_persistent)
 		{
-			// The set goes before its allocations are released (HLD-02 I7).
+			// The set goes before its allocations are released.
 			for (MTL4::CommandQueue* queue : m_extra_queues)
 			{
 				queue->removeResidencySet(m_persistent);
@@ -507,13 +544,13 @@ namespace mtl
 			return;
 		}
 
-		// C-11: a removal queued for this pointer would evict the allocation that
+		// A removal queued for this pointer would evict the allocation that
 		// is being re-added, and a GPU write through the new owner would then be
 		// dropped.  The address is live again, so cancel the pending removal.
 		std::erase(m_removals, allocation);
 
 		// The commit is deferred: a run of heap creations is one driver call, and the
-		// flush before the next command buffer commit publishes them all (P6).
+		// flush before the next command buffer commit publishes them all.
 		m_persistent->addAllocation(allocation);
 		m_published.insert(allocation);
 		m_dirty = true;
@@ -528,7 +565,7 @@ namespace mtl
 		}
 
 		// Additions and removals travel in one commit, so a frame that releases a
-		// heap and allocates another costs one driver call (L7).
+		// heap and allocates another costs one driver call.
 		for (MTL::Allocation* allocation : m_removals)
 		{
 			m_persistent->removeAllocation(allocation);
@@ -538,7 +575,7 @@ namespace mtl
 		m_persistent->commit();
 		m_dirty = false;
 
-		// G-13: commit only stages the change; requestResidency is what makes the
+		// Commit only stages the change; requestResidency is what makes the
 		// driver account for it.  KosmicKrisp requests on every submit for this
 		// reason.  A set with no new allocations keeps its existing residency.
 		if (m_request_pending)
@@ -563,7 +600,7 @@ namespace mtl
 		}
 
 		// The set retains what it names, so the owner may be released before the
-		// removal reaches the set at the next flush (L7).
+		// removal reaches the set at the next flush.
 		m_removals.push_back(allocation);
 		m_dirty = true;
 	}
@@ -573,25 +610,41 @@ namespace mtl
 		return m_published.count(allocation) != 0;
 	}
 
-	void resource_manager::init(const device& dev, u32 /*frame_count*/, MTL4::CommandQueue* queue)
+	void resource_manager::init(const device& dev, u32 /*frame_count*/, MTL4::CommandQueue* queue, bool present_profile)
 	{
 		m_device = dev.dev();
+		m_owner_device = &dev;
 		m_guest = dev.window().buffer;
 		m_supports_bc = m_device->supportsBCTextureCompression();
 
 
-		m_shared.init(m_device, MTL::StorageModeShared, shared_block_size);
-		m_private.init(m_device, MTL::StorageModePrivate, private_block_size);
+		// The present side's working set is overlays and flip snapshots, so
+		// its blocks are a sixteenth of the draw path's private reservation;
+		// anything larger than half a block takes a dedicated heap either
+		// way, and idle blocks release after the same grace period.
+		constexpr u64 present_block_size = 8u * 1024u * 1024u;
+		const u32 tier = dev.memory_tier_multiplier();
+		m_shared.init(m_device, MTL::StorageModeShared, present_profile ? present_block_size : shared_block_size * tier, &dev);
+		m_private.init(m_device, MTL::StorageModePrivate, present_profile ? present_block_size : private_block_size * tier, &dev);
 		m_residency.init(m_device, queue ? queue : dev.queue());
 
 		// Every heap the pools create is published to the persistent set, so heap
-		// residency covers each sub-allocation for its whole life (HLD-02 §2.6 I5).
+		// residency covers each sub-allocation for its whole life.
 		m_shared.set_residency(&m_residency);
 		m_private.set_residency(&m_residency);
 
+		const auto note_refused = [this] { m_allocation_refused.store(true, std::memory_order_release); };
+		m_shared.set_refusal_callback(note_refused);
+		m_private.set_refusal_callback(note_refused);
+
 		// The guest window is an application-lifetime resource, and every buffer
-		// binding refers to it (HLD-02 I5).
+		// binding refers to it.
 		m_residency.make_persistent(dev.window().buffer);
+	}
+
+	bool resource_manager::take_allocation_refused()
+	{
+		return m_allocation_refused.exchange(false, std::memory_order_acq_rel);
 	}
 
 	void resource_manager::attach_residency(MTL4::CommandQueue* queue)
@@ -601,7 +654,7 @@ namespace mtl
 
 	void resource_manager::shutdown()
 	{
-		// N24: every release made while a commit was open is stamped with that
+		// Every release made while a commit was open is stamped with that
 		// commit and waits for the timeline, which no longer advances at shutdown.
 		// The recorder drained before this call, so nothing in flight can still
 		// reference these allocations; retire them directly or the heaps are
@@ -617,7 +670,7 @@ namespace mtl
 
 		garbage_collect();
 
-		// The label imports leave the residency set before their memory goes (L136).
+		// The label imports leave the residency set before their memory goes.
 		for (label_page& page : m_label_pages)
 		{
 			m_residency.remove(page.buffer);
@@ -626,7 +679,7 @@ namespace mtl
 
 		m_label_pages.clear();
 
-		// R1-window: the per-block imports leave the set the same way.
+		// Window: the per-block imports leave the set the same way.
 		for (guest_block& block : m_guest_blocks)
 		{
 			m_residency.remove(block.buffer);
@@ -653,7 +706,7 @@ namespace mtl
 
 		// The answer depends only on the length and the storage options, and the
 		// pool asks for the same handful of sizes repeatedly (rings, staging, the
-		// per-frame blocks), so the driver call is memoised (P4).
+		// per-frame blocks), so the driver call is memoised.
 		const auto memo_key = std::pair<u64, u64>(length, static_cast<u64>(options));
 		MTL::SizeAndAlign required{};
 		const auto memo = m_buffer_size_align.find(memo_key);
@@ -694,7 +747,7 @@ namespace mtl
 		track(buffer, pool, block, offset, required.size);
 #ifndef NDEBUG
 		// The invariant is structural, so it belongs to a build that can assert it
-		// rather than to the allocation path (P7).
+		// rather than to the allocation path.
 		check_residency(heap);
 #endif
 
@@ -704,9 +757,9 @@ namespace mtl
 	MTL::Buffer* resource_manager::label_buffer(u32 address, u32& offset)
 	{
 		// A block import made after the last mapping notification already covers a
-		// remapped page, so it is preferred over the per-page cache.  This is the
-		// part of R1-window the label path used to miss: the page cache could hold
-		// an import from before the remap (R1-window).
+		// remapped page, so it is preferred over the per-page cache.  The label
+		// path used to miss this: the page cache could hold an import from
+		// before the remap.
 		process_pending_mappings();
 
 		if (guest_block* block = find_guest_block(address, sizeof(u32)))
@@ -718,11 +771,11 @@ namespace mtl
 		// The host page is the unit of a guest mapping, so it is the unit of the
 		// import.  A page re-mapped after this call would keep the GPU on the old
 		// physical page, which is why the import is made here, after the page exists,
-		// rather than with the application-lifetime window (L136).
+		// rather than with the application-lifetime window.
 		constexpr u32 page_size = 0x10000;
 		const u32 base = address & ~(page_size - 1);
 
-		// G-4: the label address is guest-driven.  A label in the last page, or in
+		// The label address is guest-driven.  A label in the last page, or in
 		// an unmapped page, must fall back to the caller's guest_buffer() path
 		// instead of aborting the release build or importing a page that is not
 		// committed.
@@ -758,7 +811,7 @@ namespace mtl
 	void resource_manager::note_guest_mapping(u32 address, u32 size)
 	{
 		// Runs on the guest's mapping thread.  The import and the residency set are
-		// the RSX thread's, so this only queues the range (R1-window).
+		// the RSX thread's, so this only queues the range.
 		if (!size || address >= guest_address_space)
 		{
 			return;
@@ -797,22 +850,18 @@ namespace mtl
 			pending.swap(m_pending_mappings);
 		}
 
-		// N52: the import granularity is 64 KB, coarser than the 16 KB host page.
+		// The import granularity is 64 KB, coarser than the 16 KB host page.
 		// A single import therefore covers a few host pages and cannot fault on a
 		// range the guest has not committed; the check below still validates it.
 		constexpr u32 guest_import_granularity = 0x10000;
 
 		for (const auto& [address, size] : pending)
 		{
-			const u32 base = address & ~(guest_import_granularity - 1);
-
-			// N31: the guest has a 4 GiB address space, so the end must stay 64-bit
+			// The guest has a 4 GiB address space, so the end must stay 64-bit
 			// until it is known to fit.  Clamping to a u32 first made a top-of-space
 			// mapping wrap and the range was dropped for good.
-			const u64 end64 = std::min<u64>((static_cast<u64>(address) + size + guest_import_granularity - 1) & ~static_cast<u64>(guest_import_granularity - 1),
-				static_cast<u64>(guest_address_space));
-			const u64 end = end64;
-			const u32 length = static_cast<u32>(end64 - base);
+			const auto [base, length] = guest_import_range(address, size, guest_import_granularity, guest_address_space);
+			const u64 end = static_cast<u64>(base) + length;
 
 			if (!length)
 			{
@@ -837,9 +886,9 @@ namespace mtl
 					// Deferred, not immediate: a state object of this frame (a DMA
 					// buffer object, a cached texture) can still name this import, and
 					// the GPU work that reads it may be in flight in another slot.
-					// Releasing here is the use-after-free class L1/L2 removed
-					// (R1-window).
-					// N33: the set entry is removed when the deferred release runs;
+					// Releasing here would be a use-after-free.
+					//
+					// The set entry is removed when the deferred release runs;
 					// removing it here can strip residency from the command buffer
 					// that is being committed right now.
 					defer_release(block.buffer);
@@ -848,7 +897,7 @@ namespace mtl
 			}
 
 			// A cached label page inside the replaced range names the old physical
-			// page too, so it leaves with the block import (R1-window).
+			// page too, so it leaves with the block import.
 			for (auto it = m_label_pages.begin(); it != m_label_pages.end();)
 			{
 				if (static_cast<u64>(it->base) < end && static_cast<u64>(base) < static_cast<u64>(it->base) + 0x10000)
@@ -882,9 +931,9 @@ namespace mtl
 
 			// A guest can map a very large number of small blocks, and every one
 			// would stay resident for the session.  The window still resolves an
-			// evicted range (with the stale-page limitation R1 describes), so the
+			// evicted range (an evicted range can still name a stale page), so the
 			// least recently used import is dropped instead of growing the set
-			// without bound.  L-29: use order, not insertion order, keeps the
+			// without bound. Use order, not insertion order, keeps the
 			// blocks the title reads every frame; the eviction is counted so a
 			// title that needs more than the cap is visible.
 			constexpr usz max_guest_imports = 1024;
@@ -895,7 +944,7 @@ namespace mtl
 					[](const guest_block& a, const guest_block& b) { return a.last_used < b.last_used; });
 
 				// Same lifetime rule as the replacement above: the evicted import
-				// may still be referenced by this frame's state (R1-window).
+				// may still be referenced by this frame's state.
 				defer_release(victim->buffer);
 				m_guest_blocks.erase(victim);
 				rebuild_guest_pages();
@@ -985,7 +1034,7 @@ namespace mtl
 
 	u8 resource_manager::supported_sample_count(u8 count) const
 	{
-		// C-13: a rejected count cannot be folded to another one.  The resolve
+		// A rejected count cannot be folded to another one.  The resolve
 		// mosaic, the native pitch and the guest sample report are laid out from
 		// the guest samples_x/samples_y, so a host count that differs writes the
 		// wrong number of samples into that grid.  The surface renders at 1x and
@@ -1032,7 +1081,7 @@ namespace mtl
 
 	MTL::Texture* resource_manager::new_transient_texture(MTL::TextureDescriptor* descriptor)
 	{
-		// REVIEW VI §7.5: tile memory has no heap span, so the image is created on
+		// Tile memory has no heap span, so the image is created on
 		// the device and never enters a pool.  It has no contents outside the pass
 		// that attaches it, which is why only a render target with DontCare load
 		// and DontCare store may use it.
@@ -1084,7 +1133,7 @@ namespace mtl
 
 	resource_manager::external_fence resource_manager::load_external_fence() const
 	{
-		// C-20: a seqlock read.  The writer increments to an odd value before the
+		// A seqlock read.  The writer increments to an odd value before the
 		// pair changes and to an even one after, so a reader that sees the same
 		// even value on both sides has a consistent tuple.
 		external_fence result;
@@ -1110,7 +1159,7 @@ namespace mtl
 
 			if ((spin & 0x3ffu) == 0x3ffu)
 			{
-				std::this_thread::yield();
+				switch_thread();
 			}
 		}
 	}
@@ -1150,7 +1199,7 @@ namespace mtl
 		}
 
 		// A sub-allocation of an unpublished heap reads zeros in silence: Metal
-		// raises no validation error and no GPU fault (HLD-02 F1).  Report it here,
+		// raises no validation error and no GPU fault.  Report it here,
 		// where the cause is, rather than at the draw that shows the symptom.
 		static bool reported = false;
 		if (!reported)
@@ -1195,35 +1244,23 @@ namespace mtl
 			return;
 		}
 
-		// G-8: only a queued (or running) composition can still read the object
-		// without its value being known.  With no hold outstanding, every present
-		// timeline value that could name it is already published, so the release
-		// takes that fence as its present stamp and is collected as soon as the
-		// RSX timeline reaches its own value.  The old rule waited for the *next*
-		// presentation to finish, so a continuous present kept every snapshot
-		// pinned.
-		if (m_external_holds.load(std::memory_order_acquire) == 0)
+		if (!m_open_commit_value && m_external_holds.load(std::memory_order_acquire) == 0 &&
+			!load_external_fence().value)
 		{
-			const external_fence fence = load_external_fence();
-
-			if (!m_open_commit_value && !fence.value)
-			{
-				// Nothing can name it: no RSX commit is open and no present value
-				// has ever been published.
-				retire(allocation);
-				return;
-			}
-
-			// The present value is the stamp, not the event: collect() reads the
-			// published fence and never keeps a pointer to an event the present
-			// recorder owns (A-3).
-			m_pending_releases.push_back({ m_open_commit_value, allocation, nullptr, fence.value, fence.value != 0 });
+			// Nothing can name it: no RSX commit is open, no composition is
+			// outstanding and no present value has ever been published.
+			retire(allocation);
 			return;
 		}
 
-		// A composition is queued or running and will signal a value that is not
-		// known yet, so the entry keeps the external gate until that value is
-		// published.  This is the only case that needs it.
+		// The present value that will read this object is not known yet: it
+		// belongs to the composition this flip is about to queue, whose hold
+		// is taken before the submit collect below can retire anything.  The
+		// published fence names the *previous* composition, so stamping it
+		// here would free the object under the composition that reads it.
+		// The entry therefore keeps the shared external gate: collection
+		// resumes once no hold is outstanding and the fence the reading
+		// composition settled has been signalled.
 		m_pending_releases.push_back({ m_open_commit_value, allocation, nullptr, 0, true });
 	}
 
@@ -1266,7 +1303,7 @@ namespace mtl
 
 	void resource_manager::collect_releases(u64 signaled_value)
 	{
-		// A-3: the RSX timeline is the primary gate, and the value is remembered
+		// The RSX timeline is the primary gate, and the value is remembered
 		// even when no release is queued, so a surface can be tested against it
 		// without touching the event.
 		m_rsx_signaled = std::max(m_rsx_signaled, signaled_value);
@@ -1276,9 +1313,9 @@ namespace mtl
 			return;
 		}
 
-		// B-5: only a release the present queue samples takes the external gate.
+		// Only a release the present queue samples takes the external gate.
 		// A surface, a ring block or a retired view is owned by the RSX timeline,
-		// so a busy present queue must not hold all of them (M-1).
+		// so a busy present queue must not hold all of them.
 		const bool external_ready = external_fence_ready();
 
 		// The timeline is monotone and one queue orders every commit, so an entry
@@ -1296,19 +1333,11 @@ namespace mtl
 			{
 				present_done = !entry.event || entry.event->signaledValue() >= entry.event_value;
 			}
-			else if (entry.event_value)
-			{
-				// G-8: the release carries the present value current when it was
-				// queued, so it leaves as soon as that composition finished and does
-				// not wait for a later one.  A cleared fence means the present
-				// recorder has drained, so nothing can read the object any more.
-				const external_fence fence = load_external_fence();
-				present_done = !fence.event || fence.event->signaledValue() >= entry.event_value;
-			}
 			else
 			{
-				// A composition was queued when the release was made and its value
-				// was not known yet, so the shared hold is the only correct gate.
+				// The reading composition's value was not known when the
+				// release was made, so the shared hold is the only correct
+				// gate: no hold outstanding and the settled fence signalled.
 				present_done = external_ready;
 			}
 
@@ -1333,7 +1362,7 @@ namespace mtl
 	{
 
 		// A dedicated heap whose only span was freed above is retired here, at a
-		// point where nothing in flight can still reach it (L7).
+		// point where nothing in flight can still reach it.
 		m_shared.set_frame(m_frame_serial);
 		m_private.set_frame(m_frame_serial);
 		m_shared.garbage_collect();
@@ -1351,7 +1380,7 @@ namespace mtl
 
 		// The object is about to be released, so the set must stop naming it;
 		// otherwise a later allocation that reuses its span is covered by a stale
-		// entry (DEVIATIONS-SYNC.md, SY5).
+		// entry.
 		m_residency.remove(allocation);
 		allocation->release();
 	}

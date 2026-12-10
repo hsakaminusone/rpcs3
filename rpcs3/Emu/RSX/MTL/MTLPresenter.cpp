@@ -40,7 +40,7 @@ namespace mtl
 		m_queue = queue;
 		m_view = view;
 
-		// G-14: the drawable set is the second half of the present queue's
+		// The drawable set is the second half of the present queue's
 		// residency (the RSX manager's set is the first).  It must ride the queue
 		// the device presents on, not the RSX queue; the fallback that presents on
 		// the RSX queue is the one case where the two are the same object.
@@ -69,12 +69,12 @@ namespace mtl
 			m_drawables->requestResidency();
 		}
 
-		// L4: the window state is read on the main thread from here on.
+		// The window state is read on the main thread from here on.
 		metal_layer_request_state_refresh(m_view, m_layer);
 
-		// R6/P1: the drawable fetch moves off the RSX thread before the first
+		// The drawable fetch moves off the RSX thread before the first
 		// present, so no flip can wait on the display.  The display link drives
-		// acquisition on the display's cadence (A-9).
+		// acquisition on the display's cadence.
 		m_acquire_stop.store(false, std::memory_order_release);
 		m_acquire_thread = std::thread([this] { acquire_worker(); });
 
@@ -88,7 +88,7 @@ namespace mtl
 			return;
 		}
 
-		// ST-3: the drawable set lives on the queue that presents, so a replacement
+		// The drawable set lives on the queue that presents, so a replacement
 		// queue has to carry it or every drawable becomes a residency miss.
 		if (m_drawables)
 		{
@@ -107,7 +107,7 @@ namespace mtl
 	void presenter::acquire_worker()
 	{
 #ifdef __APPLE__
-		// PF-9: this thread paces acquisition on the display cadence and must wake
+		// This thread paces acquisition on the display cadence and must wake
 		// ahead of the RSX work that waits on a drawable, so it runs interactive
 		// and carries a name a profile can show.
 		pthread_setname_np("Metal Acquire");
@@ -124,7 +124,7 @@ namespace mtl
 
 	void presenter::on_delivered_drawable(MTL::Drawable* drawable)
 	{
-		// PF-16: an unrequested drawable is returned to the pool at once.  Holding
+		// An unrequested drawable is returned to the pool at once.  Holding
 		// the newest idle drawable while one is being composed and one is on screen
 		// leaves only one of three for the next frame, which starves nextDrawable.
 		// The RSX flip asks for one just before it waits.
@@ -214,14 +214,14 @@ namespace mtl
 
 		// A drawable belongs to the display, and the display services the layer only
 		// while it composites the window.  An invisible window would otherwise take
-		// the whole one-second timeout of nextDrawable (CAMetalLayer.h:95-102) on the
+		// the whole one-second timeout of nextDrawable on the
 		// RSX thread for every flip, which GL avoids by not swapping a window that is
-		// not exposed (gl_gs_frame.cpp:151) and VK avoids by letting the surface go
+		// not exposed and VK avoids by letting the surface go
 		// out of date.  The frame is dropped instead, and m_frame->flip still runs, so
 		// the first flip shows the window and the next acquire finds it visible.
 		// Ask the main thread to republish the window state for the next frame.  The
 		// read below is the published value, so this frame's decision uses the
-		// previous publish and no AppKit state is touched here (L4).
+		// previous publish and no AppKit state is touched here.
 		metal_layer_request_state_refresh(m_view, m_layer);
 
 		if (!metal_layer_visible(m_view))
@@ -230,7 +230,7 @@ namespace mtl
 		}
 
 		// The drawable is the client area, so a resize sizes the drawable and the
-		// output path scales the RSX image into it (HLD-06 §2.3).
+		// output path scales the RSX image into it.
 		if (width != m_width || height != m_height)
 		{
 			set_metal_layer_drawable(m_layer, width, height, static_cast<u32>(m_format));
@@ -240,13 +240,13 @@ namespace mtl
 
 		CA::MetalDrawable* drawable = nullptr;
 
-		// PF-16: ask the display link for a drawable only for the wait below.
+		// Ask the display link for a drawable only for the wait below.
 		m_acquire_request.store(true, std::memory_order_release);
 
 		{
 
-			// R6/P1: the display link delivers a drawable on the display's cadence,
-			// so this is a handover, not a wait.  B-7: the bound is one refresh
+			// The display link delivers a drawable on the display's cadence,
+			// so this is a handover, not a wait. The bound is one refresh
 			// interval, not a fixed 2 ms, so a display-link tick that arrives late
 			// still gets its drawable and vsync applies back-pressure instead of
 			// dropping the frame.  The published interval falls back to 60 Hz.
@@ -273,7 +273,7 @@ namespace mtl
 		}
 
 
-		// L4: the main thread applies drawableSize asynchronously, so the first
+		// The main thread applies drawableSize asynchronously, so the first
 		// drawable after a resize can still carry the previous extent.  Presenting it
 		// would scale the frame to the wrong size (and tear the resize); the drawable
 		// returns to the pool unshown and the next frame presents the applied size.
@@ -294,7 +294,7 @@ namespace mtl
 
 			// The recorder waits for the drawable before it encodes and signals it
 			// after the commit, so the present never leaves the submit path
-			// (HLD-03 §4.9).
+			//
 			recorder.set_present_drawable(drawable);
 		}
 
@@ -321,7 +321,7 @@ namespace mtl
 		// Metal has one display-sync state, so only a full sync is a true vsync.
 		// The other two modes present as soon as the drawable is ready, and adaptive
 		// paces the present to one refresh interval, which is the closest available
-		// behaviour to a sync that yields when a frame is late (HLD-06 §2.8).
+		// behaviour to a sync that yields when a frame is late.
 		m_present_interval = (mode == vsync_mode::adaptive) ? metal_layer_refresh_interval(m_view) : 0.0;
 
 		if (m_sync_applied && sync == m_sync_enabled)
@@ -337,7 +337,7 @@ namespace mtl
 	void presenter::present(command_recorder& recorder)
 	{
 
-		// PF-8: apply a vsync change the RSX thread posted, under the lock the
+		// Apply a vsync change the RSX thread posted, under the lock the
 		// present thread already holds.
 		if (m_vsync_update_requested.exchange(false, std::memory_order_acq_rel))
 		{
@@ -359,7 +359,7 @@ namespace mtl
 		{
 
 
-			// PF-8: the display link now carries the guest rate with its
+			// The display link now carries the guest rate with its
 			// preferredFrameRateRange, so it is the one pacing source.  A second
 			// paced present on top of it woke the machine twice per frame; the
 			// drawable presents as soon as it is ready.

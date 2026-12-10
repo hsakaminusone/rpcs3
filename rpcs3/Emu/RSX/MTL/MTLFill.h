@@ -9,7 +9,7 @@
 
 namespace mtl
 {
-	// The built-in full-screen fill (C1).  Metal has no scissored clear, so a clear
+	// The built-in full-screen fill.  Metal has no scissored clear, so a clear
 	// that does not cover its attachment is a full-screen triangle confined by the
 	// scissor.  It is the Metal form of vkCmdClearAttachments, and the same
 	// primitive serves every backend-side full-screen pass.
@@ -36,7 +36,7 @@ namespace mtl
 		void shutdown();
 
 		// Fill the open encoder.  `values` is the address of one fill-value block
-		// (MTLConstants.h fill_values), because Metal 4 has no setBytes.  The caller
+		//, because Metal 4 has no setBytes.  The caller
 		// packs a fresh block per fill: a command buffer does not snapshot buffer
 		// contents.  `color_format` is the pass's colour attachment format, or
 		// MTL::PixelFormatInvalid for a depth-only pass.  `color_mask` is the

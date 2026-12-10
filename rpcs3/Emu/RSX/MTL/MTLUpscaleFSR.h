@@ -57,7 +57,7 @@ namespace mtl::fsr
 	}
 
 	// FSR 1 is an enlargement filter: both axes must grow, or the caller keeps
-	// its own filter (fsr_pass.cpp:304).
+	// its own filter.
 	constexpr bool is_enlargement(u32 input_width, u32 input_height, u32 width, u32 height) noexcept
 	{
 		return input_width < width && input_height < height;
@@ -73,7 +73,7 @@ namespace mtl::fsr
 	}
 
 	// 0 is the sharpest with 2 being the chosen limit; each progressive unit
-	// halves the sharpening intensity (fsr_pass.cpp:193-199).
+	// halves the sharpening intensity.
 	constexpr f32 rcas_attenuation(u32 intensity) noexcept
 	{
 		return 2.0f - (static_cast<f32>(intensity) / 50.0f);

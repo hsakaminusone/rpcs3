@@ -9,7 +9,7 @@
 #include "MTLSurface.h"
 
 // metal-cpp is already reached through the header above, so the RSX headers that
-// pull `using namespace gcm` can follow (gcm_enums.h:1183).
+// pull `using namespace gcm` can follow.
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/Utils/rsx_utils.h"
@@ -19,6 +19,12 @@
 
 namespace mtl
 {
+	// A depth-only pipeline key carries the eight-bit guest format, whose
+	// host mapping is the dummy format above, so the pipeline descriptor
+	// declares the same attachment the pass binds.  The mapping itself is
+	// the format switch's business; the bind-time check in the pass opener
+	// is what catches the two drifting apart.
+
 	bool same_framebuffer(const rsx::framebuffer_layout& a, const rsx::framebuffer_layout& b)
 	{
 		return a.width == b.width
@@ -79,7 +85,7 @@ namespace mtl
 
 		key.scratch_depth = m_use_scratch ? m_scratch_depth : nullptr;
 
-		// C-31: the dummy is part of the descriptor, so a rebuilt dummy is a new
+		// The dummy is part of the descriptor, so a rebuilt dummy is a new
 		// pass even when the guest set is unchanged.
 		key.dummy_color = (m_color_count == 0 && m_depth) ? m_dummy_color : nullptr;
 
@@ -107,8 +113,8 @@ namespace mtl
 	void framebuffer::bind(command_recorder& cmd, surface_cache& cache, const rsx::framebuffer_layout& layout, const rsx::surface_scaling_config_t& scaling)
 	{
 		// The pass extent is the attachment extent, and the store creates the
-		// attachments at the scaled size (MTLSurface.cpp:74-80).  VK builds its
-		// framebuffer at the same scaled size (VKGSRender.cpp:2821).
+		// attachments at the scaled size.  VK builds its
+		// framebuffer at the same scaled size.
 		const auto [scaled_width, scaled_height] = rsx::apply_resolution_scale<true>(scaling, layout.width, layout.height);
 
 		// The bound set is still current, so the store walk is not repeated.  This is
@@ -125,7 +131,7 @@ namespace mtl
 
 		// The store owns the surfaces: it reuses a match, splits an overlap and
 		// allocates when there is none.  It also makes every new attachment ready for
-		// drawing (surface_store.h:1013).
+		// drawing.
 		cache.prepare_render_target(cmd,
 			layout.color_format, layout.depth_format,
 			layout.width, layout.height,
@@ -141,7 +147,7 @@ namespace mtl
 
 		// The RSX renumbers the enabled targets into draw slots 0..n-1, so the guest
 		// holes are removed: a surface_b draw is draw slot 0 and resolves to guest
-		// target 1 (GLRenderTargets.cpp:291-294; VKGSRender.cpp:295,
+		// target 1 (-294;,
 		// `m_draw_buffers`/`get_rtt_indexes`).  The pass descriptor and the PSO index
 		// the same slots, so a hole left at index 0 would bind no attachment there
 		// (and a `surface_b`-only draw left `m_color[0]` null).
@@ -171,7 +177,7 @@ namespace mtl
 			// draws update ZPASS counters), so the set gets a depth-only scratch image
 			// and stays valid: the draw path otherwise opens no pass and NOPs.  The
 			// flag scopes the image to this set; a later colour-only pass must not
-			// inherit it (R3-11).
+			// inherit it.
 			m_use_scratch = true;
 			ensure_scratch_depth(cmd, rsx::get_format_sample_count(layout.aa_mode));
 			m_sample_count = m_scratch_samples;
@@ -182,14 +188,14 @@ namespace mtl
 	{
 		samples = std::max<u8>(samples, 1);
 
-		// §8.4: the backend's own scratch image is private to the pass, so its
+		// The backend's own scratch image is private to the pass, so its
 		// allocation is padded to a whole tile (8 texels each way) and nothing
 		// observes the padding: no guest or cache range names this image, and the
 		// attachment region a pass writes is the viewport, not the texture size.
 		// The padded extent is also the reuse key, so a one-texel change in the
 		// guest's framebuffer does not reallocate it.
 		//
-		// REVIEW VI §7.5: the pass loads and stores nothing, so the image is a
+		// The pass loads and stores nothing, so the image is a
 		// transient that never needs a heap span.  Route it through tile memory and
 		// the pass stops paying for a store it already discards.
 		const u16 alloc_width = utils::align<u16>(std::max<u16>(m_width, 1), 8);
@@ -203,7 +209,7 @@ namespace mtl
 
 		if (m_scratch_depth)
 		{
-			// A command buffer holds no strong reference (HLD-02 I7), so the old
+			// A command buffer holds no strong reference, so the old
 			// image leaves through the frame slot that may still reference it.
 			cmd.resources().defer_release(m_scratch_depth);
 			m_scratch_depth = nullptr;
@@ -211,7 +217,7 @@ namespace mtl
 
 		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
 		// A multisample image must be a multisample texture type: Metal rejects a
-		// TextureType2D descriptor with sampleCount > 1 at creation (T10).
+		// TextureType2D descriptor with sampleCount > 1 at creation.
 		descriptor->setTextureType(samples > 1 ? MTL::TextureType2DMultisample : MTL::TextureType2D);
 		descriptor->setPixelFormat(MTL::PixelFormatDepth32Float);
 		descriptor->setWidth(alloc_width);
@@ -242,7 +248,7 @@ namespace mtl
 	{
 		samples = std::max<u8>(samples, 1);
 
-		// C-31: the same tile-padded extent as the scratch depth image, so a
+		// The same tile-padded extent as the scratch depth image, so a
 		// one-texel guest change does not reallocate it.  Both actions are
 		// DontCare, so the image never needs a heap span.
 		const u16 alloc_width = utils::align<u16>(std::max<u16>(m_width, 1), 8);
@@ -262,9 +268,10 @@ namespace mtl
 
 		MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
 		descriptor->setTextureType(samples > 1 ? MTL::TextureType2DMultisample : MTL::TextureType2D);
-		// Any renderable colour format works; the guest has no colour target in
-		// this pass, so no byte of it is ever read.
-		descriptor->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
+		// The shared dummy format: no byte of it is ever read, but a depth-only
+		// pipeline declares this same format for attachment zero, so the two
+		// sides must not drift apart.
+		descriptor->setPixelFormat(k_dummy_color_format);
 		descriptor->setWidth(alloc_width);
 		descriptor->setHeight(alloc_height);
 		descriptor->setSampleCount(samples);
@@ -297,6 +304,22 @@ namespace mtl
 		}
 
 
+		// The pass writes these surfaces' guest ranges.  Tracked per commit so
+		// a later GPU hang erases only what the dropped commit wrote, instead
+		// of every cached surface.
+		for (u32 i = 0; i < m_color_count; ++i)
+		{
+			if (surface* target = color(i))
+			{
+				cmd.note_surface_write(target->memory_range);
+			}
+		}
+
+		if (m_depth)
+		{
+			cmd.note_surface_write(m_depth->memory_range);
+		}
+
 		MTL4::RenderPassDescriptor* descriptor = MTL4::RenderPassDescriptor::alloc()->init();
 		// The render area may not exceed the smallest attachment, and a pass built
 		// from a layout that never set a clip size would otherwise name a zero
@@ -308,7 +331,7 @@ namespace mtl
 		{
 			// Accumulate, because a query's counter must survive every pass of the
 			// query and the reset form would clear it at each pass start
-			// (MTLZCULL.h).  The default with no counting enabled is disabled.
+			//.  The default with no counting enabled is disabled.
 			descriptor->setVisibilityResultBuffer(m_visibility);
 			descriptor->setVisibilityResultType(MTL::VisibilityResultTypeAccumulate);
 		}
@@ -317,7 +340,7 @@ namespace mtl
 		// MTLLoadActionClear is only legal when it covers every stored channel.
 		// The caller's mask says whether a clear was asked for at all: a partial
 		// clear is a scissored fill and passes 0 here, and a load action would wipe
-		// everything outside that scissor (MTLFramebuffer.h:27-31).
+		// everything outside that scissor.
 		//
 
 		bool clear_color = ((clear_mask & RSX_GCM_CLEAR_COLOR_RGBA_MASK) != 0 &&
@@ -326,17 +349,21 @@ namespace mtl
 		const bool clear_depth = (clear_mask & RSX_GCM_CLEAR_DEPTH_BIT) != 0;
 		const bool clear_stencil = (clear_mask & RSX_GCM_CLEAR_STENCIL_BIT) != 0 && state.clear_stencil_fast;
 
-		// C-31 (KosmicKrisp WA7): a depth/stencil-only pass needs a colour
+		// A depth/stencil-only pass needs a colour
 		// attachment for Metal to honour the fragment stage's [[sample_mask]]
 		// write.  The target is transient and DontCare on both sides; it is not
-		// added to m_color_count, so pipelines and blend state still see the
-		// guest's zero colour targets.
+		// added to m_color_count, and the pipelines drawn into this pass
+		// declare it as a write-nothing attachment in the same format.
 		if (m_color_count == 0 && m_depth)
 		{
 			ensure_dummy_color(cmd, m_sample_count);
 
 			if (m_dummy_color)
 			{
+#ifndef NDEBUG
+				ensure(m_dummy_color->pixelFormat() == k_dummy_color_format,
+					"Metal 4: dummy colour attachment format drifted from the format depth-only pipelines declare");
+#endif
 				MTL::RenderPassColorAttachmentDescriptor* attachment = descriptor->colorAttachments()->object(0);
 				attachment->setTexture(m_dummy_color);
 				attachment->setLoadAction(MTL::LoadActionDontCare);
@@ -351,8 +378,8 @@ namespace mtl
 			attachment->setLoadAction(clear_color ? MTL::LoadActionClear : MTL::LoadActionLoad);
 			// The multisampled image is the pass attachment; its sample mosaic is
 			// filled by the explicit resolve pass, not by a hardware average on
-			// store (T3).
-			// B-4: the recorder chooses the action at the pass close.
+			// store.
+			// The recorder chooses the action at the pass close.
 			attachment->setStoreAction(MTL::StoreActionUnknown);
 
 			if (clear_color)
@@ -395,14 +422,14 @@ namespace mtl
 			// it, so a depth-only pass with both actions DontCare is the whole pass:
 			// Metal still rasterises and still counts the occlusion query (probe D).
 			// The store opens Unknown and the graph compiles it to DontCare, because
-			// the attachment is a transient (REVIEW VI §7.5).
+			// the attachment is a transient.
 			MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
 			depth->setTexture(m_scratch_depth);
 			depth->setLoadAction(MTL::LoadActionDontCare);
 			depth->setStoreAction(MTL::StoreActionUnknown);
 		}
 
-		// A-5: the recorder reads the attachment set back from this descriptor, so
+		// The recorder reads the attachment set back from this descriptor, so
 		// the framebuffer does not build a parallel description that could drift
 		// from what the pass actually does.
 		MTL4::RenderCommandEncoder* encoder = cmd.open_pass(descriptor);
@@ -410,7 +437,7 @@ namespace mtl
 		// The pass is now the one a later draw may share.  Capture its inputs after
 		// the open: the recorder closed the previous encoder inside open_pass, and a
 		// draw that finds this key unchanged can encode into this pass without a
-		// boundary (C1).
+		// boundary.
 		m_pass_key = current_key();
 		m_has_pass_key = encoder != nullptr;
 		return encoder;

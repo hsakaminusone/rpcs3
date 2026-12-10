@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "SPUASMJITRecompiler.h"
 
 #include "Emu/system_config.h"
@@ -1444,7 +1445,7 @@ void spu_recompiler::RDCH(spu_opcode_t op)
 			if (out > 1500)
 			{
 				_spu->state += cpu_flag::wait;
-				std::this_thread::yield();
+				switch_thread();
 
 				if (_spu->test_stopped())
 				{

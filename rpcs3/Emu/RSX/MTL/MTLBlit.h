@@ -21,7 +21,7 @@ namespace mtl
 	// full-screen draw: the source is sampled with a nearest or linear filter and
 	// the destination is the pass's colour attachment.  It is the Metal form of
 	// vkCmdBlitImage, and it follows fill_pass for construction, library creation
-	// and argument-table use (MTLFill.cpp).
+	// and argument-table use.
 	//
 	// The source rectangle reaches the shader as one `blit_values` block, not as
 	// setBytes (Metal 4 has none).  The block holds the normalised origin and the
@@ -43,7 +43,7 @@ namespace mtl
 			MTL::Texture* src, MTL::Texture* dst, const areai& dst_area, bool interpolate,
 			u32 level = 0, u32 slice = 0, u32 depth_plane = 0);
 
-		// N12: a depth read-back at a host size that differs from the guest grid
+		// A depth read-back at a host size that differs from the guest grid
 		// cannot go through the colour pass (a depth image has no colour view).
 		// This is the same full-screen draw with a depth attachment.  Both images
 		// are single-sample 2D and carry the same format; a combined depth/stencil
@@ -54,7 +54,7 @@ namespace mtl
 			MTL::Texture* src, MTL::Texture* dst, MTL::Texture* src_stencil = nullptr);
 
 		// The frame's resource manager, so an in-place blit can allocate the
-		// staging image that breaks the read-write hazard (T5).
+		// staging image that breaks the read-write hazard.
 		resource_manager* resources() const { return m_resources; }
 
 	private:
@@ -93,7 +93,7 @@ namespace mtl
 			}
 		}
 
-		// G-15: release the in-place staging images.  They are persistent for the
+		// Release the in-place staging images.  They are persistent for the
 		// cache's life, so the one owner has to return them before the manager goes.
 		void shutdown();
 
@@ -104,7 +104,7 @@ namespace mtl
 		// byte width of the matched surface, or zero when the endpoint is not one.
 		// `use_null_region` is the shared code's guest-memory route (a main-memory
 		// copy, or a write that overlaps a display buffer): it needs a DMA section,
-		// and this backend has none (MTLBlit.cpp).
+		// and this backend has none.
 		bool supports_transfer(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst,
 			u8 src_surface_bpp, u8 dst_surface_bpp, bool src_is_depth, bool dst_is_depth,
 			bool is_copy_op, bool is_format_convert, bool is_graphics2d,
@@ -122,13 +122,13 @@ namespace mtl
 			areai src_area, areai dst_area, bool interpolate,
 			u32 level = 0, u32 slice = 0, u32 depth_plane = 0) const;
 
-		// N12: scale a single-sample depth image into a depth image of the guest
+		// Scale a single-sample depth image into a depth image of the guest
 		// size, for a read-back above 100% resolution or with host MSAA off.
 		bool scale_depth_image(command_recorder& cmd, MTL::Texture* src, MTL::Texture* dst,
 			MTL::Texture* src_stencil = nullptr) const;
 
 	private:
-		// G-15: the in-place blit's staging image, kept by format and size so a
+		// The in-place blit's staging image, kept by format and size so a
 		// per-flip or per-draw in-place transfer does not add and remove a texture
 		// from the residency set every time.  The image is sampled by a view the
 		// texture handle caches, so the view survives between uses too.

@@ -114,7 +114,7 @@ fragment fill_combined_output fill_fragment_color_depth(constant fill_values& va
 
 		// Two immutable objects: a fill that writes depth and one that does not.  The
 		// depth test always passes, because a clear must not be rejected by the depth
-		// state it is clearing (CONFLICTS.md C2).
+		// state it is clearing.
 		depth_stencil_state write_state;
 		write_state.depth_write = true;
 		m_depth_write = create_depth_stencil_state(m_device, write_state);
@@ -129,7 +129,7 @@ fragment fill_combined_output fill_fragment_color_depth(constant fill_values& va
 
 		// The clear of the first frame must not compile its pipeline inside the
 		// pass.  The display formats and both sample counts are built here, with
-		// the device's archive lookup (O1).
+		// the device's archive lookup.
 		for (const u8 samples : {1u, 4u})
 		{
 			pipeline(MTL::PixelFormatBGRA8Unorm, variant::color, samples, MTL::ColorWriteMaskAll);
@@ -253,7 +253,7 @@ fragment fill_combined_output fill_fragment_color_depth(constant fill_values& va
 		}
 
 		// The values reach the fragment stage through the argument table: Metal 4 has
-		// no setBytes (MTLArgumentBinds.h).
+		// no setBytes.
 		table->setAddress(values, fill_values_slot);
 
 		encoder->setRenderPipelineState(state);
@@ -265,7 +265,7 @@ fragment fill_combined_output fill_fragment_color_depth(constant fill_values& va
 		{
 			// The stencil plane is written by the pass operation, so the test always
 			// passes and the depth test always passes: the Replace op then stores the
-			// reference value for every covered sample (VKGSRender.cpp:1622-1638).
+			// reference value for every covered sample.
 			depth_stencil_state state;
 			state.depth_write = write_depth;
 			state.front = { rsx::comparison_function::always, rsx::stencil_op::keep, rsx::stencil_op::keep,

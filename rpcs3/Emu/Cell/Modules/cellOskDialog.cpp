@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 #include "Emu/emu_callbacks.h"
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -204,7 +205,7 @@ extern bool close_osk_from_ps_button()
 		// wait for check callback
 		while (!done && !Emu.IsStopped())
 		{
-			std::this_thread::yield();
+			switch_thread();
 		}
 
 		if (!close_osk)
@@ -338,7 +339,7 @@ error_code cellOskDialogLoadAsync(u32 container, vm::ptr<CellOskDialogParam> dia
 				// wait for check callback
 				while (!done && !Emu.IsStopped())
 				{
-					std::this_thread::yield();
+					switch_thread();
 				}
 			}
 

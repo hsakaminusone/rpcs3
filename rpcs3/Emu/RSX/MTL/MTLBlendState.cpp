@@ -40,7 +40,7 @@ namespace mtl
 		state.shade_mode = ctx.register_state->shade_mode();
 
 		// SET_DITHER_ENABLE is dropped: Metal has no dither state and the effect
-		// is not guest-observable (LLD-blend §2.7).
+		// is not guest-observable.
 
 		return state;
 	}
@@ -108,7 +108,7 @@ namespace mtl
 		for (u32 index = 0; index < attachment_count; ++index)
 		{
 			// Logic op and blend are mutually exclusive; logic op wins
-			// (LLD-blend §3.6, invariant 2).
+			//
 			const bool enabled = !state.logic_op_enabled && state.blend_enabled(index);
 
 			MTL4::RenderPipelineColorAttachmentDescriptor* attachment = attachments->object(index);

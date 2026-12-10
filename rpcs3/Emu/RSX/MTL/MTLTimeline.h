@@ -27,8 +27,23 @@ namespace mtl
 	{
 		signaled, // the value was reached
 		lost,     // the device was declared lost before it could be
+		stopped,  // the emulator is stopping
 		timeout,  // the caller's bounded deadline expired
 	};
+
+	// Why a recorder waits.  A frame or read-back wait gives up when the
+	// emulator stops, so a guest blocked on the GPU cannot hold the stop.  A
+	// teardown wait runs during the stop and must finish its drain, bounded
+	// only by its own deadline.
+	enum class wait_purpose : u8
+	{
+		frame,
+		teardown,
+	};
+
+	// The stop predicate a wait of this purpose uses.  Empty means the wait
+	// ignores the emulator state.
+	std::function<bool()> stop_predicate_for(wait_purpose purpose);
 
 	struct wait_backend
 	{
@@ -39,11 +54,13 @@ namespace mtl
 		std::function<void(u64 value, u64 timeout_ms)> wait_until;
 		// True once the device cannot make progress.
 		std::function<bool()> lost;
+		// True once the emulator is stopping; the wait gives up.  Optional.
+		std::function<bool()> stopped;
 		// The monotone clock the deadline is measured against.
 		std::function<std::chrono::steady_clock::time_point()> now;
-		// Work the owner wants run between slices (C-21: the RSX thread drains
-		// the commit-feedback mailbox, so a fault that arrives during this wait
-		// is acted on at once and can end it, instead of the driver's thread
+		// Work the owner wants run between slices (the RSX thread drains the
+		// commit-feedback mailbox, so a fault that arrives during this wait is
+		// acted on at once and can end it, instead of the driver's thread
 		// touching recorder state).  Optional.
 		std::function<void()> poll;
 	};
@@ -68,6 +85,11 @@ namespace mtl
 				return wait_status::lost;
 			}
 
+			if (backend.stopped && backend.stopped())
+			{
+				return wait_status::stopped;
+			}
+
 			const auto now = backend.now();
 
 			if (now >= deadline)
@@ -80,6 +102,54 @@ namespace mtl
 		}
 
 		return wait_status::signaled;
+	}
+
+	// Feedback stamped with the epoch of the queue its commit went to is
+	// current only while that epoch is the recorder's.  Feedback from an
+	// older epoch belongs to a queue recovery already replaced and must not
+	// classify as a new fault.
+	inline bool feedback_from_current_epoch(u32 record_epoch, u32 current_epoch)
+	{
+		return record_epoch == current_epoch;
+	}
+
+	// Queue-recovery budget: more than three recoveries inside ten seconds
+	// exhausts it, and the caller declares the device lost instead of
+	// rebuilding queues forever.  A queue wedged that often is ignored by
+	// the driver after two or three hangs, so rebuilding stops helping.
+	class recovery_budget
+	{
+	public:
+		// Record one recovery at `now`.  True when the budget is exhausted:
+		// this was more than the third recovery inside the window.
+		bool note(std::chrono::steady_clock::time_point now)
+		{
+			if (!m_first_set || now - m_first > std::chrono::seconds(10))
+			{
+				m_first = now;
+				m_first_set = true;
+				m_count = 0;
+			}
+
+			return ++m_count > 3;
+		}
+
+		u32 count() const { return m_count; }
+
+	private:
+		std::chrono::steady_clock::time_point m_first{};
+		bool m_first_set = false;
+		u32 m_count = 0;
+	};
+
+	// Whether a hang repeats an earlier one closely enough that its queue
+	// must be treated as ignoring submissions.  A single hang kills one
+	// commit and the queue accepts work again, so it is kept and only the
+	// frame dropped; the driver stops accepting work only after repeated
+	// hangs, so a second hang inside the window rebuilds the queue instead.
+	inline bool hang_is_a_repeat(u64 previous_ns, u64 now_ns, u64 window_ns)
+	{
+		return previous_ns && now_ns > previous_ns && (now_ns - previous_ns) < window_ns;
 	}
 
 	// The CPU-visible dependency queue.  A dependency is a value, an optional

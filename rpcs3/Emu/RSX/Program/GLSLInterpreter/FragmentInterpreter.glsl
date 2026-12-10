@@ -639,20 +639,13 @@ void initialize()
 {
 	// Initialize registers
 	// NOTE: Register count is the number of 'full' registers that will be consumed. Hardware seems to do some renaming.
-	// NOTE: Attempting to zero-initialize all the registers will slow things to a crawl!
-
-	const uint register_count = GET_BITS(shader_control, 24, 6);
-	const uint regs32_count = min(register_count, 48u);
-	const uint regs16_count = min(register_count << 1u, 48u);
-
-	ur0 = regs32_count;
-	while (ur0 > 0) {
-		regs32[--ur0] = vr_zero;
-	}
-
-	ur0 = regs16_count;
-	while (ur0 > 0) {
-		regs16[--ur0] = vr_zero;
+	// Zero the whole register file, not only the declared count: a guest
+	// read past the count must still land on a defined zero, because an
+	// unwritten thread-private array element is undefined behavior that
+	// some GPUs answer with a hang rather than garbage.
+	for (uint i = 0u; i < 48u; ++i) {
+		regs32[i] = vr_zero;
+		regs16[i] = vr_zero;
 	}
 
 	// Fog coord
@@ -731,9 +724,14 @@ void main()
 	// a discarded fragment never writes its outputs first (the stipple path does
 	// the same).  4096 is eight passes over the 512-instruction block: long enough
 	// for a legitimate 255-iteration loop with a small body, short enough to fit
-	// the per-draw watchdog.
-#ifndef MTL_INTERPRETER_MAX_STEPS
-#define MTL_INTERPRETER_MAX_STEPS 4096u
+	// the per-draw watchdog.  The step cap is opt-in per backend: the backend
+	// that defines MTL_INTERPRETER_MAX_STEPS gets the cap in its instruction
+	// guard, and a backend that does not define it keeps only the address bound.
+	// Today only Metal sets it, so Vulkan and OpenGL are unchanged.
+#ifdef MTL_INTERPRETER_MAX_STEPS
+#define INTERPRETER_STEP_LIMIT_CHECK || ++instruction_guard > MTL_INTERPRETER_MAX_STEPS
+#else
+#define INTERPRETER_STEP_LIMIT_CHECK
 #endif
 
 	uint instruction_guard = 0u;
@@ -743,19 +741,6 @@ void main()
 	{
 		ip += inst_length;
 		inst_length = 1;
-
-		// The block holds the instruction count measured when the program was
-		// prefetched.  A guest that rewrites the ucode after that measurement can
-		// leave the copy without an END bit, control flow can also jump outside the
-		// block, and a guest loop can revisit the same instructions forever.  Bound
-		// the address and the iteration count, and defer the discard until after the
-		// loop.  A final instruction at index count-1 is still valid; only the
-		// literal read at ip+1 is guarded, in read_src.
-		if (uint(ip) >= instruction_count || ++instruction_guard > MTL_INTERPRETER_MAX_STEPS)
-		{
-			instruction_aborted = true;
-			break;
-		}
 
 #ifdef WITH_FLOW_CTRL
 		if (ip == test_addr)
@@ -780,6 +765,20 @@ void main()
 			}
 		}
 #endif
+
+		// The address check comes after every rewrite of ip, so the fetch below is always in range.
+		// The block holds the instruction count measured when the program was
+		// prefetched.  A guest that rewrites the ucode after that measurement can
+		// leave the copy without an END bit, control flow can also jump outside the
+		// block, and a guest loop can revisit the same instructions forever.  Bound
+		// the address and the iteration count, and defer the discard until after the
+		// loop.  A final instruction at index count-1 is still valid; only the
+		// literal read at ip+1 is guarded, in read_src.
+		if (uint(ip) >= instruction_count INTERPRETER_STEP_LIMIT_CHECK)
+		{
+			instruction_aborted = true;
+			break;
+		}
 
 		// Decode instruction
 		// endian swap + word swap

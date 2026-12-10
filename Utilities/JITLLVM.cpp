@@ -224,7 +224,10 @@ static atomic_t<usz> s_min_memory_reserve_addr = u64{128} << 32;
 namespace
 {
 	// Code written since the last publish point, kept so the flush covers exactly
-	// the object that was just loaded instead of the whole arena.
+	// the object that was just loaded instead of the whole arena.  The range is
+	// the union of every section noted: sections are allocated in no particular
+	// order, so the first section's start with the last section's end would
+	// leave any section allocated outside that span unflushed.
 	struct code_flush_range
 	{
 		u8* begin = nullptr;
@@ -237,12 +240,15 @@ namespace
 				return;
 			}
 
-			if (!begin)
+			if (!begin || p < begin)
 			{
 				begin = p;
 			}
 
-			end = p + size;
+			if (p + size > end)
+			{
+				end = p + size;
+			}
 		}
 
 		void flush() noexcept

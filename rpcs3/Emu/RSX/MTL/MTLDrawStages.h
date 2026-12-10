@@ -50,7 +50,7 @@ namespace mtl::draw
 		u32 pass_count = 1;
 	};
 
-	// D5: a converted strip is drawn as its list topology.  Every other clause
+	// A converted strip is drawn as its list topology.  Every other clause
 	// keeps its guest topology.
 	inline rsx::primitive_type host_primitive(rsx::primitive_type clause_primitive, bool converted_to_list)
 	{
@@ -89,6 +89,78 @@ namespace mtl::draw
 		return out;
 	}
 
+	// A scissor grid that bounds one draw's fragment work.  The driver limits a
+	// single submission's execution time, and an interpreter draw over a large
+	// upscaled target runs its fragment program across every pixel in one
+	// submission.  Re-issuing the same geometry once per tile produces the same
+	// image with each submission's fragment count divided by the grid area; the
+	// repeated vertex stage is negligible for the full-screen geometry this
+	// targets.
+	struct tile_plan
+	{
+		u32 columns = 1;
+		u32 rows = 1;
+
+		bool active() const { return columns > 1 || rows > 1; }
+	};
+
+	struct tile_input
+	{
+		bool interpreter = false;
+		u32 width = 0;
+		u32 height = 0;
+		// The most steps one fragment of this program can issue.  A
+		// flow-control program is charged the interpreter's whole step bound;
+		// a straight-line program its instruction count.  The default is the
+		// bound itself, which reproduces the fixed pixel budget this replaces.
+		u32 cost_per_fragment = 4096;
+	};
+
+	// Only the interpreter is tiled.  A compiled fragment program is bounded by
+	// its own instruction count, so the tiling is driven by the interpreted
+	// program's cost, not by which clauses a draw arrived in: a subrange draw
+	// can cover the whole target just as a single draw can.
+	inline tile_plan plan_tiles(const tile_input& in)
+	{
+		tile_plan out;
+
+		if (!in.interpreter)
+		{
+			return out;
+		}
+
+		// Bound each tile by executed fragment steps rather than pixels: the
+		// interpreter walks a switch per fragment with no scheduling, so a
+		// submission's cost is its fragment count times the program's
+		// per-fragment step cost.  The budget below is calibrated so a
+		// worst-case program (cost 4096) keeps the half-million-fragment
+		// tiles this plan used before, while a cheap program tiles less and
+		// an expensive one more, on any GPU.
+		constexpr u64 budget_steps = u64{ 1 } << 31;
+		const u64 cost = std::max<u64>(in.cost_per_fragment, 1);
+		const u64 tile_pixels = std::max<u64>(budget_steps / cost, 1);
+		const u64 area = static_cast<u64>(in.width) * in.height;
+
+		if (area <= tile_pixels)
+		{
+			return out;
+		}
+
+		// A square grid, capped at four per axis so the draw count stays bounded
+		// when a large target is also scaled far beyond native.
+		const u64 cells = (area + tile_pixels - 1) / tile_pixels;
+		u32 side = 1;
+
+		while (static_cast<u64>(side) * side < cells && side < 4)
+		{
+			++side;
+		}
+
+		out.columns = side;
+		out.rows = side;
+		return out;
+	}
+
 	// The vertex upload window for one subdraw: the guest vertices the staged
 	// stream must cover.  A converted strip already baked the base into every
 	// index, so its window starts at its own minimum; a plain rebased draw adds
@@ -112,7 +184,7 @@ namespace mtl::draw
 	inline window stage_window(const window_input& in)
 	{
 		window out;
-		// C-9: the subtraction is in 32 bits in the guest fields, so a stray
+		// The subtraction is in 32 bits in the guest fields, so a stray
 		// 0xFFFFFFFF maximum with restart disabled wrapped to a count of zero or
 		// widened the window to ~1M vertices.  Compute in 64 bits and clamp: the
 		// draw reads a bounded range rather than guest memory past the stream.
@@ -120,7 +192,7 @@ namespace mtl::draw
 		out.count = static_cast<u32>(std::min<u64>(span, 0x100000u));
 		out.base = in.min_index;
 
-		// R3-17: a converted strip's indices already include the base, so adding
+		// A converted strip's indices already include the base, so adding
 		// it again would move the window off the staged data.
 		if (in.index_rebase && !in.converted_to_list)
 		{
@@ -132,8 +204,8 @@ namespace mtl::draw
 
 	// The constrained host index count for one guest subrange.  A guest range
 	// can name more indices than the index buffer still holds, and Apple's GPU
-	// is not robust to an out-of-bounds 16-bit index read (KosmikKrisp WA13),
-	// so the encode clamps the draw to the bytes that remain (C31).  A zero
+	// is not robust to an out-of-bounds 16-bit index read,
+	// so the encode clamps the draw to the bytes that remain.  A zero
 	// result means the range cannot be encoded, and the caller stops.
 	inline u32 clamped_index_count(rsx::primitive_type clause_primitive,
 		u32 guest_count, u32 index_length, u32 byte_offset, u32 type_size)
@@ -145,6 +217,33 @@ namespace mtl::draw
 
 		const u32 remaining = (index_length - byte_offset) / type_size;
 		return std::min(::get_index_count(clause_primitive, guest_count), remaining);
+	}
+
+	// The span one guest subrange draws from, and whether it must first be
+	// copied to a 4-byte-aligned span.  The ring's allocations are at least
+	// 4-byte aligned on a page-aligned buffer, so a subrange starting at a
+	// 2-byte offset is the unaligned case.  A copied subrange is bounded by
+	// the copy itself (`count * type_size`); an uncopied one runs to the end
+	// of the uploaded index array.
+	struct subrange_span
+	{
+		bool needs_copy = false;
+		u32 length = 0;
+	};
+
+	inline subrange_span aligned_subrange(u32 byte_offset, u32 count, u32 type_size, u32 index_length)
+	{
+		if (!type_size || byte_offset >= index_length)
+		{
+			return {};
+		}
+
+		if ((byte_offset & 3u) != 0)
+		{
+			return { true, count * type_size };
+		}
+
+		return { false, index_length - byte_offset };
 	}
 }
 

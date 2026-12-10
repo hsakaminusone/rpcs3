@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/Thread.h"
 
 #include "Emu/CacheFlavour.h"
 #include "Utilities/ppu_patch.h"
@@ -19,6 +20,9 @@
 #include "Emu/system_utils.hpp"
 #include "Emu/System.h"
 #include "PPUThread.h"
+#include "Utilities/jit_page_index.h"
+#include "Utilities/subpage_map.h"
+
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
 #include "PPUModule.h"
@@ -1200,6 +1204,10 @@ void ppu_remove_hle_instructions(u32 addr, u32 size)
 	{
 		return;
 	}
+
+	// Guest code changed: bump the invalidation epoch so nothing cached over
+	// this range may be trusted.
+	jit_page::note_invalidated(addr, size);
 
 	auto& jumps = g_fxo->get<ppu_far_jumps_t>();
 
@@ -2590,13 +2598,13 @@ void ppu_thread::cpu_task()
 
 							for (const u64 start = get_system_time(); !is_stopped() && cpu_flag::suspend - state && get_system_time() - start < caller_head_start_us;)
 							{
-								std::this_thread::yield();
+								switch_thread();
 							}
 
 							break;
 						}
 
-						std::this_thread::yield();
+						switch_thread();
 					}
 				}
 			}
@@ -3967,6 +3975,12 @@ namespace
 			to_destroy.symbol_resolvers = std::move(found->second.symbol_resolvers);
 
 			bucket.map.erase(found);
+
+			// The code is not freed until this function returns, and a link
+			// cell into it only compares the epoch.  Bump it here, before the
+			// module object releases the compiler, so no cached link can
+			// tail-call code that is already gone.
+			jit_page::note_invalidated_all();
 		}
 
 		jit_module_manager& operator=(thread_state s) noexcept
@@ -5188,6 +5202,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{ "__escape", reinterpret_cast<u64>(+ppu_escape) },
 			{ "__read_maybe_mmio32", reinterpret_cast<u64>(+ppu_read_mmio_aware_u32) },
 			{ "__write_maybe_mmio32", reinterpret_cast<u64>(+ppu_write_mmio_aware_u32) },
+			{ "__subpage_fault", reinterpret_cast<u64>(+vm::handle_guest_subpage_fault) },
 			{ "__vrefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrefp>) },
 			{ "__vrsqrtefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrsqrtefp>) },
 			{ "__vexptefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vexptefp>) },
@@ -5239,7 +5254,8 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	jit_write_guard jit_guard;
 
 	// Permanently loaded compiled PPU modules (name -> data)
-	jit_module& jit_mod = g_fxo->get<jit_module_manager>().get(cache_path + "_" + std::to_string(std::bit_cast<usz>(info.segs[0].ptr)));
+	const std::string module_name = cache_path + "_" + std::to_string(std::bit_cast<usz>(info.segs[0].ptr));
+	jit_module& jit_mod = g_fxo->get<jit_module_manager>().get(module_name);
 
 	// Compiler instance (deferred initialization)
 	std::vector<std::shared_ptr<jit_compiler>>& jits = jit_mod.pjit;
@@ -5779,6 +5795,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				contains_symbol_resolver,
 					daz_and_ftz,
 					accurate_vest,
+					// The sub-page guard changes emitted IR, so it belongs in
+					// the cache key like every other emitted-code choice.
+					subpage_guard,
 
 					__bitset_enum_max
 			};
@@ -5812,12 +5831,21 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			if (g_cfg.core.ppu_set_vest)
 				settings += ppu_settings::accurate_vest;
 
+			if (g_cfg.core.ppu_subpage_guard)
+				settings += ppu_settings::subpage_guard;
+
 			// Write version, hash, CPU, settings.  The hash covers the guest
 			// module bytes, not the translator, so this literal must be bumped
 			// whenever PPUTranslator's emitted code changes -- otherwise the old
-			// object is loaded from cache and the change never runs.  v11 emits
-			// the store hook only when a watch is active; v10 always emitted it.
-			fmt::append(obj_name, "v11" RPCS3_CACHE_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			// object is loaded from cache and the change never runs.  v12 removes
+			// the indirect-branch cache and writes unaligned vector stores as
+			// exact partial stores instead of a read-modify-write.  The trailing
+			// fingerprint is the translator source hash from the build, so a
+			// later change busts the cache even if nobody bumps the literal.
+#ifndef PPU_TRANSLATOR_FP
+#define PPU_TRANSLATOR_FP "notranslatorfp"
+#endif
+			fmt::append(obj_name, "v12-" PPU_TRANSLATOR_FP RPCS3_CACHE_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())

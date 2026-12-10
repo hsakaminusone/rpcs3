@@ -660,7 +660,7 @@ namespace
 	// host backend may take it from the first (Metal's [[flat]]).  Rotating every
 	// primitive group right by one makes the two agree.  A strip cannot be rotated in
 	// place, so every topology is unrolled to a list, as KosmicKrisp does for the same
-	// reason (METAL4-GAPS-1-4.md §4.2).
+	// reason.
 	template<typename T>
 	std::tuple<T, T, u32> expand_indexed_flat(std::span<to_be_t<const T>> src, std::span<T> dst,
 		rsx::primitive_type draw_mode, bool restart_index_enabled, u32 restart_index)

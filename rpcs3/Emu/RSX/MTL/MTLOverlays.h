@@ -22,22 +22,22 @@ namespace mtl
 	class constants_heap;
 	class resource_manager;
 
-	// The output tier of the Metal backend (HLD-06 §2.6).  An overlay is not an RSX
+	// The output tier of the Metal backend.  An overlay is not an RSX
 	// draw: it is RPCS3's own output path drawing over the presented image, and the
 	// calibration pass that finishes the same image.  Its shaders are the
 	// backend-agnostic GLSL snippets (Program/GLSLSnippets), compiled by the same
-	// glslang -> SPIR-V -> SPIRV-Cross route an RSX program takes (MTLShader.h), so
+	// glslang -> SPIR-V -> SPIRV-Cross route an RSX program takes, so
 	// the geometry and the maths match the Vulkan and the OpenGL passes exactly.
 	//
 	// The pass owns its own argument indices, because the RSX map carries RSX state
 	// the pass does not have.  MSL has no push constants, so the pass's uniform block
-	// is a constant buffer at `overlay_uniform_slot` (MTLShader.h:rsx_push_slot); a
+	// is a constant buffer at `overlay_uniform_slot`; a
 	// combined image sampler keeps its GLSL binding as both the texture and the
 	// sampler index, so `fs0` is texture 0 / sampler 0.
 	//
 	// A pass opens nothing.  The present path opens one render pass on the drawable
 	// and every output draw encodes into it, so the output is one Metal pass
-	// (HLD-06 §2.4).
+	//
 	class overlay_pass
 	{
 	public:
@@ -48,13 +48,13 @@ namespace mtl
 		static constexpr u32 overlay_texture_count = 2;
 
 		// The largest uniform block of the output passes (the calibration pass at
-		// 112 bytes, VKOverlays.cpp:233).  One ring block per draw, so the layout is
+		// 112 bytes, ).  One ring block per draw, so the layout is
 		// fixed and a shorter block writes only its own prefix.
 		static constexpr u32 overlay_uniform_size = 128;
 
 		// One vec4 per vertex (OverlayRenderVS.glsl).  The vertex data is read
 		// through a vertex descriptor, because Metal 4 has no `setVertexBuffer`
-		// (MTL4RenderCommandEncoder.hpp).
+		//.
 		static constexpr u32 overlay_vertex_stride = 16;
 
 	protected:
@@ -90,7 +90,7 @@ namespace mtl
 		// is the pass's uniform block (overlay_uniform_size bytes at most) and
 		// `vertices` the vertex data when the pass reads a vertex input.  `quad_list`
 		// splits the vertices into independent 4-vertex triangle strips, which is how
-		// the UI draws its quads (VKOverlays.cpp:616).  `src` are the combined image
+		// the UI draws its quads.  `src` are the combined image
 		// samplers in index order.
 		void encode(MTL4::RenderCommandEncoder* encoder, constants_heap& constants, const areau& viewport,
 			MTL::Texture* target, MTL::PrimitiveType topology, bool vertex_input, bool blend, bool quad_list,
@@ -114,7 +114,7 @@ namespace mtl
 		MTL4::ArgumentTable* m_vertex_table = nullptr;
 		MTL4::ArgumentTable* m_fragment_table = nullptr;
 		// The device's archive lookup; passing it makes an overlay pipeline warm
-		// from the pipeline archive instead of compiling on first present (O1).
+		// from the pipeline archive instead of compiling on first present.
 		MTL4::CompilerTaskOptions* m_options = nullptr;
 		std::unordered_map<u64, pipeline_entry> m_pipelines;
 
@@ -130,7 +130,7 @@ namespace mtl
 			bool vertex_input, bool blend);
 	};
 
-	// The RPCS3 UI renderer (the Metal tier of VKOverlays.cpp:284-710).  It owns the
+	// The RPCS3 UI renderer.  It owns the
 	// font, the icon and the temporary-image textures the compiled UI references,
 	// uploads them on first use, and keeps them until the owner that made a
 	// temporary image goes away.
@@ -143,7 +143,7 @@ namespace mtl
 		void run(MTL4::RenderCommandEncoder* encoder, constants_heap& constants, const areau& viewport,
 			MTL::Texture* target, rsx::overlays::overlay& ui);
 
-		// Drop the temporary images an overlay owned (VKOverlays.cpp:410).
+		// Drop the temporary images an overlay owned.
 		void remove_temp_resources(u32 key);
 
 		void destroy();
@@ -160,12 +160,12 @@ namespace mtl
 		std::unordered_map<u64, u32> m_temp_owner;           // the UI that owns each temporary image
 
 		// The per-draw block laid out as OverlayRenderVS.glsl and
-		// OverlayRenderFS.glsl read it (VKOverlays.cpp:517).
+		// OverlayRenderFS.glsl read it.
 		alignas(16) u8 m_uniform[overlay_uniform_size]{};
 	};
 
 	// The calibration pass that finishes the presented image: gamma, limited range
-	// and every stereo output mode (VKOverlays.cpp:880-966).
+	// and every stereo output mode.
 	class video_out_calibration_pass : public overlay_pass
 	{
 	public:

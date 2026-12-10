@@ -17,7 +17,7 @@ namespace rsx
 
 namespace mtl
 {
-	// One stencil face (LLD-depth-rop §3.1).  The reference is deliberately absent:
+	// One stencil face.  The reference is deliberately absent:
 	// it is dynamic encoder state and never enters the cached object (invariant 3).
 	struct stencil_face
 	{
@@ -29,9 +29,9 @@ namespace mtl
 		u8 write_mask = 0xff;
 	};
 
-	// The latched `depth-rop` depth/stencil state (LLD-depth-rop §2.3).  This is the
+	// The latched `depth-rop` depth/stencil state.  This is the
 	// key of the MTL::DepthStencilState, so it holds exactly the 19 registers that
-	// build the object and nothing dynamic (HLD-05 §3.4/§3.5).
+	// build the object and nothing dynamic.
 	struct depth_stencil_state
 	{
 		rsx::comparison_function depth_compare = rsx::comparison_function::always;
@@ -41,7 +41,7 @@ namespace mtl
 		stencil_face back{};
 	};
 
-	// The per-face stencil references (LLD-depth-rop §3.1): dynamic encoder state.
+	// The per-face stencil references: dynamic encoder state.
 	struct stencil_references
 	{
 		u8 front = 0;
@@ -53,7 +53,7 @@ namespace mtl
 
 	// NV4097_SET_DEPTH_BOUNDS_MIN/MAX/TEST_ENABLE: dynamic encoder state.  The RSX
 	// range is saturated into the depth format's range and, when the shader
-	// compressed Z, encoded the same way (VKDraw.cpp:240-271; LLD-raster §3.2).
+	// compressed Z, encoded the same way.
 	struct depth_bounds
 	{
 		f32 min = 0.0f;
@@ -70,10 +70,9 @@ namespace mtl
 	bool operator==(const depth_stencil_state& a, const depth_stencil_state& b);
 	u64 hash_depth_stencil_state(const depth_stencil_state& state);
 
-	// NV4097_SET_ANTI_ALIASING_CONTROL (LLD-depth-rop §2.4).  Alpha-to-coverage and
+	// NV4097_SET_ANTI_ALIASING_CONTROL.  Alpha-to-coverage and
 	// alpha-to-one are descriptor state on Metal 4, not encoder state, so they are
-	// captured here and consumed by the pipeline key (CONFLICTS.md C7;
-	// M_NV4097_SET_ANTI_ALIASING_CONTROL).  The per-draw sample mask has no Metal
+	// captured here and consumed by the pipeline key.  The per-draw sample mask has no Metal
 	// encoder setter and travels in the MSL as [[sample_mask]].
 	struct anti_aliasing_state
 	{
@@ -83,22 +82,22 @@ namespace mtl
 
 	anti_aliasing_state capture_anti_aliasing_state(const rsx::multisample_state& decoded);
 
-	// The colour write mask of one attachment (LLD-depth-rop §3.2).  The core has
+	// The colour write mask of one attachment.  The core has
 	// already remapped the RSX channel mask to the host channel order and filtered
-	// it to the channels the surface format stores (RSXCoreRenderer.cpp decode).
+	// it to the channels the surface format stores.
 	MTL::ColorWriteMask capture_color_write_mask(const rsx::color_write_mask& mask);
 
-	// SET_ZMIN_MAX_CONTROL -> the encoder depth clip mode (LLD-depth-rop §3.3).
+	// SET_ZMIN_MAX_CONTROL -> the encoder depth clip mode.
 	MTL::DepthClipMode capture_depth_clip_mode(const rsx::depth_stencil_state& decoded);
 
-	// Build the immutable object (LLD-depth-rop §3.1).  The caller owns the result.
+	// Build the immutable object.  The caller owns the result.
 	MTL::DepthStencilState* create_depth_stencil_state(MTL::Device* device, const depth_stencil_state& state);
 
-	// The depth-stencil object cache (HLD-05 §3.4).  The latch has few bits and
+	// The depth-stencil object cache.  The latch has few bits and
 	// the RSX cycles through a handful of states, so a state object is built once
 	// and reused.  The object is never released while the cache lives, because a
 	// Metal 4 command buffer holds no strong reference to the state it binds
-	// (HLD-02 I7).
+	//
 	class depth_stencil_cache
 	{
 	public:
@@ -118,13 +117,13 @@ namespace mtl
 	};
 
 	// Bind the cached object for the latch.  This is the only path by which depth
-	// state reaches the encoder (CONFLICTS.md C7).
+	// state reaches the encoder.
 	void apply_depth_stencil_state(MTL4::RenderCommandEncoder* encoder, depth_stencil_cache& cache, const depth_stencil_state& state);
 
 	// `reverse` swaps the operand order.  The depth and stencil tests compare the
 	// incoming value against the stored one, which is the Metal order; the shadow
 	// sampler compares the reference against the texel, which is not
-	// (REVIEW-FINDINGS.md, A7).
+	//
 	MTL::CompareFunction get_compare_function(rsx::comparison_function op, bool reverse = false);
 	MTL::StencilOperation get_stencil_operation(rsx::stencil_op op);
 }

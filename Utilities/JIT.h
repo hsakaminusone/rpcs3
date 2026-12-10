@@ -484,6 +484,15 @@ struct jit_write_guard
 
 	~jit_write_guard() noexcept
 	{
+		if (depth == 0)
+		{
+			// Unbalanced destruction: keep the count at zero rather than wrapping.
+#ifndef NDEBUG
+			ensure(false);
+#endif
+			return;
+		}
+
 		if (--depth == 0)
 		{
 			// Ensure stores are not reordered by the compiler
@@ -494,12 +503,19 @@ struct jit_write_guard
 	}
 
 	// Enter execute mode for a guest task.  A task must never inherit a write
-	// window from whatever ran on this thread before, and no scope belonging to
-	// a previous task can still be live, so the counter starts over.
+	// window from whatever ran on this thread before.  A live scope here is a
+	// bug in the caller, but its count is kept so its destructor still balances:
+	// resetting it would wrap the outer scope's decrement and wedge the window
+	// shut for every later guard on this thread.
 	static void enable_execute() noexcept
 	{
-		depth = 0;
-		pthread_jit_write_protect_np(true);
+#ifndef NDEBUG
+		ensure(depth == 0);
+#endif
+		if (depth == 0)
+		{
+			pthread_jit_write_protect_np(true);
+		}
 	}
 
 	// Re-open the window from a signal handler after a W^X fault so the faulting

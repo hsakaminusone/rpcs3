@@ -10,13 +10,13 @@
 
 namespace mtl
 {
-	// The RSX shader ABI as a Metal 4 argument-table index map (HLD-05 §3.1-§3.2).
-	// The vertex half that MTLVertexState.h already owns is reused from vertex_slot;
-	// this enum adds the vertex entries that header omits, the fragment-stage
-	// entries and the shared texture range.  The numbers are the RSX ABI
-	// (inventory/out/rsx_binding_slots.csv), not the Vulkan header's per-program
-	// packing: MSL bakes the index into the declaration, so a program's indices
-	// never move (HLD-05 §2.7, §3.1).
+	// The RSX shader ABI as a Metal 4 argument-table index map.
+	// The vertex half already owned by the vertex state is reused from
+	// vertex_slot; this enum adds the vertex entries that state omits, the
+	// fragment-stage entries and the shared texture range.  The numbers are the
+	// RSX ABI, not the Vulkan header's per-program packing: MSL bakes the index
+	// into the declaration, so a program's indices
+	// never move.
 	enum argument_index : u32
 	{
 		fragment_constants_slot = 2,      // the flat fragment constant file
@@ -28,26 +28,26 @@ namespace mtl
 
 		// Both stage tables start their texture range at 12.  The ranges do not
 		// collide because each stage has its own MTL4::ArgumentTable and may share
-		// an index (HLD-05 §3.1).
+		// an index.
 		texture_slot_base = 12,
 		fragment_texture_count = 16, // rsx::limits::fragment_textures_count
 		vertex_texture_count = 4,    // rsx::limits::vertex_textures_count
 
 		// The two substituted push-constant slots.  MSL has no push constants, so
-		// the VS draw-param offset and the FS blend config become buffer reads
-		// (HLD-05 §3.3).  Their numeric value is not settled: HLD-05 §3.2 † and
-		// §6 Q2 leave it open, and the doc's own stated safe default is to append
-		// them above the texture range so the fixed map never moves.  These values
-		// are that default, not a settled answer.
+		// the vertex draw-param offset and the fragment blend config become buffer
+		// reads in the argument table.  No external ABI fixes their indices, so
+		// they sit above the texture range: the texture indices then never move
+		// when a substituted slot is added.  These values are that placement, not
+		// a settled answer.
 		vertex_draw_params_slot = texture_slot_base + fragment_texture_count, // 28
 		fragment_blend_slot = vertex_draw_params_slot + 1,                    // 29
 
-		// The derived fragment texture range.  HLD-05 §3.2 gives no index to the
+		// The derived fragment texture range.  No documented index exists for the
 		// stencil mirror, the depth-compare fetch or the programmable-blend inputs,
 		// so they continue above the substituted slots.  A buffer and a texture may
 		// share an index because each stage's MTL4::ArgumentTable keeps the two
-		// spaces apart, but the range starts above both so the documented values of
-		// the substituted slots never move.
+		// spaces apart, but the range starts above both so the substituted slots'
+		// values never move.
 		//
 		// The programmable-blend inputs are an intermediate only: the MSL
 		// cross-compiler turns each into a [[color(i)]] fragment input, so they
@@ -59,15 +59,15 @@ namespace mtl
 		// The built-in full-screen fill is not an RSX draw, so its values have no RSX
 		// slot.  It takes the last buffer index the MSL cap allows.  Index 30 is also
 		// the first stencil-mirror texture, which is no collision: a buffer and a
-		// texture are separate spaces (REVIEW-FINDINGS.md A9).
+		// texture are separate spaces.
 		fill_values_slot = 30,
 	};
 
 	// The MSL index of the sampler half of a texture unit.  MSL caps [[sampler(n)]]
-	// at 15 (REVIEW-FINDINGS.md A9) and the RSX ABI puts every texture unit at 12 or
+	// at 15 and the RSX ABI puts every texture unit at 12 or
 	// above, so a unit cannot reuse its texture index as its sampler index.  A unit
 	// takes its position inside the stage's texture range instead.  The shader-side
-	// remap (MTLShader.cpp) and the table writer below must agree, so both call
+	// remap and the table writer below must agree, so both call
 	// this.  Only a slot that slot_has_sampler accepts may be passed.
 	constexpr u32 texture_sampler_index(u32 slot)
 	{
@@ -77,38 +77,37 @@ namespace mtl
 	// True when a slot's MSL declaration carries a sampler.  Only a texture unit
 	// does: a unit is a combined image sampler written as two Metal entries, so its
 	// image and its state both need an index.  The depth-as-texture inputs are
-	// plain textures read with read() and carry no sampler in the A9 form, so one
-	// index each.  The table writer uses this to decide whether a slot has a
-	// sampler to write, which keeps a sampler bind inside the table's sampler space:
-	// the validation layer aborts on a bind past the declared count (measured,
-	// /tmp/flprobe/tbl.mm, exit 134).
+	// plain textures read with read() and carry no sampler, so one index each.
+	// The table writer uses this to decide whether a slot has a sampler to
+	// write, which keeps a sampler bind inside the table's sampler space: the
+	// validation layer aborts on a bind past the declared count.
 	constexpr bool slot_has_sampler(u32 slot)
 	{
 		return slot >= texture_slot_base && slot < texture_slot_base + fragment_texture_count;
 	}
 
 	// The argument-table shape follows the map, so a new slot cannot overflow the
-	// table in silence (HLD-05 §4 invariant 3).  The counts are the highest index
+	// table in silence.  The counts are the highest index
 	// in each space, plus one.
 	constexpr u32 argument_buffer_count = fill_values_slot + 1;           // 31
 	constexpr u32 argument_texture_count = fragment_depth_input_slot + 1; // 51
 
 	// The argument table has a sampler cap of its own, separate from the MSL
-	// declaration cap and the same value (REVIEW-FINDINGS.md A9): the argument table
+	// declaration cap and the same value: the argument table
 	// descriptor must not ask for more than 16 sampler entries, and the API
 	// validation layer asserts it.  A stage needs one sampler per texture unit and no
 	// more, because the depth mirror and the depth input become samplerless textures
-	// in the A9 form, so the unit count is the whole requirement.
+	// so the unit count is the whole requirement.
 	constexpr u32 argument_sampler_count = 16;
 
-	// MSL caps the shader-side index of each space (REVIEW-FINDINGS.md A9): a
+	// MSL caps the shader-side index of each space: a
 	// declaration above its cap makes the library fail to build.  A slot the map
 	// hands to a shader must stay inside the cap, so the map is asserted against
-	// them here.  The stencil mirror and the depth input are separate textures in
-	// the A9 form, so they leave the sampler space entirely and the 16 units are its
+	// them here.  The stencil mirror and the depth input are separate samplerless
+	// textures, so they leave the sampler space entirely and the 16 units are its
 	// whole requirement.  The shader side declares them as such and reads them with
-	// an unfiltered texel fetch (MTLFragmentProgram.cpp), and the SPIRV-Cross side
-	// gives them no sampler index (MTLShader.cpp).
+	// an unfiltered texel fetch, and the SPIRV-Cross side gives them no sampler
+	// index.
 	static_assert(fill_values_slot <= 30, "the ABI map overflows the MSL buffer index cap");
 	static_assert(fragment_depth_input_slot <= 127, "the ABI map overflows the MSL texture index cap");
 	static_assert(argument_sampler_count <= 16, "the argument table overflows the MSL sampler index cap");
@@ -121,7 +120,7 @@ namespace mtl
 
 	// One RSX texture unit occupies one index in two tables because MSL has no
 	// combined image sampler: the image is a texture entry and its state a sampler
-	// entry (HLD-05 §3.2).  A zero _impl in either half means that half is unbound.
+	// entry.  A zero _impl in either half means that half is unbound.
 	struct texture_bind
 	{
 		MTL::ResourceID texture{};
@@ -160,13 +159,12 @@ namespace mtl
 
 		// The depth-as-texture inputs.  A redirected depth unit also reads the
 		// stencil half of its surface at [30..45]; the emulated depth compare reads a
-		// depth mirror at [50].  Each takes one index and no sampler: the A9 form
-		// declares it as a plain texture read with read(), so the writer binds the
+		// depth mirror at [50].  Each takes one index and no sampler: each is
+		// declared as a plain texture read with read(), so the writer binds the
 		// image only (slot_has_sampler).  The sampler half of the entry stays in the
 		// type because the entry is shared with a texture unit.  Metal forbids reading
 		// a texture that is an attachment in the open pass, so each mirror is a
-		// distinct image, copied at the clause boundary (REALISATION.md, "The
-		// depth/stencil-as-texture cluster").
+		// distinct image, copied at the clause boundary.
 		std::array<texture_bind, fragment_texture_count> fragment_stencil{}; // [30..45]
 		texture_bind fragment_depth_input{};                                 // [50]
 	};
@@ -174,7 +172,7 @@ namespace mtl
 	// The interpreter's extra table entries.  The fragment instruction block is a
 	// buffer at 12 (a separate space from the texture range), and the compact
 	// sampler arrays occupy 12..12+texture_count-1 with sampler indices
-	// 0..texture_count-1 (LLD-shader-interpreter.md §6).
+	// 0..texture_count-1.
 	struct interpreter_bindings
 	{
 		MTL::GPUAddress instructions = 0;
@@ -186,8 +184,9 @@ namespace mtl
 	// the table survives across draws, so re-writing unchanged slots every draw is
 	// pure overhead.  This class owns the slot map, so it is the only thing that can
 	// know what changed: it keeps the last-bound set per stage and writes only the
-	// entries that differ (HLD-05 §4 invariant 3 permits leaving unused slots
-	// unbound).
+	// entries that differ.  Unused slots may stay unbound: an unwritten slot
+	// keeps whatever the table already holds, and only slots this writer owns
+	// are ever read back through it.
 	class argument_binder
 	{
 	public:
@@ -206,7 +205,7 @@ namespace mtl
 		// later write).  An unwritten slot therefore keeps the previous draw's
 		// binding, so a slot that becomes zero must be written as zero.  The
 		// return value is advisory: the caller re-binds the table on every subdraw
-		// (MTLGSRender.cpp:3322), which keeps the bind stream simple and is safe
+		// which keeps the bind stream simple and is safe
 		// under the per-draw capture.
 		// `bind_textures` selects the texture-unit writes.  The interpreter passes
 		// false because its compact sampler arrays own the table's texture range.
@@ -215,7 +214,7 @@ namespace mtl
 		// The interpreter variant.  It writes the same named slots as `bind`
 		// (without the regular unit arrays) plus the instruction block and the
 		// compact sampler arrays.  The interpreter has its own tables and its own
-		// binder caches (LLD-shader-interpreter §4.2), so it never touches the
+		// binder caches, so it never touches the
 		// regular table's state.
 		bool bind_interpreter(MTL4::ArgumentTable* table, bool vertex_stage,
 			const argument_binds& binds, const interpreter_bindings& interpreter);

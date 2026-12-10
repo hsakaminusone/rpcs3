@@ -1482,7 +1482,11 @@ std::unique_ptr<rsx::context_resources> VKGSRender::create_context_resources(rsx
 	if (g_cfg.video.disable_vertex_cache)
 		resources->vertex_cache = std::make_unique<vk::null_vertex_cache>();
 	else
-		resources->vertex_cache = std::make_unique<vk::weak_vertex_cache>();
+	{
+		auto cache = std::make_unique<vk::weak_vertex_cache>();
+		cache->set_full_range_hash(config().supports_full_range_vertex_fingerprint);
+		resources->vertex_cache = std::move(cache);
+	}
 
 	resources->surface_cache.set_context(ctx);
 	resources->texture_cache.set_context(ctx);

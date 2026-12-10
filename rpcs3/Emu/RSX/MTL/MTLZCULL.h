@@ -13,7 +13,7 @@ namespace mtl
 	class command_recorder;
 	class resource_manager;
 
-	// The Metal 4 ZCULL backend (HLD-04 §3.8).  It owns one persistent
+	// The Metal 4 ZCULL backend.  It owns one persistent
 	// visibility-result buffer and implements the five shared
 	// occlusion_query_provider hooks with its counters.
 	//
@@ -29,7 +29,7 @@ namespace mtl
 	// holds the current encoder and calls apply, which emits the mode on it.
 	//
 	// Every call site is the RSX thread: the shared report machinery calls the five
-	// overrides and the draw path calls apply and on_frame_complete (HLD-04 §2.3).
+	// overrides and the draw path calls apply and on_frame_complete.
 	// The state therefore needs no lock.
 	class zcull : public rsx::reports::occlusion_query_provider
 	{
@@ -41,7 +41,7 @@ namespace mtl
 		// Create the visibility buffer and make it persistent.  A Metal 4 command
 		// buffer holds no strong reference, so the buffer must stay resident for the
 		// application lifetime.  The recorder supplies the completion gate and the
-		// bounded flush that a forced read needs (Q1, Q4).
+		// bounded flush that a forced read needs.
 		void init(const device& dev, resource_manager& resources, command_recorder& recorder);
 		void shutdown();
 
@@ -51,13 +51,13 @@ namespace mtl
 		// before open_pass, with VisibilityResultTypeAccumulate.
 		MTL::Buffer* visibility_buffer(u32 slot) const;
 
-		// P-2: the word the vertex stage reads as the conditional-render predicate.
+		// The word the vertex stage reads as the conditional-render predicate.
 		// A live query's counter is its 64-bit visibility word; the low 32 bits are
 		// the count.  Zero when the query has no counter, which makes the caller
 		// fall back to the all-ones word and keep the region enabled.
 		MTL::GPUAddress predicate_address(const rsx::reports::occlusion_query_info* query);
 
-		// C-4: true when the query's counter has not been resolved to guest-visible
+		// True when the query's counter has not been resolved to guest-visible
 		// memory yet.  A draw in the same pass would read its zeroed word and cull
 		// itself, so the caller binds the all-ones word instead.
 		bool predicate_pending(const rsx::reports::occlusion_query_info* query) const;
@@ -79,20 +79,20 @@ namespace mtl
 
 		// The completion timeline has advanced.  Free the counters whose recorded
 		// value it has reached; a counter from an abandoned commit keeps its gate
-		// closed, because its command buffer can still write (A-3).
+		// closed, because its command buffer can still write.
 		void on_frame_complete();
 
 	private:
 		// One RSX query's counter.  `end_value` is the completion gate, captured
-		// when the query stopped counting (A-3).
+		// when the query stopped counting.
 		struct query_counter
 		{
 			u32 index = 0;
 			// The completion value the open commit will signal when the query
 			// stopped counting.  The gate passes when the timeline reaches it, with
-			// no feedback round trip (N25).
+			// no feedback round trip.
 			u64 end_value = 0;
-			// C-4: the last commit that could read this counter as a conditional
+			// The last commit that could read this counter as a conditional
 			// predicate.  Reuse must wait for the later of the two gates.
 			u64 last_predicate_value = 0;
 			bool owned = false;

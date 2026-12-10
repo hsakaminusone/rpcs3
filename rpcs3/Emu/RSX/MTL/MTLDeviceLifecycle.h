@@ -43,7 +43,7 @@ namespace mtl
 
 	// Where a loss report came from.  A CPU wait that times out while the present
 	// fence is still pending may be a slow drawable, not a lost device; GPU
-	// feedback is authoritative and can never be deferred (ST-1).
+	// feedback is authoritative and can never be deferred.
 	enum class loss_source : u8
 	{
 		cpu_timeout,
@@ -60,7 +60,7 @@ namespace mtl
 
 	// The loss policy, kept free of Metal so it is unit-tested without a device.
 	//
-	// G-1: a CPU wait that times out is never a loss.  A stuck drawable, a closed
+	// A CPU wait that times out is never a loss.  A stuck drawable, a closed
 	// lid or a thermally throttled frame makes a commit late, not dead, and the
 	// caller keeps waiting while the timeline can still advance.  Only a Metal
 	// signal -- GPU feedback or the removal notification -- may latch the loss.

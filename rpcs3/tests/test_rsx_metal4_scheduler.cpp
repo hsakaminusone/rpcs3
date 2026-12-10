@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "Emu/RSX/MTL/MTLBarrier.h"
+#include "Emu/RSX/MTL/MTLCommandRecorder.h"
 #include "Emu/RSX/MTL/MTLPassScheduler.h"
 #include "Emu/RSX/MTL/MTLTimeline.h"
 
@@ -2077,6 +2078,47 @@ TEST(MTLSchedulerEmit, EmitProducerBarrierEmitsAfterStagesPassthrough)
 	expect_recorded_barriers({ { barrier_kind::after_stages, kAll, kAll, MTL4::VisibilityOptionResourceAlias, fake_encoder(0) } });
 }
 
+TEST(MTLSchedulerEmit, CarrySurvivesAnEmptySuccessorPass)
+{
+	// Writing pass -> empty pass -> drawing pass.  Metal drops a barrier aimed
+	// at a pass with no work for the consumer stage, so the empty pass's close
+	// must re-emit the writing pass's producer.  The carry decision depends on
+	// the *next* pass being a render pass, not on whether the closing encoder
+	// itself had work.
+	const MTL::Stages fragment = MTL::StageFragment;
+
+	// The writing pass closes into a render successor: its own writes carry.
+	const MTL::Stages after_write = mtl::carried_producers_after_close(fragment, 0, fragment, true);
+	EXPECT_EQ(after_write, fragment);
+
+	// The empty pass closes: it had no work, so the accumulated set carries and
+	// the barrier it emits (writes | carried) still names the fragment write.
+	const MTL::Stages empty_writes = 0;
+	const MTL::Stages at_empty_close = empty_writes | after_write;
+	EXPECT_TRUE((at_empty_close & fragment) != 0);
+
+	const MTL::Stages after_empty = mtl::carried_producers_after_close(empty_writes, after_write, 0, true);
+	EXPECT_EQ(after_empty, fragment);
+
+	// A pass that ran the same stage orders what it inherited.
+	const MTL::Stages vertex = MTL::StageVertex;
+	EXPECT_EQ(mtl::carried_producers_after_close(vertex, fragment, fragment, true), vertex);
+
+	// A pass that ran a *different* stage does not: a blit encoder between two
+	// render passes does not order a fragment write, so it must travel.
+	EXPECT_EQ(mtl::carried_producers_after_close(MTL::StageBlit, fragment, MTL::StageBlit, true),
+		MTL::StageBlit | fragment);
+
+	// The same for a vertex-only pass: the inherited fragment write is still
+	// unordered and has to reach the pass that reads it.
+	EXPECT_EQ(mtl::carried_producers_after_close(vertex, fragment, vertex, true),
+		vertex | fragment);
+
+	// A non-render successor ends the carry (the StageAll backstop covers it).
+	EXPECT_EQ(mtl::carried_producers_after_close(fragment, fragment, fragment, false), 0);
+	EXPECT_EQ(mtl::carried_producers_after_close(0, fragment, 0, false), 0);
+}
+
 TEST(MTLSchedulerEmit, EmitBarrierCrossPassIgnoresStageLegality)
 {
 	// The queue form never refuses: cross_pass wins over the intra-pass rule.
@@ -2424,6 +2466,7 @@ TEST(MTLTimeline, WaitReturnsAtOnceWhenTheValueIsAlreadySignalled)
 		[&] { return signaled; },
 		[&](u64, u64) { ++waits; },
 		[] { return false; },
+		[] { return false; },
 		[] { return std::chrono::steady_clock::time_point{}; },
 	};
 
@@ -2441,6 +2484,7 @@ TEST(MTLTimeline, WaitStopsAsSoonAsTheDeviceIsLost)
 		[&] { return signaled; },
 		[&](u64, u64) { ++waits; },
 		[] { return true; },
+		[] { return false; },
 		[] { return std::chrono::steady_clock::time_point{}; },
 	};
 
@@ -2459,6 +2503,7 @@ TEST(MTLTimeline, WaitTimesOutAtTheBoundedDeadline)
 		[&] { return signaled; },
 		[&](u64, u64 timeout_ms) { ++waits; now += std::chrono::milliseconds(timeout_ms); },
 		[] { return false; },
+		[] { return false; },
 		[&] { return now; },
 	};
 
@@ -2476,11 +2521,114 @@ TEST(MTLTimeline, WaitReturnsWhenTheCommitSignalsDuringTheWait)
 		[&] { return signaled; },
 		[&](u64 target, u64) { ++waits; signaled = target; },
 		[] { return false; },
+		[] { return false; },
 		[] { return std::chrono::steady_clock::time_point{}; },
 	};
 
 	EXPECT_EQ(mtl::wait_for_value(backend, 7, 10), mtl::wait_status::signaled);
 	EXPECT_EQ(waits, 1u);
+}
+
+TEST(MTLTimeline, WaitStopsWhenTheEmulatorStops)
+{
+	// The signalled value never advances, so only the stopped flag can end the
+	// wait: a wedged GPU must not hold the RSX thread past an emulator stop.
+	u64 signaled = 0;
+	u32 waits = 0;
+	u32 stopped_polls = 0;
+
+	const mtl::wait_backend backend
+	{
+		[&] { return signaled; },
+		[&](u64, u64) { ++waits; },
+		[] { return false; },
+		[&] { return ++stopped_polls >= 3; },
+		[] { return std::chrono::steady_clock::time_point{}; },
+	};
+
+	EXPECT_EQ(mtl::wait_for_value(backend, 5, 10), mtl::wait_status::stopped);
+	EXPECT_EQ(stopped_polls, 3u);
+	EXPECT_EQ(waits, 2u);
+}
+
+TEST(MTLTimeline, WaitWithoutAStopPredicateOutlastsTheEmulatorState)
+{
+	// A teardown wait carries no stop predicate, so the contract above must not
+	// depend on one: the signal arriving on a later poll still ends the wait.
+	u64 signaled = 0;
+	u32 polls = 0;
+
+	const mtl::wait_backend backend
+	{
+		[&] { return signaled; },
+		[&](u64 target, u64) { ++polls; signaled = target; },
+		[] { return false; },
+		{},
+		[] { return std::chrono::steady_clock::time_point{}; },
+	};
+
+	EXPECT_EQ(mtl::wait_for_value(backend, 4, 10), mtl::wait_status::signaled);
+	EXPECT_EQ(polls, 1u);
+}
+
+TEST(MTLTimeline, StopPredicateIsEmptyForTeardown)
+{
+	EXPECT_FALSE(static_cast<bool>(mtl::stop_predicate_for(mtl::wait_purpose::teardown)));
+	EXPECT_TRUE(static_cast<bool>(mtl::stop_predicate_for(mtl::wait_purpose::frame)));
+}
+
+TEST(MTLTimeline, HangInvalidatesOnlyTheDroppedAndLaterCommits)
+{
+	using record = mtl::command_recorder::commit_write_record;
+
+	std::deque<record> entries{
+		record{ 1, { utils::address_range32::start_length(0x1000, 0x100) } },
+		record{ 2, { utils::address_range32::start_length(0x2000, 0x100) } },
+		record{ 3, { utils::address_range32::start_length(0x3000, 0x100) } },
+	};
+
+	const auto ranges = mtl::command_recorder::ranges_to_invalidate(entries, 2);
+
+	ASSERT_EQ(ranges.size(), 2u);
+	EXPECT_EQ(ranges[0].start, 0x2000u);
+	EXPECT_EQ(ranges[1].start, 0x3000u);
+}
+TEST(MTLTimeline, RecoveryBudgetExhaustsOnFourthFaultInWindow)
+{
+	// Four faults inside ten seconds declare loss; a fault after the window
+	// slides starts a fresh budget.
+	mtl::recovery_budget budget;
+	const auto t0 = std::chrono::steady_clock::time_point{};
+
+	EXPECT_FALSE(budget.note(t0));
+	EXPECT_FALSE(budget.note(t0 + std::chrono::seconds(3)));
+	EXPECT_FALSE(budget.note(t0 + std::chrono::seconds(6)));
+	EXPECT_TRUE(budget.note(t0 + std::chrono::seconds(9)));
+	EXPECT_EQ(budget.count(), 4u);
+
+	EXPECT_FALSE(budget.note(t0 + std::chrono::seconds(11)));
+	EXPECT_EQ(budget.count(), 1u);
+}
+
+TEST(MTLTimeline, FeedbackEpochMustBeCurrent)
+{
+	EXPECT_TRUE(mtl::feedback_from_current_epoch(2, 2));
+	EXPECT_FALSE(mtl::feedback_from_current_epoch(1, 2));
+	EXPECT_FALSE(mtl::feedback_from_current_epoch(2, 1));
+}
+
+TEST(MTLTimeline, OnlyARepeatHangInsideTheWindowRebuildsTheQueue)
+{
+	// No previous hang, a hang outside the window, and a clock that did not
+	// advance all keep the queue; a second hang inside the window is the
+	// driver's escalation to ignoring submissions and rebuilds it.
+	constexpr u64 window_ns = 5'000'000'000ull;
+	constexpr u64 first_ns = 10'000'000'000ull;
+
+	EXPECT_FALSE(mtl::hang_is_a_repeat(0, first_ns, window_ns));
+	EXPECT_FALSE(mtl::hang_is_a_repeat(first_ns, first_ns + window_ns + 1, window_ns));
+	EXPECT_FALSE(mtl::hang_is_a_repeat(first_ns, first_ns, window_ns));
+	EXPECT_TRUE(mtl::hang_is_a_repeat(first_ns, first_ns + window_ns - 1, window_ns));
 }
 
 TEST(MTLTimeline, DependencyAlreadyReachedRunsInline)

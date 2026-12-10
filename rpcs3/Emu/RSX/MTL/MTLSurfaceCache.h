@@ -9,7 +9,7 @@
 
 namespace mtl
 {
-	// The trait set of the generic surface store (HLD-01 §3.3).  Every member is a
+	// The trait set of the generic surface store.  Every member is a
 	// decision about the Metal projection of the RSX surface model, and nothing else.
 	// The traits hold no state: a member that allocates gets the resource layer from
 	// its command list.
@@ -49,15 +49,15 @@ namespace mtl
 
 	};
 
-	// The generic store is not forked (HLD-02 I10); only the traits above are Metal.
+	// The generic store is not forked; only the traits above are Metal.
 	class surface_cache : public rsx::surface_store<surface_cache_traits>
 	{
 	public:
-		// M-1: drop invalidated surfaces that nothing references and whose slot has
+		// Drop invalidated surfaces that nothing references and whose slot has
 		// completed, then run the store's usual pressure cleanup.  Metal 4 command
 		// buffers hold no references, so `has_refs()` alone is not proof the GPU is
 		// done; `is_reusable_now()` and the age guard are.
-		// PF-8: return whether anything was freed, so the caller invalidates the
+		// Return whether anything was freed, so the caller invalidates the
 		// sampler registers only when a bound image may have gone away.
 		bool trim(command_recorder& cmd, rsx::problem_severity severity);
 	};

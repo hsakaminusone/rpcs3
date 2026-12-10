@@ -26,7 +26,7 @@ namespace mtl
 		state.depth_clip_mode = capture_depth_clip_mode(ctx.draw_state.depth_stencil);
 
 		// The helper writes both out-params; keep the defaults when the offset is
-		// off (LLD-raster §3.4, invariant 6).
+		// off.
 		f32 depth_bias = 0.0f;
 		f32 depth_slope_scale = 0.0f;
 		if (capture_depth_bias(raster, depth_bias, depth_slope_scale))
@@ -44,7 +44,7 @@ namespace mtl
 		state.depth_bounds_max = bounds.max;
 
 		// The guest clip range is recorded for the state dump only.  The shader
-		// already emits window z, so the viewport stays [0, 1] (C19).
+		// already emits window z, so the viewport stays [0, 1].
 		state.has_clip_range = capture_clip_range(raster, state.znear, state.zfar);
 
 		// The decoded constant is only valid while blending is enabled; the value is
@@ -96,13 +96,13 @@ namespace mtl
 			return;
 		}
 
-		// QW4/P-3: when the encoder already carries the previous draw's state, only
+		// When the encoder already carries the previous draw's state, only
 		// the fields that changed are re-applied.  A fresh encoder passes null and
 		// gets every field.
 		const bool full = previous == nullptr;
 		const auto changed = [&](auto member) { return full || (state.*member) != (previous->*member); };
 
-		// PF-11: a release counter for the per-draw state cost, whether the state
+		// A release counter for the per-draw state cost, whether the state
 		// was applied in full or diffed against the previous draw.
 		stats::get().state_sets.fetch_add(1, std::memory_order_relaxed);
 
@@ -131,12 +131,12 @@ namespace mtl
 			encoder->setDepthClipMode(state.depth_clip_mode);
 		}
 
-		// PF-5: the native depth-bounds test exists from GPU family Apple10 (M5 /
+		// The native depth-bounds test exists from GPU family Apple10 (M5 /
 		// A19).  On the Apple9 driver the setter reaches
 		// -[AGXG17FamilyRenderContext_mtlnext setDepthTestMinBound:maxBound:] and
 		// traps there (EXC_BREAKPOINT; crash report 2026-10-18 01:07), which is why
 		// this is probed and not assumed.  On Apple9 the bounds are still the
-		// fragment-shader emulation fed by the depth mirror (LLD-depth-rop §3.4).
+		// fragment-shader emulation fed by the depth mirror.
 		if (native_depth_bounds &&
 			(full || state.depth_bounds_min != previous->depth_bounds_min ||
 				state.depth_bounds_max != previous->depth_bounds_max))
@@ -144,7 +144,7 @@ namespace mtl
 			encoder->setDepthTestBounds(state.depth_bounds_min, state.depth_bounds_max);
 		}
 
-		// The RSX has no depth-bias clamp term (LLD-raster §3.4).  The guest
+		// The RSX has no depth-bias clamp term.  The guest
 		// constant is expressed in units of R = 2^24 - 1, one D24 step.  Metal's
 		// r is one ulp of the Depth32Float attachment at the primitive's maximum
 		// depth; for the near-one depth a polygon spans that is 2^-24, so the two
@@ -170,12 +170,12 @@ namespace mtl
 
 		// The viewport rectangle is the surface clip scaled to the attachment
 		// extent; the RSX viewport transform lives in the vertex env
-		// (LLD-raster §3.1, invariant 1), and the rectangle carries the one
+		// and the rectangle carries the one
 		// clip-space Y flip (invariant 2).
 		// The vertex shader already applied the RSX z transform
 		// (_EMULATE_ZCLIP_XFORM_*), so gl_Position carries window z.  Applying the
 		// guest clip range again on the viewport would transform it twice; Metal
-		// has no unrestricted depth range, so the viewport is always [0, 1] (C19).
+		// has no unrestricted depth range, so the viewport is always [0, 1].
 		if (full || state.raster_width != previous->raster_width || state.raster_height != previous->raster_height)
 		{
 			constexpr f64 znear = 0.0;

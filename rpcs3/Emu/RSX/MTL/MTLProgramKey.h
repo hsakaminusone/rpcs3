@@ -13,7 +13,7 @@
 
 namespace mtl
 {
-	// H-7: the identity of an interpreter instruction block.  The block is copied
+	// The identity of an interpreter instruction block.  The block is copied
 	// from live guest ucode and reused for the rest of the frame, so the key must
 	// name every field the shader body reads from the block header.  The fields
 	// are compared directly instead of being XOR-folded into one word, because a

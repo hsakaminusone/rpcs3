@@ -20,7 +20,7 @@ void WaitForSPUsToEmptySNRs(ppu_thread& ppu, u32 spu_id, u32 snr_mask)
 	}
 
 	// Wait until specified SNRs are reported empty at least once
-	for (bool has_busy = true; has_busy && !ppu.is_stopped(); std::this_thread::yield())
+	for (bool has_busy = true; has_busy && !ppu.is_stopped(); switch_thread())
 	{
 		has_busy = false;
 

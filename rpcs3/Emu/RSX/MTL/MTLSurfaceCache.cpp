@@ -51,7 +51,7 @@ namespace mtl
 	bool surface_cache_traits::is_reusable_surface(const surface_type& surface, const surface_type& ref)
 	{
 		// The image shape must match, because the allocation is reused as it is
-		// (surface_store.h:108).  A surface the slot that invalidated it has not
+		// A surface the slot that invalidated it has not
 		// finished with must not be handed to a new allocation: the command
 		// buffer still renders into or samples this image even though the RSX
 		// refcount is zero.
@@ -71,7 +71,7 @@ namespace mtl
 			return false;
 		}
 
-		// The invalidated-resource reuse path (surface_store.h:554-580) asks with
+		// The invalidated-resource reuse path asks with
 		// check_refs set.  A refcount of zero is not enough: the Metal 4 command
 		// buffer holds no strong reference, so the frame clock is the only proof
 		// that the slot which invalidated this surface is done with the image.
@@ -109,7 +109,7 @@ namespace mtl
 		surface->set_format(format);
 
 		// The channel meaning follows the new format, not the one the allocation
-		// was created for (GLRenderTargets.h:379, VKRenderTargets.h:538).  A surface
+		// was created for.  A surface
 		// retagged from one colour layout to another would otherwise sample with
 		// the previous layout's swizzle.
 		const std::array<MTL::TextureSwizzle, 4> layout = mtl::get_surface_component_layout(format);
@@ -133,7 +133,7 @@ namespace mtl
 	{
 		// A surface that is about to become an attachment must hold the guest
 		// contents, because a partial write leaves the rest of the surface in place
-		// (HLD-02 §2.1).
+		//
 		surface->memory_barrier(cmd, rsx::surface_access::gpu_reference);
 		surface->memory_usage_flags |= rsx::surface_usage_flags::attachment;
 	}
@@ -141,7 +141,7 @@ namespace mtl
 	void surface_cache_traits::prepare_surface_for_sampling(command_list_type, surface_type)
 	{
 		// No Metal state tracks the binding: the pass scheduler owns attachment
-		// selection (HLD-03 §2.4).
+		// selection.
 	}
 
 	void surface_cache_traits::notify_surface_invalidated(const surface_storage_type& surface)
@@ -180,7 +180,7 @@ namespace mtl
 			auto result = std::make_unique<surface>(cmd.resources(), cmd.get_blitter());
 
 			// The clone keeps the reference format and sample count, and takes its
-			// extent from the region (surface_store.h:181).
+			// extent from the region.
 			if (ref->is_depth_surface())
 			{
 				result->create_depth(address, ref->get_surface_depth_format(), prev.width, prev.height, ref->get_rsx_pitch(), ref->get_aa_mode(), scaling);
@@ -212,7 +212,7 @@ namespace mtl
 
 			// A reused sink was created for some earlier region, so its scaling and
 			// channel layout are stale.  GL and VK copy both here
-			// (GLRenderTargets.h:288/295, VKRenderTargets.h:423/429); without it a
+			// without it a
 			// clone's dimensions and sampled channels come from the previous life.
 			sink->set_resolution_scaling_config(scaling);
 			sink->set_native_component_layout(ref->get_native_component_layout());
@@ -225,8 +225,8 @@ namespace mtl
 			sink->queue_tag(address);
 		}
 
-		// A clone of a locked surface inherits the lock (GLRenderTargets.h:303,
-		// VKRenderTargets.h:449).  queue_tag() above clears texture_cache_metadata,
+		// A clone of a locked surface inherits the lock (,
+		// ).  queue_tag() above clears texture_cache_metadata,
 		// so this has to run after the initialisation block, or the clone stays
 		// unlocked while the section it backs is still protected.
 		sink->on_clone_from(ref);
@@ -258,7 +258,7 @@ namespace mtl
 			return {};
 		}
 
-		// PF-2: the surface is a decoded image; the pitch is only the guest row
+		// The surface is a decoded image; the pitch is only the guest row
 		// stride, so a change of pitch neither resizes nor reinterprets the
 		// pixels.  The conversion is the old contents moved into an image created
 		// at the new pitch, and the store inherits that image instead of
@@ -303,7 +303,7 @@ namespace mtl
 
 		// The converted image stands in for the source's contents, so it also
 		// inherits the guest tag, the raster layout and any texture-cache lock
-		// (surface_utils.h:850).
+		//
 		result->on_clone_from(ref);
 
 		// `on_clone_from` carries the source pitch, which is the one replaced.
@@ -315,7 +315,7 @@ namespace mtl
 		ref->memory_barrier(cmd, rsx::surface_access::transfer_read);
 
 		// Same format, same rectangle: the typeless copy is one texture-to-texture
-		// blit (MTLCommandRecorder.cpp, copy_typeless).
+		// blit.
 		const areai rect = { 0, 0,
 			static_cast<s32>(std::min(ref->value()->width(), result->value()->width())),
 			static_cast<s32>(std::min(ref->value()->height(), result->value()->height())) };
@@ -331,20 +331,41 @@ namespace mtl
 			return {};
 		}
 
+		// The copy wrote the converted image; a depth mirror made from it later
+		// must not read as current against pre-copy contents.
+		if (result->is_depth_surface())
+		{
+			result->note_depth_write();
+		}
+
 
 		return result;
 	}
 
 	bool surface_cache::trim(command_recorder& cmd, rsx::problem_severity severity)
 	{
-		// B-5: present reads the snapshot, not this store's surfaces, so a busy
-		// present queue does not block a trim (F-6).
+		// Present reads the snapshot, not this store's surfaces, so a busy
+		// present queue does not block a trim.
 		// Three completed frames of disuse: the slot guard alone would let a surface
 		// go the instant its own commit finished, while a later, still-recording
 		// frame can still reference it through a bind group the cache handed out.
 		constexpr u64 trim_age = 3;
+		// A depth mirror is a second full-size image kept only for sampling.
+		// Two seconds of disuse at presentation rates is long enough that a
+		// title cycling between areas is not paying an allocation and a copy
+		// per return, and short enough that a surface the title stopped
+		// sampling does not hold its mirror for the whole run.
+		constexpr u64 mirror_idle_age = 120;
 		const u64 current_frame = cmd.resources().frame_serial();
 		u64 freed = 0;
+
+		// Live depth surfaces keep their mirrors here, not in the
+		// invalidated list below.  Release the mirrors idle past the limit;
+		// the surface itself and its contents stay.
+		for (auto it = m_depth_stencil_storage.begin_range(utils::address_range32::start_end(0, 0xFFFFFFFFu)); it != m_depth_stencil_storage.end(); ++it)
+		{
+			it->second->release_unused_mirror(current_frame, mirror_idle_age);
+		}
 
 		for (auto it = invalidated_resources.begin(); it != invalidated_resources.end();)
 		{

@@ -1,0 +1,51 @@
+name: Metal 4 Release Cut
+
+# Manual release cut: scrub a metal4-dev commit into the public release
+# tree, prove it compiles, and push it fast-forward only.  The push is a
+# plain git push of the commit the scrubber created on top of the previous
+# release tip, so a non-fast-forward update fails instead of rewriting the
+# release branch.  There is deliberately no force path here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dev_commit:
+        description: 'metal4-dev commit to cut the release from'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  Release:
+    name: Cut release/metal4
+    if: github.ref_name == 'metal4-dev'
+    runs-on: macos-26
+    env:
+      CCACHE_DIR: /tmp/ccache_dir
+      KK_CACHE_DIR: /tmp/rpcs3-kosmickrisp
+      QT_VER: '6.12.1'
+      QT_VER_MAIN: '6'
+      LLVM_COMPILER_VER: '23'
+    steps:
+      - name: Checkout the development commit
+        uses: actions/checkout@main
+        with:
+          ref: ${{ inputs.dev_commit }}
+          fetch-depth: 0
+
+      - name: Setup MacPorts
+        uses: melusina-org/setup-macports@v1
+
+      # The full build produces build/compile_commands.json, which the
+      # scrubber's compile gate replays against the scrubbed tree.
+      - name: Build
+        run: .ci/build-mac.sh
+
+      - name: Scrub, verify, compile-gate and push (fast-forward only)
+        run: >
+          python3 .metal4-release-scrub.py release
+          --previous origin/release/metal4
+          --compile-commands build/compile_commands.json
+          --push

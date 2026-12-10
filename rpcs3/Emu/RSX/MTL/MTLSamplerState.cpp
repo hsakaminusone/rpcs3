@@ -1,4 +1,5 @@
 #include "MTLSamplerState.h"
+#include "MTLResourceManager.h"
 
 #ifdef RSX_ENABLE_METAL4
 
@@ -77,7 +78,7 @@ namespace mtl
 		{
 		case rsx::texture_minify_filter::nearest:
 		case rsx::texture_minify_filter::linear:
-			// The minify filter names the mipmap base level (gcm_enums.h:1526-1527).
+			// The minify filter names the mipmap base level.
 			return MTL::SamplerMipFilterNotMipmapped;
 		case rsx::texture_minify_filter::nearest_nearest:
 		case rsx::texture_minify_filter::linear_nearest:
@@ -87,7 +88,7 @@ namespace mtl
 			return MTL::SamplerMipFilterLinear;
 		case rsx::texture_minify_filter::convolution_min:
 			// Vulkan keeps the linear min filter but sets sample_mipmaps = false
-			// (VKFormats.cpp:44), so the chain is not sampled.
+			// so the chain is not sampled.
 			return MTL::SamplerMipFilterNotMipmapped;
 		}
 
@@ -111,7 +112,7 @@ namespace mtl
 		default: samples = 1; break;
 		}
 
-		// Metal accepts only the powers of two 1, 2, 4, 8 and 16 (K1).  Round up,
+		// Metal accepts only the powers of two 1, 2, 4, 8 and 16.  Round up,
 		// because the guest asked for at least this many samples, and clamp to the
 		// Metal ceiling.
 		return std::min(rsx::next_pow2(samples), 16u);
@@ -121,7 +122,7 @@ namespace mtl
 	{
 		if (get_mip_filter(filter) == MTL::SamplerMipFilterNearest)
 		{
-			// Round to nearest 0.5 to match the Vulkan path (VKDraw.cpp:506-511).
+			// Round to nearest 0.5 to match the Vulkan path.
 			bias = std::floor(bias * 2.0f + 0.5f) * 0.5f;
 		}
 
@@ -130,7 +131,7 @@ namespace mtl
 
 	MTL::SamplerBorderColor get_closest_border_color(const color4f& color)
 	{
-		// Metal has three border colours (04 R18).  A bright colour becomes white, then
+		// Metal has three border colours.  A bright colour becomes white, then
 		// an opaque colour becomes black, then transparent black.
 		if ((color.r + color.g + color.b) > 1.35f)
 		{
@@ -150,7 +151,7 @@ namespace mtl
 
 		// The fields shared by the two texture classes.  The comparison sampler is
 		// selected by the sampled format: the RSX compares a fetched depth against
-		// the reference instead of filtering it (VKDraw.cpp:404-410).
+		// the reference instead of filtering it.
 		template <typename Texture>
 		sampler_state capture_sampler(const Texture& texture)
 		{
@@ -163,7 +164,7 @@ namespace mtl
 			state.mag_filter = texture.mag_filter();
 
 			// The LOD range is clamped to the resident mip chain, because the guest
-			// value can exceed it (VKDraw.cpp:467-518).  The bias is only sampled
+			// value can exceed it.  The bias is only sampled
 			// when the chain has mips, and is quantized for Metal in the helper.
 			const u32 mipmaps = texture.get_exact_mipmap_count();
 			if (get_mip_filter(state.min_filter) != MTL::SamplerMipFilterNotMipmapped && mipmaps > 1)
@@ -188,12 +189,12 @@ namespace mtl
 		sampler_state state = capture_sampler(texture);
 
 		// The SNORM expansion is part of the RSX border colour
-		// (RSXTexture.cpp:376-378; VKDraw.cpp:412-413).
+		//
 		const color4f border = texture.remapped_border_color(texture.argb_signed() != 0);
 		state.border_color = get_closest_border_color(border);
 
 		// Metal has three border colours; a guest colour that is not one of them
-		// is returned by the shader instead (T11).  The sampler clamps to the
+		// is returned by the shader instead.  The sampler clamps to the
 		// edge on the axes the shader tests, so the fetch itself is valid.
 		if (rsx::is_border_clamped_texture(texture))
 		{
@@ -205,7 +206,7 @@ namespace mtl
 			{
 				state.border_value = border;
 
-				// R3-33: a cube map is sampled with a direction vector, whose
+				// A cube map is sampled with a direction vector, whose
 				// components are outside [0, 1] for most faces.  The shader's
 				// per-axis test would classify those faces as border, so the S/T
 				// bits are only meaningful on a 1D/2D/3D texture.
@@ -234,18 +235,18 @@ namespace mtl
 
 		// The shader re-expands signed channels and applies gamma, and the depth
 		// pack is decoded after the fetch.  Linear filtering runs before that
-		// work, so it would filter the undecoded value (VKDraw.cpp:419-437).
+		// work, so it would filter the undecoded value.
 		// A gamma texture whose host format has an sRGB view is the exception: the
-		// hardware expands it, so it filters like any other colour texture (T8).
+		// hardware expands it, so it filters like any other colour texture.
 		//
 		// The resolved word carries the view the cache chose: it has the gamma bits
 		// cleared when an sRGB view is bound, so the sampler and the shader control
-		// word make the same decision (L-1).
+		// word make the same decision.
 		const rsx::texture_format_ex format_ex =
 			resolved_format_ex ? *resolved_format_ex : texture.format_ex();
 		const u32 format = texture.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
 		const bool gamma_in_shader = format_ex.hw_SRGB_possible() && !guest_format_has_srgb_host(format);
-		// L-1: a comparison sampler is not forced to nearest.  The hardware
+		// A comparison sampler is not forced to nearest.  The hardware
 		// compares each tap and filters the comparison results, which is the
 		// PCF the guest asks for with a linear filter; Vulkan leaves the guest
 		// filter in place for the same reason.  Only a value the shader decodes
@@ -254,7 +255,7 @@ namespace mtl
 			(format_ex.texel_remap_control & rsx::texture_control_bits::SEXT_MASK) != 0 ||
 			gamma_in_shader;
 
-		// L-27: `force_nearest` also switches the mip filter to nearest, so the
+		// `force_nearest` also switches the mip filter to nearest, so the
 		// bias must be quantised for that filter and not for the guest's, or a
 		// gamma or signed-channel texture keeps a half-step offset it never asked
 		// for.  The clamp inside the helper applies either way.
@@ -274,11 +275,11 @@ namespace mtl
 		sampler_state state = capture_sampler(texture);
 
 		// A vertex fetch has no derivatives, so Vulkan and OpenGL force nearest and
-		// do not filter across the mip chain (VKDraw.cpp:606-619).  Vulkan still
+		// do not filter across the mip chain.  Vulkan still
 		// selects a mip with MIPMAP_MODE_NEAREST, not "no mipmapping", so the Metal
 		// minify mode must carry the nearest mip selection: a plain `nearest` maps
 		// to SamplerMipFilterNotMipmapped, whose samples all come from level 0
-		// (MTLSampler.h:32) and make the LOD range inert (T9).
+		// and make the LOD range inert.
 		state.min_filter = rsx::texture_minify_filter::nearest_nearest;
 		state.mag_filter = rsx::texture_magnify_filter::nearest;
 		const f32 max_level = static_cast<f32>(std::max<u32>(texture.get_exact_mipmap_count(), 1) - 1);
@@ -287,8 +288,8 @@ namespace mtl
 		state.lod_bias = 0.0f;
 
 		// CELL_GCM_TEXTURE_UN selects unnormalized coordinates.  Metal requires
-		// clamp-to-edge on R and no mip filter for that mode (VKDraw.cpp:594,608,617;
-		// KK kk_sampler.c:52-60, :108-110).  A vertex texture is 2D, so R is unused
+		// clamp-to-edge on R and no mip filter for that mode (,608,617;
+		// KK -60,:108-110).  A vertex texture is 2D, so R is unused
 		// otherwise; Vulkan binds repeat there.
 		state.unnormalized_coords = (texture.format() & CELL_GCM_TEXTURE_UN) != 0;
 		state.wrap_r = state.unnormalized_coords
@@ -304,7 +305,7 @@ namespace mtl
 	sampler_state stencil_mirror_sampler()
 	{
 		// Clamp-to-border with an opaque-black border, nearest, no mip
-		// (VKDraw.cpp:707-717).
+		//
 		sampler_state state;
 		state.wrap_s = state.wrap_t = state.wrap_r = rsx::texture_wrap_mode::border;
 		state.border_color = MTL::SamplerBorderColorOpaqueBlack;
@@ -317,7 +318,7 @@ namespace mtl
 		MTL::SamplerDescriptor* descriptor = MTL::SamplerDescriptor::alloc()->init();
 
 		// The draw path binds samplers by gpuResourceID inside an argument
-		// buffer, so the descriptor has to allow it (C11).
+		// buffer, so the descriptor has to allow it.
 		descriptor->setSupportArgumentBuffers(true);
 
 		descriptor->setSAddressMode((state.border_axis_mask & (1u << rsx::texture_control_bits::BORDER_S)) ? MTL::SamplerAddressModeClampToEdge : get_address_mode(state.wrap_s));
@@ -347,7 +348,7 @@ namespace mtl
 
 		if (state.unnormalized_coords)
 		{
-			// M-2: Apple requires a non-normalized sampler to use clamp address
+			// Apple requires a non-normalized sampler to use clamp address
 			// modes, no mip filter, equal min and mag filters and anisotropy 1
 			// (Metal Shading Language spec, sampler state).  Enforcing it here
 			// covers vertex and fragment samplers; the guest's wrap modes apply to
@@ -357,8 +358,11 @@ namespace mtl
 			descriptor->setTAddressMode(MTL::SamplerAddressModeClampToEdge);
 			descriptor->setRAddressMode(MTL::SamplerAddressModeClampToEdge);
 			// Metal only requires min == mag here, so the guest magnify filter
-			// applies to both: an unnormalized unit can still be bilinear.
-			const MTL::SamplerMinMagFilter unnormalized_filter = get_min_mag_filter(state.mag_filter);
+			// applies to both: an unnormalized unit can still be bilinear.  A
+			// forced-nearest unit stays nearest, or the shader would decode a
+			// value the hardware already filtered.
+			const MTL::SamplerMinMagFilter unnormalized_filter = state.force_nearest
+				? MTL::SamplerMinMagFilterNearest : get_min_mag_filter(state.mag_filter);
 			descriptor->setMinFilter(unnormalized_filter);
 			descriptor->setMagFilter(unnormalized_filter);
 			descriptor->setMipFilter(MTL::SamplerMipFilterNotMipmapped);
@@ -370,7 +374,7 @@ namespace mtl
 		if (state.depth_compare)
 		{
 			// The sampler sees the reference first, the RSX compares the texel first,
-			// so a directed function is swapped (VKDraw.cpp:32-45, REVIEW-FINDINGS.md A7).
+			// so a directed function is swapped.
 			descriptor->setCompareFunction(get_compare_function(state.compare, true));
 		}
 
@@ -418,6 +422,9 @@ namespace mtl
 		m_cache.clear();
 		m_order.clear();
 
+		// At shutdown the device has idled, so retired samplers can go too.
+		m_retired.release_all([](MTL::SamplerState* object) { object->release(); });
+
 		if (m_fallback)
 		{
 			m_fallback->release();
@@ -425,6 +432,19 @@ namespace mtl
 		}
 
 		m_device = nullptr;
+		m_resources = nullptr;
+	}
+
+	void sampler_cache::collect()
+	{
+		if (!m_resources)
+		{
+			return;
+		}
+
+		m_retired.collect(
+			[this](u64 value) { return m_resources->rsx_complete(value); },
+			[](MTL::SamplerState* object) { object->release(); });
 	}
 
 	MTL::SamplerState* sampler_cache::get(const sampler_state& state)
@@ -432,7 +452,7 @@ namespace mtl
 		const auto found = m_cache.find(state);
 		if (found != m_cache.end())
 		{
-			// C-29: promote to most-recently-used.
+			// Promote to most-recently-used.
 			m_order.splice(m_order.begin(), m_order, found->second.position);
 			return found->second.object;
 		}
@@ -441,7 +461,7 @@ namespace mtl
 
 		if (m_cache.size() >= max_samplers)
 		{
-			// C-29: evict the least-recently-used object.  The cache is capped below
+			// Evict the least-recently-used object.  The cache is capped below
 			// the device's sampler limit, so a nil build below only happens for a
 			// genuinely impossible state.
 			const sampler_state& victim = m_order.back();
@@ -449,7 +469,22 @@ namespace mtl
 
 			if (victim_it != m_cache.end())
 			{
-				victim_it->second.object->release();
+				// A command buffer holds no strong reference to a sampler it
+				// binds, so the object must survive until every commit that can
+				// name it has signalled.  Retire it on the completion timeline
+				// instead of releasing it under a possibly in-flight command.
+				const u64 value = m_resources ? m_resources->open_commit_value() : 0;
+
+				if (value == 0)
+				{
+					// No commit is open, so nothing recorded can name this sampler.
+					victim_it->second.object->release();
+				}
+				else
+				{
+					m_retired.push(victim_it->second.object, value);
+				}
+
 				m_cache.erase(victim_it);
 			}
 
@@ -460,7 +495,7 @@ namespace mtl
 
 		if (!object)
 		{
-			// C-29: a nil sampler binds an empty unit.  Build one default sampler and
+			// A nil sampler binds an empty unit.  Build one default sampler and
 			// keep serving it, so the unit reads as clamp-to-edge nearest instead of
 			// reading nothing.
 			if (!m_failure_logged)
