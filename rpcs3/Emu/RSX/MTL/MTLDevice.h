@@ -110,6 +110,14 @@ namespace mtl
 		return allocated + bytes <= cap;
 	}
 
+	// Whether an allocation of this storage mode counts against the cap.
+	// Memoryless storage lives in tile memory with no backing allocation, so
+	// refusing it would free nothing.
+	inline bool allocation_counts_against_cap(MTL::StorageMode mode)
+	{
+		return mode != MTL::StorageMode::StorageModeMemoryless;
+	}
+
 	// The pool-size multiplier for a device's recommended working set.  The
 	// small tier (the 8 GB class) keeps today's sizes exactly; larger tiers
 	// scale the heap blocks, spill budget and readback pool up with the
