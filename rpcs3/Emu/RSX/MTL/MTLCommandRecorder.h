@@ -1166,16 +1166,25 @@ namespace mtl
 		std::atomic<u32> m_queue_epoch{ 0 };
 
 		// A record dropped because the ring was full is not lost silently:
-		// the flag and the most severe dropped fault (a gpu_fault value) let
-		// drain_feedback classify it as if its record had arrived, so a
-		// dropped fault cannot strand a waiter until the long timeout.  The
-		// remaining fields describe that worst dropped commit.
+		// the flag and the most severe dropped fault let drain_feedback
+		// classify it as if its record had arrived, so a dropped fault cannot
+		// strand a waiter until the long timeout.  The fields travel as one
+		// locked record: published field by field, a second overflow landing
+		// mid-drain could mix one fault's index with another's code.
 		std::atomic<bool> m_feedback_overflow{false};
-		std::atomic<u32> m_worst_error{0};
-		std::atomic<u32> m_worst_index{0};
-		std::atomic<u32> m_worst_epoch{0};
-		std::atomic<u64> m_worst_completion{0};
-		std::atomic<s64> m_worst_code{0};
+
+		struct overflow_record
+		{
+			bool present = false;
+			u32 fault = 0; // gpu_fault
+			u32 index = 0;
+			u32 epoch = 0;
+			u64 completion = 0;
+			s64 code = 0;
+		};
+
+		std::mutex m_overflow_lock;
+		overflow_record m_overflow; // guarded by m_overflow_lock
 
 		// Slot objects whose last wait on the replaced queue timed out: the
 		// old queue may still touch them, so they are not released on the

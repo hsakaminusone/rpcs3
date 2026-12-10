@@ -5133,15 +5133,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 				if (fault != gpu_fault::none)
 				{
-					const u32 worst = m_worst_error.load(std::memory_order_acquire);
+					std::lock_guard lock(m_overflow_lock);
 
-					if (gpu_fault_severity(fault) > gpu_fault_severity(static_cast<gpu_fault>(worst)))
+					if (!m_overflow.present ||
+						gpu_fault_severity(fault) > gpu_fault_severity(static_cast<gpu_fault>(m_overflow.fault)))
 					{
-						m_worst_index.store(index, std::memory_order_relaxed);
-						m_worst_epoch.store(epoch, std::memory_order_relaxed);
-						m_worst_completion.store(completion, std::memory_order_relaxed);
-						m_worst_code.store(error->code(), std::memory_order_relaxed);
-						m_worst_error.store(static_cast<u32>(fault), std::memory_order_release);
+						m_overflow = { true, static_cast<u32>(fault), index, epoch, completion, error->code() };
 					}
 				}
 			}
@@ -5212,16 +5209,22 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// released instead of waiting out the long timeout.
 		if (m_feedback_overflow.exchange(false, std::memory_order_acq_rel))
 		{
-			const u32 worst = m_worst_error.exchange(0, std::memory_order_acq_rel);
+			overflow_record dropped_src;
 
-			if (worst != static_cast<u32>(gpu_fault::none))
+			{
+				std::lock_guard lock(m_overflow_lock);
+				dropped_src = m_overflow;
+				m_overflow = {};
+			}
+
+			if (dropped_src.present && dropped_src.fault != static_cast<u32>(gpu_fault::none))
 			{
 				feedback_record dropped{};
-				dropped.index = m_worst_index.load(std::memory_order_relaxed);
-				dropped.epoch = m_worst_epoch.load(std::memory_order_relaxed);
-				dropped.fault = worst;
-				dropped.value = m_worst_completion.load(std::memory_order_relaxed);
-				dropped.code = m_worst_code.load(std::memory_order_relaxed);
+				dropped.index = dropped_src.index;
+				dropped.epoch = dropped_src.epoch;
+				dropped.fault = dropped_src.fault;
+				dropped.value = dropped_src.completion;
+				dropped.code = dropped_src.code;
 				dropped.what = "dropped-feedback";
 				std::snprintf(dropped.message, sizeof(dropped.message), "%s",
 					"feedback ring overflowed and this fault record was dropped; classified from the worst dropped error");
