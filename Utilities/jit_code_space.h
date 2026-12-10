@@ -6,6 +6,11 @@
 
 // Code-space reuse (§8.5.1).
 //
+// Not wired into the recompiler, and unsafe to wire until a quiescent-state
+// scheme proves no PPU thread is currently executing inside the old chunk:
+// the epoch below tracks cached links, not a running thread.  This file
+// builds only behind the native-tier switch.
+//
 // With per-page invalidation a recompiled block needs a home, and unmapping one
 // per recompile is both slow and hostile to the instruction cache. Compiled code
 // is therefore allocated in fixed chunks and a chunk is reused in place, never

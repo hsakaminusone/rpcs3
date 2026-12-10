@@ -7,6 +7,9 @@
 
 // Loop-first region formation.
 //
+// Not consumed by the translator yet; builds only behind the native-tier
+// switch.
+//
 // The unit of translation is a region: one entry and every block reachable from
 // it without crossing a block that could be reached from somewhere else. The
 // frontend already has the control-flow information for this — it is the same

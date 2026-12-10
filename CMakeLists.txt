@@ -44,6 +44,7 @@ option(USE_OPENXR "OpenXR support for VR controllers and headsets (requires Vulk
 option(USE_METAL4 "Metal 4 render backend (Apple silicon, macOS 26+ at runtime)" ON)
 option(RPCS3_METAL_DEV "Build the Metal 4 development tree (diagnostics, probes and witness checks)" OFF)
 option(RPCS3_METAL_DIAGNOSTICS "Build the Metal 4 development diagnostics (off for a clean A/B build)" ${RPCS3_METAL_DEV})
+option(RPCS3_CPU_NATIVE_TIER "Build the experimental native CPU tier pieces (region formation, code-chunk reuse)" OFF)
 option(USE_PRECOMPILED_HEADERS "Use precompiled headers" OFF)
 option(USE_SDL "Enables SDL input handler" ON)
 option(USE_SYSTEM_CUBEB "Prefer system cubeb instead of the builtin one" OFF)

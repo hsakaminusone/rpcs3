@@ -89,8 +89,6 @@ target_sources(rpcs3_emu PRIVATE
     ../../Utilities/date_time.cpp
     ../../Utilities/subpage_map.cpp
     ../../Utilities/jit_page_index.cpp
-    ../../Utilities/ppu_region_scan.cpp
-    ../../Utilities/jit_code_space.cpp
     ../../Utilities/File.cpp
     ../../Utilities/JITASM.cpp
     ../../Utilities/JITLLVM.cpp
@@ -110,6 +108,19 @@ if(APPLE)
         ../../darwin/util/sysinfo_darwin.mm
     )
 endif()
+
+# The experimental native CPU tier: region formation and code-chunk reuse are
+# not consumed by the translator yet, so the default build links neither.
+# Code-chunk reuse in particular is unsafe until a quiescent-state scheme
+# proves no thread executes the old chunk (see Utilities/jit_code_space.h).
+if(RPCS3_CPU_NATIVE_TIER)
+    target_sources(rpcs3_emu PRIVATE
+        ../../Utilities/ppu_region_scan.cpp
+        ../../Utilities/jit_code_space.cpp
+    )
+    target_compile_definitions(rpcs3_emu PRIVATE RPCS3_CPU_NATIVE_TIER=1)
+endif()
+
 
 target_include_directories(rpcs3_emu PUBLIC "${CMAKE_SOURCE_DIR}")
 
