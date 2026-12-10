@@ -1266,6 +1266,11 @@ namespace mtl
 		// path already owns.
 		cfg.supports_native_logic_op = false;
 
+		// The range hashes run on every draw and section lookup; Metal's
+		// implementation cost is measured, so it takes the full forms.
+		cfg.supports_full_range_vertex_fingerprint = true;
+		cfg.supports_multilane_section_hash = true;
+
 		// Forced-off on Metal 4 bring-up:
 		cfg.supports_hw_renormalization = false;   // Apple silicon is not NV silicon
 		cfg.supports_passthrough_dma = false;      // no host-pointer device DMA

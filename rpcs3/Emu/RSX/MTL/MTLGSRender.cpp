@@ -440,6 +440,7 @@ namespace mtl
 		// guest window joins the persistent residency set and the ring is sized once
 		//
 		m_frame_resources = std::make_unique<frame_resources>();
+		m_frame_resources->vertex_cache.set_full_range_hash(m_config.supports_full_range_vertex_fingerprint);
 		m_flush_queue = std::make_unique<flush_queue>();
 		// Published only once the caches the guest fault path needs exist.
 		m_frame_published.store(m_frame_resources.get(), std::memory_order_release);

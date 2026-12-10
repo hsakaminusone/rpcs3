@@ -115,6 +115,11 @@ namespace rsx
 		// know the flag: Vulkan and OpenGL have a native logic op, so only a backend
 		// without one sets it false.
 		bool supports_native_logic_op = true;    // Host has a logic-op state. Emulated in the ROP otherwise.
+		// Hash the whole vertex range for the weak vertex cache instead of the
+		// first word.  Off until measured on a backend.
+		bool supports_full_range_vertex_fingerprint = false;
+		// Hash texture sections with four independent lanes.
+		bool supports_multilane_section_hash = false;
 	};
 
 	enum class device_status

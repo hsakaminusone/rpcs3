@@ -52,6 +52,11 @@ namespace rsx
 	{
 		ensure(memory_range.valid() && locked == false);
 
+		if (const auto* renderer = get_current_renderer())
+		{
+			multilane_hash = renderer->get_backend_config().supports_multilane_section_hash;
+		}
+
 		cpu_range = address_range32(memory_range);
 		confirmed_range.invalidate();
 		locked_range.invalidate();
@@ -208,14 +213,15 @@ namespace rsx
 		// Apple silicon is most textures (16 KB host page over 4 KB guest units).
 		// The hash covers every byte either way: sampling would be faster and
 		// could silently miss a write, which is not acceptable for a texture.
-		// Under the Metal renderer four independent FNV lanes break the serial
-		// multiply chain so the loop is limited by the load, not by dependency
-		// latency.  Other renderers keep the single-accumulator loop they
-		// shipped with until the lane version is measured on them; the hash
-		// value never leaves the process, so the two forms coexist safely.
+		// A backend that advertises the multilane hash breaks the serial
+		// multiply chain into four lanes so the loop is limited by the load,
+		// not by dependency latency.  Other backends keep the
+		// single-accumulator loop they shipped with until the lane version is
+		// measured on them; the hash value never leaves the process, so the
+		// two forms coexist safely.
 		usz hash;
 
-		if (resolve_render_backend_type(g_cfg.video.renderer) == video_renderer::metal)
+		if (multilane_hash)
 		{
 			usz h0 = rpcs3::fnv_seed;
 			usz h1 = rpcs3::hash64(h0, 0x9e3779b97f4a7c15ull);
