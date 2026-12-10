@@ -72,6 +72,7 @@ namespace mtl
 		m_depth_mirror_id = {};
 		m_depth_mirror_pass = ~0u;
 		m_depth_mirror_last_use = 0;
+		m_depth_write_pass = 0;
 
 		// The guest AA mode is always reported, so get_spp() stays the guest sample
 		// count.  The host sample count follows the video

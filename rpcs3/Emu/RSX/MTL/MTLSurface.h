@@ -81,15 +81,31 @@ namespace mtl
 		// surface otherwise keeps a second full-size image for the rest of
 		// the run even after the title stops sampling it.
 		u64 m_depth_mirror_last_use = 0;
+		// The render pass a draw last wrote this surface in.  A pass that has
+		// not written depth keeps the attachment itself as the sampled image;
+		// once a draw writes it, the stored value moves during the pass and the
+		// shader reads a snapshot instead.
+		u32 m_depth_write_pass = 0;
 
 		// True when the mirror already holds the current depth generation.
 		bool depth_mirror_is_current() const { return m_depth_mirror_serial == m_depth_generation && m_depth_mirror_id._impl; }
 		bool depth_mirror_ready() const { return m_depth_mirror_id._impl != 0; }
 		u32 depth_mirror_pass() const { return m_depth_mirror_pass; }
 
+		// True when a draw wrote this surface in `pass_serial`.  Pass serials
+		// start at one, so a surface that has never been written reports false
+		// for the pass a flip is about to open.
+		bool depth_written_in_pass(u32 pass_serial) const { return m_depth_write_pass == pass_serial; }
+
 		// Every GPU write to the depth surface (draw, clear, upload, copy,
-		// resolve, blit) must call this, or the mirror serves stale depth.
-		void note_depth_write() { ++m_depth_generation; }
+		// resolve, blit) must call this, or the mirror serves stale depth.  A
+		// draw names its pass so a reader can tell whether the pass already
+		// wrote depth.
+		void note_depth_write(u32 pass_serial = 0)
+		{
+			++m_depth_generation;
+			m_depth_write_pass = pass_serial;
+		}
 
 		// Copy the depth surface into its mirror and return the mirror's resource
 		// id.  `pass_serial` is the render pass the mirror will serve; a second

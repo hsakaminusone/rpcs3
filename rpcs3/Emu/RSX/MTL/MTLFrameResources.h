@@ -241,6 +241,9 @@ namespace mtl
 		// compare reads the depth mirror at [50].
 		std::array<texture_bind, fragment_texture_count> fragment_stencil{};
 		texture_bind depth_input{};
+		// True when depth_input is the attachment itself rather than the mirror,
+		// so no copy edge precedes the pass.
+		bool depth_input_direct = false;
 
 		// The hazard record of the frame and its pass boundaries.
 		pass_scheduler scheduler;

@@ -1389,7 +1389,7 @@ u32 diagnostic_sampled_count = 0;
 		{
 			if (mtl::surface* depth = frame.attachments.depth())
 			{
-				depth->note_depth_write();
+				depth->note_depth_write(frame.recorder.pass_serial());
 			}
 		}
 
@@ -2436,11 +2436,12 @@ u32 diagnostic_sampled_count = 0;
 		}
 
 		// The emulated depth compare and the emulated depth-bounds test both
-		// read the depth surface, which this pass also holds as its depth attachment.
-		// A render pass cannot read its own attachment, so the surface is copied to a
-		// mirror in its own encoder first and the shader reads the mirror
-		// The bounds test
-		// compares that stored value, not the fragment's own depth.
+		// read the depth surface, which this pass also holds as its depth
+		// attachment.  A pass that never stores depth can bind that attachment
+		// as the sampled image; once the pass writes, the stored value moves
+		// under the shader and the surface is copied to a mirror in its own
+		// encoder instead.  The bounds test compares that stored value, not the
+		// fragment's own depth.
 		//
 		// The copy runs before this draw's pass opens and is keyed on the
 		// pass, so a depth-writing draw inside a pass does not split it again.  A
@@ -2448,6 +2449,7 @@ u32 diagnostic_sampled_count = 0;
 		// makes this draw open the next one, which is why the target serial is the
 		// next pass in that case.
 		frame.depth_input = {};
+		frame.depth_input_direct = false;
 		if (((m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE) ||
 			(m_ctx->draw_state.depth_stencil.depth_bounds_test_enabled && !m_device->f().native_depth_bounds)) &&
 			frame.attachments.has_depth())
@@ -2457,28 +2459,47 @@ u32 diagnostic_sampled_count = 0;
 			const bool encoder_owned =
 				frame.encoder && static_cast<MTL4::CommandEncoder*>(frame.encoder) == frame.recorder.current_encoder();
 			const bool candidate_join = encoder_owned && frame.attachments.can_absorb() && !samples_open_pass();
-			const bool will_copy = !depth_surface->depth_mirror_is_current() &&
-				!(depth_surface->depth_mirror_pass() == current_pass && depth_surface->depth_mirror_ready());
-			// A copy closes the current encoder, so the pass that follows is the
-			// next serial; a draw that joins the open pass keeps the current one.
-			const u32 target_pass = (candidate_join && !will_copy) ? current_pass : current_pass + 1;
 
-			const MTL::ResourceID mirror = depth_surface->mirror_depth(frame.recorder, target_pass);
+			// The pass this draw lands in: the open one when it can absorb it,
+			// otherwise the one the draw opens.
+			const u32 target_pass = candidate_join ? current_pass : current_pass + 1;
 
-			// The read is a `texelFetch`, so no sampler is needed.  Requiring
-			// one could leave slot 50 unbound while the shader still emitted the
-			// fetch, which reads unit 0 or zero.
-			if (mirror._impl)
+			// A pass that has not stored depth keeps the attachment itself as the
+			// sampled image.  Its value stays put for as long as the pass does not
+			// write, so the read needs no copy and costs no pass split.
+			if (!m_ctx->draw_state.depth_stencil.depth_write_enabled &&
+				!depth_surface->depth_written_in_pass(target_pass))
 			{
+				// The read is a `texelFetch`, so no sampler is needed.  Requiring
+				// one could leave slot 50 unbound while the shader still emitted the
+				// fetch, which reads unit 0 or zero.
 				MTL::SamplerState* sampler = frame.samplers.get(stencil_mirror_sampler());
-				frame.depth_input = { mirror, sampler ? sampler->gpuResourceID() : MTL::ResourceID{} };
+				frame.depth_input = { depth_surface->resource_id(), sampler ? sampler->gpuResourceID() : MTL::ResourceID{} };
+				frame.depth_input_direct = true;
 			}
-
-			// The copy ran in its own encoder, so the open pass (if any) is gone.
-			if (frame.encoder &&
-				static_cast<MTL4::CommandEncoder*>(frame.encoder) != frame.recorder.current_encoder())
+			else
 			{
-				frame.encoder = nullptr;
+				const bool will_copy = !depth_surface->depth_mirror_is_current() &&
+					!(depth_surface->depth_mirror_pass() == current_pass && depth_surface->depth_mirror_ready());
+				// A copy closes the current encoder, so the pass that follows is
+				// the next serial; a draw that joins the open pass keeps the
+				// current one.
+				const u32 mirror_pass = (candidate_join && !will_copy) ? current_pass : current_pass + 1;
+
+				const MTL::ResourceID mirror = depth_surface->mirror_depth(frame.recorder, mirror_pass);
+
+				if (mirror._impl)
+				{
+					MTL::SamplerState* sampler = frame.samplers.get(stencil_mirror_sampler());
+					frame.depth_input = { mirror, sampler ? sampler->gpuResourceID() : MTL::ResourceID{} };
+				}
+
+				// The copy ran in its own encoder, so the open pass (if any) is gone.
+				if (frame.encoder &&
+					static_cast<MTL4::CommandEncoder*>(frame.encoder) != frame.recorder.current_encoder())
+				{
+					frame.encoder = nullptr;
+				}
 			}
 		}
 
@@ -2570,8 +2591,9 @@ u32 diagnostic_sampled_count = 0;
 		// EXCISE-END encoder-provenance-draw-trace
 
 		// The mirror copy ran in the encoder that open_pass closed, so the pass reads
-		// the mirror across a queue-scope edge.
-		if (frame.depth_input.texture._impl)
+		// the mirror across a queue-scope edge.  An attachment read has no copy in
+		// front of it and needs no such edge.
+		if (frame.depth_input.texture._impl && !frame.depth_input_direct)
 		{
 			emit_queue_barrier(encoder, barrier_spec{ MTL::StageBlit, MTL::StageFragment, MTL4::VisibilityOptionDevice, true });
 		}
