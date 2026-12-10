@@ -2619,11 +2619,21 @@ def cmd_release(root: Path, previous: str, push: bool, compile_commands: str | N
             print("error: a setting has no reader in the release tree", file=sys.stderr)
             return 1
 
-        if compile_commands and compile_gate(tree_dir, compile_commands):
-            print("error: the scrubbed tree does not compile", file=sys.stderr)
-            return 1
-
         manifest = json.loads(manifest_path.read_text())
+
+        if compile_commands:
+            edited = {edit["path"] for edit in manifest.get("edits", [])}
+            extra_units = {rel for rel in edited if rel.endswith((".cpp", ".mm"))}
+            if any(rel.endswith((".h", ".hpp", ".hxx")) for rel in edited):
+                extra_units |= {
+                    rel for rel in tracked_files(tree_dir)
+                    if rel.startswith(("rpcs3/Emu/RSX/", "rpcs3/Emu/Cell/"))
+                    and rel.endswith((".cpp", ".mm"))
+                }
+            if compile_gate(tree_dir, compile_commands, extra_units):
+                print("error: the scrubbed tree does not compile", file=sys.stderr)
+                return 1
+
         units = len(manifest.get("edits", []))
         files = len({edit["path"] for edit in manifest.get("edits", [])})
         digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
