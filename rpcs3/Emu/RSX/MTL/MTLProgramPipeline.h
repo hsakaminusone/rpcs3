@@ -181,8 +181,10 @@ namespace mtl
 		// diagnostics level 5 (which dumps the text) is on.
 		void drop_msl_source() const;
 
-		// Regenerate the MSL text from spv when it was dropped (or never made).
-		void regenerate_msl_source() const;
+		// The MSL to compile: the retained text if it is still held, else text
+		// regenerated from the SPIR-V.  Returned by value so a compile never
+		// reads the member while another thread drops or rebuilds it.
+		std::string msl_for_compile() const;
 
 	private:
 		// The stage body.  Runs under m_translation_mutex, once per program.

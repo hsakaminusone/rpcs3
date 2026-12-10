@@ -519,6 +519,7 @@ namespace mtl
 
 	u64 shader_program::begin_library_compile() const
 	{
+		std::lock_guard lock(m_translation_mutex);
 		return m_library_slot->begin(msl.size());
 	}
 
@@ -560,17 +561,23 @@ namespace mtl
 			return;
 		}
 #endif
+		std::lock_guard lock(m_translation_mutex);
 		std::string().swap(msl);
 	}
 
-	void shader_program::regenerate_msl_source() const
+	std::string shader_program::msl_for_compile() const
 	{
+		std::lock_guard lock(m_translation_mutex);
+
 		if (!msl.empty() || spv.empty())
 		{
-			return;
+			return msl;
 		}
 
-		spv_to_msl(spv, is_vertex, msl, &color_output_mask);
+		std::string text;
+		u32 mask = 0;
+		spv_to_msl(spv, is_vertex, text, &mask);
+		return text;
 	}
 
 	bool shader_program::ensure_library_sync(MTL4::Compiler* compiler) const
@@ -631,14 +638,14 @@ namespace mtl
 			return false;
 		}
 
-		regenerate_msl_source();
+		const std::string text = msl_for_compile();
 
-		if (msl.empty())
+		if (text.empty())
 		{
 			return false;
 		}
 
-		const u64 generation = slot->begin(msl.size());
+		const u64 generation = slot->begin(text.size());
 
 		if (!generation)
 		{
@@ -648,14 +655,14 @@ namespace mtl
 		// TODO(excise): level 2; the library cache missed this program.
 		MTL_PROBE_LATCH(2, "cache/pipeline miss");
 		// TODO(excise): level 3; the library build attempt.
-		MTL_NOTE(3, "program/library build, msl bytes %zu", msl.size());
+		MTL_NOTE(3, "program/library build, msl bytes %zu", text.size());
 		// TODO(excise): level 2; the hash of one shader, for the cache question.
 		MTL_PROBE_LATCH(2, "shader hash");
 		// TODO(excise): level 2; which shader hash the title built.
-		MTL_PROBE_HISTOGRAM(2, "shader hash", ::mtl::probe::fnv1a(msl.data(), msl.size()), "msl");
+		MTL_PROBE_HISTOGRAM(2, "shader hash", ::mtl::probe::fnv1a(text.data(), text.size()), "msl");
 
 		NS::Error* error = nullptr;
-		MTL::Library* library = compile_msl(compiler, msl, &error);
+		MTL::Library* library = compile_msl(compiler, text, &error);
 		slot->finish(library, error, generation);
 
 		if (library)
@@ -907,15 +914,16 @@ namespace mtl
 			return false;
 		}
 
-		// A resubmit after the text was dropped regenerates it from spv.
-		program.regenerate_msl_source();
+		// A resubmit after the text was dropped regenerates it from spv, as a
+		// local the compile owns.
+		const std::string text = program.msl_for_compile();
 
-		if (program.msl.empty())
+		if (text.empty())
 		{
 			return false;
 		}
 
-		const u64 generation = slot->begin(program.msl.size());
+		const u64 generation = slot->begin(text.size());
 		if (!generation)
 		{
 			return false;
@@ -933,7 +941,7 @@ namespace mtl
 			pool->release();
 		};
 
-		MTL4::CompilerTask* task = compile_msl_async(compiler, program.msl, std::move(handler));
+		MTL4::CompilerTask* task = compile_msl_async(compiler, text, std::move(handler));
 		slot->attach(task);
 
 		if (!task)
