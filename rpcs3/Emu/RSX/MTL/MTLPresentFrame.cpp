@@ -796,7 +796,7 @@ namespace mtl
 			// only deepens the backlog, so the flip is dropped through the same
 			// path as a texture that could not be created.
 			std::erase_if(m_transient_snapshot_tickets,
-				[&](u64 held) { return resources.external_ticket_complete(held); });
+				[&](u64 pending_ticket) { return resources.external_ticket_complete(pending_ticket); });
 
 			if (m_transient_snapshot_tickets.size() >= max_transient_snapshots)
 			{
