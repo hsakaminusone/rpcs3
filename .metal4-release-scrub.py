@@ -591,38 +591,47 @@ def masked_code_deletions(before: str, after: str) -> list[str]:
 
 
 def comment_scope_violations(root: Path) -> list[tuple[str, str]]:
-    """Code a comment-scoped HEAD commit deleted, as (file, line) pairs.
+    """Code comment-scoped commits deleted, as (file, line) pairs.
 
-    The HEAD subject decides the scope: a subject that names comments (or
-    prose) promises a comment-only change, so any masked code line the commit
-    removed is a violation, reported here instead of passing silently.
+    Every commit being pushed is checked, not only HEAD: a subject that names
+    comments (or prose) promises a comment-only change, so any masked code
+    line the commit removed is a violation, reported here instead of passing
+    silently.  Run before the release squash, whose message never matches.
     """
-    subject = subprocess.run(
-        ["git", "-C", str(root), "log", "-1", "--format=%s"],
-        capture_output=True, text=True)
-    if subject.returncode or not re.search(r"(?i)\b(comment|prose|hygiene)\b", subject.stdout):
-        return []
-
-    names = subprocess.run(
-        ["git", "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
-        capture_output=True, text=True)
-    if names.returncode:
-        return []
+    base = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q", "@{u}"],
+                          capture_output=True, text=True)
+    upstream = base.stdout.strip() if base.returncode == 0 else "origin/metal4"
+    revs = subprocess.run(["git", "-C", str(root), "rev-list", f"{upstream}..HEAD"],
+                          capture_output=True, text=True)
+    commits = revs.stdout.split() if revs.returncode == 0 else ["HEAD"]
 
     violations: list[tuple[str, str]] = []
-    for rel in names.stdout.splitlines():
-        if not rel.endswith(CODE_SUFFIXES):
+
+    for commit in commits:
+        subject = subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%s", commit],
+                                 capture_output=True, text=True)
+        if subject.returncode or not re.search(r"(?i)\b(comments?|prose|hygiene)\b", subject.stdout):
             continue
-        before_raw = subprocess.run(
-            ["git", "-C", str(root), "show", f"HEAD^:{rel}"], capture_output=True)
-        after_raw = subprocess.run(
-            ["git", "-C", str(root), "show", f"HEAD:{rel}"], capture_output=True)
-        if before_raw.returncode or after_raw.returncode:
+
+        names = subprocess.run(
+            ["git", "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", commit],
+            capture_output=True, text=True)
+        if names.returncode:
             continue
-        before = before_raw.stdout.decode("utf-8", "surrogateescape")
-        after = after_raw.stdout.decode("utf-8", "surrogateescape")
-        for line in masked_code_deletions(before, after):
-            violations.append((rel, line))
+
+        for rel in names.stdout.splitlines():
+            if not rel.endswith(CODE_SUFFIXES):
+                continue
+            before_raw = subprocess.run(
+                ["git", "-C", str(root), "show", f"{commit}^:{rel}"], capture_output=True)
+            after_raw = subprocess.run(
+                ["git", "-C", str(root), "show", f"{commit}:{rel}"], capture_output=True)
+            if before_raw.returncode or after_raw.returncode:
+                continue
+            before = before_raw.stdout.decode("utf-8", "surrogateescape")
+            after = after_raw.stdout.decode("utf-8", "surrogateescape")
+            for line in masked_code_deletions(before, after):
+                violations.append((rel, line))
     return violations
 
 
@@ -2038,7 +2047,7 @@ def cmd_verify(root: Path, build_cmd: str | None, compile_commands: str | None =
         if any(rel.endswith((".h", ".hpp", ".hxx")) for rel in changed_rels):
             extra_units |= {
                 rel for rel in files
-                if rel.startswith(("rpcs3/Emu/RSX/", "rpcs3/Emu/Cell/"))
+                if rel.startswith(("rpcs3/Emu/RSX/", "rpcs3/Emu/Cell/", "Utilities/", "rpcs3/util/"))
                 and rel.endswith((".cpp", ".mm"))
             }
         if compile_gate(root, compile_commands, extra_units):
@@ -2627,7 +2636,7 @@ def cmd_release(root: Path, previous: str, push: bool, compile_commands: str | N
             if any(rel.endswith((".h", ".hpp", ".hxx")) for rel in edited):
                 extra_units |= {
                     rel for rel in tracked_files(tree_dir)
-                    if rel.startswith(("rpcs3/Emu/RSX/", "rpcs3/Emu/Cell/"))
+                    if rel.startswith(("rpcs3/Emu/RSX/", "rpcs3/Emu/Cell/", "Utilities/", "rpcs3/util/"))
                     and rel.endswith((".cpp", ".mm"))
                 }
             if compile_gate(tree_dir, compile_commands, extra_units):
