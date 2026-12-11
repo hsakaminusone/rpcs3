@@ -2579,19 +2579,44 @@ TEST(MTLTimeline, StopPredicateIsEmptyForTeardown)
 
 TEST(MTLTimeline, HangInvalidatesOnlyTheDroppedAndLaterCommits)
 {
-	using record = mtl::command_recorder::commit_write_record;
+	using record = mtl::command_recorder::commit_record;
 
 	std::deque<record> entries{
-		record{ 1, { utils::address_range32::start_length(0x1000, 0x100) } },
-		record{ 2, { utils::address_range32::start_length(0x2000, 0x100) } },
-		record{ 3, { utils::address_range32::start_length(0x3000, 0x100) } },
+		record{ 1, { utils::address_range32::start_length(0x1000, 0x100) }, {} },
+		record{ 2, { utils::address_range32::start_length(0x2000, 0x100) }, {} },
+		record{ 3, { utils::address_range32::start_length(0x3000, 0x100) }, {} },
 	};
 
-	const auto ranges = mtl::command_recorder::ranges_to_invalidate(entries, 2);
+	const auto ranges = mtl::command_recorder::ranges_to_invalidate(entries, 1, 2);
+	ASSERT_TRUE(ranges.has_value());
+	ASSERT_EQ(ranges->size(), 2u);
+	EXPECT_EQ((*ranges)[0].start, 0x2000u);
+	EXPECT_EQ((*ranges)[1].start, 0x3000u);
+}
 
-	ASSERT_EQ(ranges.size(), 2u);
-	EXPECT_EQ(ranges[0].start, 0x2000u);
-	EXPECT_EQ(ranges[1].start, 0x3000u);
+TEST(MTLTimeline, HangInvalidationsAreIncompleteWhenTheRecordIsGone)
+{
+	using record = mtl::command_recorder::commit_record;
+
+	std::deque<record> entries{
+		record{ 12, { utils::address_range32::start_length(0x1000, 0x100) }, {} },
+		record{ 13, { utils::address_range32::start_length(0x2000, 0x100) }, {} },
+	};
+
+	// The hung commit (10) was pruned before these survived: incomplete, so
+	// the caller erases everything instead of trusting the newer records.
+	EXPECT_FALSE(mtl::command_recorder::ranges_to_invalidate(entries, 12, 10).has_value());
+	// No drop named at all is incomplete too.
+	EXPECT_FALSE(mtl::command_recorder::ranges_to_invalidate(entries, 1, 0).has_value());
+
+	std::deque<record> kept{
+		record{ 10, { utils::address_range32::start_length(0x1000, 0x100) }, {} },
+		record{ 11, { utils::address_range32::start_length(0x2000, 0x100) }, {} },
+	};
+
+	const auto ranges = mtl::command_recorder::ranges_to_invalidate(kept, 10, 10);
+	ASSERT_TRUE(ranges.has_value());
+	EXPECT_EQ(ranges->size(), 2u);
 }
 TEST(MTLTimeline, RecoveryBudgetExhaustsOnFourthFaultInWindow)
 {

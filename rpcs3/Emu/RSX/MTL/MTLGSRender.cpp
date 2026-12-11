@@ -98,6 +98,25 @@ namespace mtl
 
 	namespace
 	{
+		// Erase the surfaces the dropped commits wrote.  Falls back to the whole
+		// address space when a dropped commit's record is gone, which is the safe
+		// answer for a write path the tracker missed.
+		void invalidate_dropped_commit_writes(command_recorder& recorder, surface_cache& cache)
+		{
+			const auto ranges = recorder.take_hang_invalidations();
+
+			if (!ranges)
+			{
+				cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
+				return;
+			}
+
+			for (const utils::address_range32& range : *ranges)
+			{
+				cache.invalidate_range(range);
+			}
+		}
+
 		// A pipeline list belongs to one layout version, and the folder of an
 		// older version is never read again.  Remove those before the load walks
 		// the directory, so a version bump reclaims the space it superseded.
@@ -825,28 +844,6 @@ namespace mtl
 		rsx::mm_flush();
 	}
 
-	namespace
-{
-	// Erase the surfaces the dropped commit wrote.  Falls back to the whole
-	// address space when nothing was tracked for that commit, which is the
-	// safe answer for a write path the tracker does not name.
-	void invalidate_dropped_commit_writes(command_recorder& recorder, surface_cache& cache)
-	{
-		const u64 hung = recorder.take_queue_fault_value();
-		const auto ranges = recorder.take_hang_invalidations(hung);
-
-		if (ranges.empty())
-		{
-			cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
-			return;
-		}
-
-		for (const utils::address_range32& range : ranges)
-		{
-			cache.invalidate_range(range);
-		}
-	}
-}
 
 bool MTLGSRender::queue_recovery_exhausted()
 	{

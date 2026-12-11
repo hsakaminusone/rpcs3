@@ -1032,13 +1032,21 @@ namespace mtl
 		// reject everything (measured: after two to three hangs a queue commits in
 		// microseconds and runs nothing).
 		std::atomic<queue_fault> m_queue_fault{queue_fault::none};
-		std::atomic<u64> m_queue_fault_value{0};
 		std::atomic<u64> m_last_hang_ns{0};
 
-		// The tracked per-commit surface writes, oldest first.  Bounded to the
-		// slot count plus one, which covers every commit that can still be in
-		// flight; a commit older than that has completed.
-		std::deque<commit_write_record> m_commit_writes;
+		commit_record& open_record();
+		void prune_records();
+		void note_dropped(u64 completion, drop_kind kind);
+		void replay_dropped_labels(u64 completion);
+
+		std::deque<commit_record> m_commit_records;
+		// Every completion below this was pruned from the records.
+		u64 m_record_horizon = 1;
+		// Drops recovery has not yet acted on (sorted), and a bounded history
+		// for the readback and ZCULL queries that arrive later.
+		std::vector<u64> m_unconsumed_drops;
+		std::deque<u64> m_drop_history;
+		static constexpr usz drop_history_capacity = 256;
 
 		// Advance the completion event past a commit the GPU dropped, so a waiter
 		// on that value is released instead of waiting for ever.  Called from the
