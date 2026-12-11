@@ -1377,8 +1377,6 @@ namespace mtl
 			return false;
 		}
 
-		cmd.note_surface_write(memory_range);
-
 		// A multisample image cannot be a compute destination, so the mosaic is
 		// scattered back with one invocation per sample.
 		if (m_depth)
@@ -1404,6 +1402,11 @@ namespace mtl
 				return false;
 			}
 		}
+
+		// Only now is the mosaic actually written: a failure above returned
+		// before encoding anything, and naming the range then would erase a
+		// surface a hang never touched.
+		cmd.note_surface_write(memory_range);
 
 		msaa_flags &= ~rsx::surface_state_flags::require_unresolve;
 

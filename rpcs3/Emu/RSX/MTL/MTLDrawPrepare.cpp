@@ -2481,8 +2481,9 @@ u32 diagnostic_sampled_count = 0;
 			{
 				// Memory equals the tile only while the pass loaded depth and
 				// nothing cleared it in the tile: draws open with mask 0 and
-				// clears close their own pass.
-				AUDIT(!candidate_join || frame.attachments.depth_load_action() == MTL::LoadAction::LoadActionLoad,
+				// clears close their own pass, so this holds for a pass this
+				// draw opened as well as one it joined.
+				AUDIT(frame.attachments.depth_load_action() == MTL::LoadAction::LoadActionLoad,
 					"direct depth read in a pass that cleared depth");
 				// The read is a `texelFetch`, so no sampler is needed.  Requiring
 				// one could leave slot 50 unbound while the shader still emitted the

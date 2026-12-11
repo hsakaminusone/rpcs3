@@ -1599,16 +1599,10 @@ namespace mtl
 		// by the graph engine's per-program analysis.  Two field reads here,
 		// no re-analysis on the draw path.
 		//
-		// A zero means the metadata was never filled for this program, not
-		// that the program is free: `plan_tiles` clamps the cost to at least
-		// one, and a cost of one makes the tile budget cover any target, which
-		// would switch the interpreter's hang guard off for the draw.  Charge
-		// the step bound in that case, the same as the worst-case program.
-		const u32 instances = std::max<u32>(draw_plan.instance_count, 1);
-		const u32 weighted = m_ctx->program.fp_metadata.weighted_instruction_count;
-		const u32 tile_cost = weighted
-			? static_cast<u32>(std::min<u64>(static_cast<u64>(weighted) * instances, 4096))
-			: 4096u;
+		// N instances run the shader N times, so they weigh N times in the
+		// budget; see tile_cost_for_draw for the unfilled-metadata case.
+		const u32 tile_cost = draw::tile_cost_for_draw(
+			m_ctx->program.fp_metadata.weighted_instruction_count, draw_plan.instance_count);
 
 		const draw::tile_plan tiles = draw::plan_tiles({
 			frame.interpreter_active,

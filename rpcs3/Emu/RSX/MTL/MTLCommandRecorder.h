@@ -290,6 +290,44 @@ namespace mtl
 			return out;
 		}
 
+		// The label words of a dropped commit that the CPU must write, in
+		// staging order: every word of `completion`'s record whose address is
+		// not also written by a later record or by the batch still being
+		// staged, where the newer value wins because the GPU may have run it.
+		// Pure, so the replay order and the superseded rule are testable
+		// without a device.
+		static std::vector<std::pair<u32, u32>> labels_to_replay(
+			const std::deque<commit_record>& records, u64 completion, std::span<const u32> pending)
+		{
+			std::vector<std::pair<u32, u32>> out;
+
+			const auto found = std::find_if(records.begin(), records.end(),
+				[&](const commit_record& record) { return record.completion == completion; });
+
+			if (found == records.end())
+			{
+				return out;
+			}
+
+			for (const auto& [address, word] : found->labels)
+			{
+				const bool superseded = std::any_of(std::next(found), records.end(),
+					[&](const commit_record& later)
+					{
+						return std::any_of(later.labels.begin(), later.labels.end(),
+							[&](const auto& entry) { return entry.first == address; });
+					}) ||
+					std::find(pending.begin(), pending.end(), address) != pending.end();
+
+				if (!superseded)
+				{
+					out.emplace_back(address, word);
+				}
+			}
+
+			return out;
+		}
+
 		// Process the commit feedback Metal's dispatch thread has published.
 		// The handler copies one record per commit into a lock-free single-
 		// producer ring; this consumes it on the thread that owns the recorder,

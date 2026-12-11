@@ -791,8 +791,28 @@ namespace mtl
 			}
 
 			// Every ring entry is still sampled by an outstanding composition.
+			// A few such extras are fine while the present thread catches up;
+			// past that it is not keeping up, and one more full-size texture
+			// only deepens the backlog, so the flip is dropped through the same
+			// path as a texture that could not be created.
+			std::erase_if(m_transient_snapshot_tickets,
+				[&](u64 held) { return resources.external_ticket_complete(held); });
+
+			if (m_transient_snapshot_tickets.size() >= max_transient_snapshots)
+			{
+				MTL_PROBE_LATCH(2, "present/snapshot backlog");
+				return nullptr;
+			}
+
 			transient = true;
-			return make_snapshot(image);
+			MTL::Texture* const made = make_snapshot(image);
+
+			if (made)
+			{
+				m_transient_snapshot_tickets.push_back(ticket);
+			}
+
+			return made;
 		};
 
 		const auto copy = [&](MTL::Texture* image) -> MTL::Texture*
