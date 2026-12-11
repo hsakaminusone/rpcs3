@@ -1,0 +1,48 @@
+name: Change or feature request
+description: Ask for a change in this Metal 4 fork
+title: "[request] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        # Read this first
+
+        This tracker is for **this fork only**. The RPCS3 team does not maintain these changes,
+        so please do not ask them for it. If the change belongs in RPCS3 itself, open it upstream
+        yourself instead of filing it here.
+
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need
+      description: One or two sentences. What should be different?
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What does it fix or improve, and for whom? A game, a Mac, a workflow?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+      description: Existing settings, a different renderer, an older build, a workaround.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Where does it belong
+      options:
+        - Fork only (Metal 4 renderer, Metal 4 recovery, this fork's tooling)
+        - Probably upstream RPCS3 as well
+        - Not sure
+    validations:
+      required: true
