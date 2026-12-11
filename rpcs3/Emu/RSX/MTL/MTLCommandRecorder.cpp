@@ -4183,7 +4183,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			m_pass_graph.begin_pass(next);
 		}
 
-		if (g_cfg.video.metal_diagnostics)
+		if (encoder && g_cfg.video.metal_diagnostics)
 		{
 			// A constant CFString, so this needs no autorelease pool on the RSX
 			// thread and owns nothing to release.
