@@ -194,9 +194,10 @@ TEST(MTLDeviceAllocation, MemoryTierScalesWithWorkingSet)
 	EXPECT_EQ(mtl::memory_tier_multiplier(8ull << 30), 1u);
 	EXPECT_EQ(mtl::memory_tier_multiplier(12ull << 30), 1u);
 	EXPECT_EQ(mtl::memory_tier_multiplier(16ull << 30), 2u);
-	EXPECT_EQ(mtl::memory_tier_multiplier(48ull << 30), 2u);
-	EXPECT_EQ(mtl::memory_tier_multiplier(64ull << 30), 4u);
-	EXPECT_EQ(mtl::memory_tier_multiplier(192ull << 30), 4u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(36ull << 30), 2u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(40ull << 30), 2u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(48ull << 30), 4u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(96ull << 30), 4u);
 }
 
 TEST(MTLDeviceAllocation, FullWorkingSetDoesNotFit)

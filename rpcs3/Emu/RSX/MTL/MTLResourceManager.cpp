@@ -636,7 +636,8 @@ namespace mtl
 		constexpr u64 present_block_size = 8u * 1024u * 1024u;
 		const u32 tier = dev.memory_tier_multiplier();
 		m_shared.init(m_device, MTL::StorageModeShared, present_profile ? present_block_size : shared_block_size * tier, &dev);
-		m_private.init(m_device, MTL::StorageModePrivate, present_profile ? present_block_size : private_block_size * tier, &dev);
+		constexpr u64 max_private_block = 256ull << 20;
+		m_private.init(m_device, MTL::StorageModePrivate, present_profile ? present_block_size : std::min<u64>(private_block_size * tier, max_private_block), &dev);
 		m_residency.init(m_device, queue ? queue : dev.queue());
 
 		// Every heap the pools create is published to the persistent set, so heap
