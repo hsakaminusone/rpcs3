@@ -1482,6 +1482,9 @@ namespace mtl
 		}
 		// EXCISE-END fault-witness-draw
 
+		// A misaligned subrange is copied once per draw; every tile reuses it.
+		std::vector<std::pair<u32, MTL::GPUAddress>> aligned_copies; // byte_offset -> copy
+
 		const auto emit_draw = [&]()
 		{
 			if (input.has_index_buffer)
@@ -1538,18 +1541,29 @@ namespace mtl
 						// ring recycles, and `index_cpu` names it directly.
 						if (span.needs_copy)
 						{
-							auto& ring = frame.constants.index_ring();
-							u32 aligned_offset = 0;
-							void* dst = ring.alloc(static_cast<u64>(count) * type_size, aligned_offset, 4);
+							const auto cached = std::find_if(aligned_copies.begin(), aligned_copies.end(),
+								[&](const auto& entry) { return entry.first == byte_offset; });
 
-							if (!dst || !input.index_cpu)
+							if (cached != aligned_copies.end())
 							{
-								break;
+								subrange_address = cached->second;
 							}
+							else
+							{
+								auto& ring = frame.constants.index_ring();
+								u32 aligned_offset = 0;
+								void* dst = ring.alloc(static_cast<u64>(count) * type_size, aligned_offset, 4);
 
-							std::memcpy(dst, input.index_cpu + byte_offset,
-								static_cast<usz>(count) * type_size);
-							subrange_address = ring.address() + aligned_offset;
+								if (!dst || !input.index_cpu)
+								{
+									break;
+								}
+
+								std::memcpy(dst, input.index_cpu + byte_offset,
+									static_cast<usz>(count) * type_size);
+								subrange_address = ring.address() + aligned_offset;
+								aligned_copies.emplace_back(byte_offset, subrange_address);
+							}
 						}
 
 						encoder->drawIndexedPrimitives(primitive, count, index_type, subrange_address,
@@ -1584,7 +1598,17 @@ namespace mtl
 		// instruction count (loop bodies counted per iteration), maintained
 		// by the graph engine's per-program analysis.  Two field reads here,
 		// no re-analysis on the draw path.
-		const u32 tile_cost = m_ctx->program.fp_metadata.weighted_instruction_count;
+		//
+		// A zero means the metadata was never filled for this program, not
+		// that the program is free: `plan_tiles` clamps the cost to at least
+		// one, and a cost of one makes the tile budget cover any target, which
+		// would switch the interpreter's hang guard off for the draw.  Charge
+		// the step bound in that case, the same as the worst-case program.
+		const u32 instances = std::max<u32>(draw_plan.instance_count, 1);
+		const u32 weighted = m_ctx->program.fp_metadata.weighted_instruction_count;
+		const u32 tile_cost = weighted
+			? static_cast<u32>(std::min<u64>(static_cast<u64>(weighted) * instances, 4096))
+			: 4096u;
 
 		const draw::tile_plan tiles = draw::plan_tiles({
 			frame.interpreter_active,
