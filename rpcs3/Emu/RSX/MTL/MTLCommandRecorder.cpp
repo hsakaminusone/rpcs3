@@ -2753,19 +2753,118 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		writes.push_back(range);
 	}
 
-	std::vector<utils::address_range32> command_recorder::take_hang_invalidations(u64 hung_value)
+	std::optional<std::vector<utils::address_range32>> command_recorder::take_hang_invalidations()
 	{
-		std::vector<utils::address_range32> out = ranges_to_invalidate(m_commit_writes, hung_value);
-
-		// The extracted entries are spent whether they completed before the
-		// hung commit or were dropped with it, so the track starts fresh.
-		m_commit_writes.clear();
+		const u64 earliest = m_unconsumed_drops.empty() ? 0 : m_unconsumed_drops.front();
+		auto out = ranges_to_invalidate(m_commit_records, m_record_horizon, earliest);
+		m_unconsumed_drops.clear();
+		prune_records();
 		return out;
+	}
+
+	void command_recorder::note_dropped(u64 completion, drop_kind kind)
+	{
+		if (!completion)
+		{
+			return;
+		}
+
+		const auto at = std::lower_bound(m_unconsumed_drops.begin(), m_unconsumed_drops.end(), completion);
+
+		if (at == m_unconsumed_drops.end() || *at != completion)
+		{
+			m_unconsumed_drops.insert(at, completion);
+		}
+
+		m_drop_history.push_back(completion);
+
+		if (m_drop_history.size() > drop_history_capacity)
+		{
+			m_drop_history.pop_front();
+		}
+
+		if (kind == drop_kind::fault)
+		{
+			replay_dropped_labels(completion);
+		}
+	}
+
+	void command_recorder::replay_dropped_labels(u64 completion)
+	{
+		const auto found = std::find_if(m_commit_records.begin(), m_commit_records.end(),
+			[&](const commit_record& record) { return record.completion == completion; });
+
+		if (found == m_commit_records.end() || found->labels.empty())
+		{
+			return;
+		}
+
+		u32 replayed = 0;
+
+		for (const auto& [address, word] : found->labels)
+		{
+			// A later commit (or the open buffer) also writes this label, and
+			// its newer value must win; the GPU may already have run it.
+			const bool superseded = std::any_of(std::next(found), m_commit_records.end(),
+				[&](const commit_record& later)
+				{
+					return std::any_of(later.labels.begin(), later.labels.end(),
+						[&](const auto& entry) { return entry.first == address; });
+				}) ||
+				std::find(m_pending_labels.begin(), m_pending_labels.begin() + m_pending_count, address) !=
+					m_pending_labels.begin() + m_pending_count;
+
+			if (superseded)
+			{
+				continue;
+			}
+
+			// The dropped commit was the only writer, and nothing on the GPU is
+			// left to order this behind.  The super pointer bypasses the page
+			// protection, as the GPU's own write would.
+			std::atomic_ref<u32>(*reinterpret_cast<u32*>(vm::get_super_ptr<u8>(address))).store(word, std::memory_order_release);
+			++replayed;
+		}
+
+		found->labels.clear();
+
+		if (replayed)
+		{
+			rsx_log.error("Metal 4: replayed %u label write(s) of the dropped commit %llu on the CPU",
+				replayed, static_cast<unsigned long long>(completion));
+		}
+	}
+
+	bool command_recorder::dropped(u64 value) const
+	{
+		return value && std::find(m_drop_history.begin(), m_drop_history.end(), value) != m_drop_history.end();
+	}
+
+	bool command_recorder::any_dropped_in(u64 first, u64 last) const
+	{
+		return std::any_of(m_drop_history.begin(), m_drop_history.end(),
+			[&](u64 value) { return value >= first && value <= last; });
 	}
 
 	bool command_recorder::await_value(u64 value, const char* what, u32 timeout_seconds, u32 max_timeouts, wait_purpose purpose)
 	{
-		if (!value || !m_completion_event || m_completion_event->signaledValue() >= value)
+#ifndef NDEBUG
+		// The event must never move backwards on this thread: a CPU advance
+		// racing the GPU's own signal used to lose the later signal.  Track
+		// the highest value this thread has observed per recorder.
+		thread_local std::unordered_map<const command_recorder*, u64> seen_signaled;
+		const auto observe_signaled = [&](u64 v)
+		{
+			u64& seen = seen_signaled[this];
+			ensure(v >= seen, "Metal 4: completion event moved backwards");
+			seen = v;
+			return v;
+		};
+#else
+		const auto observe_signaled = [](u64 v) { return v; };
+#endif
+
+		if (!value || !m_completion_event || observe_signaled(static_cast<u64>(m_completion_event->signaledValue())) >= value)
 		{
 			return true;
 		}
@@ -2792,7 +2891,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		const wait_backend backend
 		{
-			[this] { return static_cast<u64>(m_completion_event->signaledValue()); },
+			[this, &observe_signaled] { return observe_signaled(static_cast<u64>(m_completion_event->signaledValue())); },
 			[this](u64 target, u64 timeout_ms) { m_completion_event->waitUntilSignaledValue(target, timeout_ms); },
 			[this] { return m_lost && m_lost->load(std::memory_order_acquire); },
 			std::move(stopped),
@@ -3301,6 +3400,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (m_completion_event->signaledValue() < value)
 		{
 			m_completion_event->setSignaledValue(value);
+
+			// The read and the set are not atomic against the GPU's own signal of
+			// a later commit, and the setter is not a max: a signal that landed in
+			// between is lost.  Have the queue signal its committed high-water
+			// mark again; it runs after everything already committed, so it can
+			// only move the event forward.
+			if (m_queue && m_completion_sequence > value)
+			{
+				m_queue->signalEvent(m_completion_event, m_completion_sequence);
+			}
 		}
 	}
 
