@@ -1389,7 +1389,7 @@ u32 diagnostic_sampled_count = 0;
 		{
 			if (mtl::surface* depth = frame.attachments.depth())
 			{
-				depth->note_depth_write(frame.recorder.pass_serial());
+				depth->note_depth_write();
 			}
 		}
 
@@ -2572,6 +2572,17 @@ u32 diagnostic_sampled_count = 0;
 			// So the notes are recorded once per pass, and the recorder's boundary
 			// barrier orders the few pass transitions.
 			record_pass_hazards(true);
+		}
+
+		// The pass serial is only final here: a draw that opened a pass above
+		// moved it.  A later draw of this pass must not read the attachment
+		// directly once this one has written depth into the tile.
+		if (m_ctx->draw_state.depth_stencil.depth_write_enabled)
+		{
+			if (mtl::surface* depth = frame.attachments.depth())
+			{
+				depth->note_depth_write_in_pass(frame.recorder.pass_serial());
+			}
 		}
 
 		// EXCISE-BEGIN encoder-provenance-draw-trace

@@ -18,6 +18,7 @@
 #include "Emu/RSX/Core/RSXVertexTypes.h"
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/MTL/MTLGSRender.h"
+#include "Emu/RSX/MTL/MTLSurface.h"
 
 // The Metal 4 backend state contract, GPU-free.
 //
@@ -3033,6 +3034,18 @@ TEST(MTLContract, EncoderStateScalesTheRasterExtentNotTheGuestClip)
 	const mtl::encoder_state identity = mtl::capture_encoder_state(ctx, false, nullptr);
 	EXPECT_EQ(identity.raster_width, 1280);
 	EXPECT_EQ(identity.raster_height, 720);
+}
+
+TEST(MTLSurfaceDepth, WriteMarkedAgainstThePassItLandsIn)
+{
+	mtl::resource_manager resources;
+	mtl::surface depth{ resources };
+
+	depth.note_depth_write();
+	depth.note_depth_write_in_pass(5);
+
+	EXPECT_TRUE(depth.depth_written_in_pass(5));
+	EXPECT_FALSE(depth.depth_written_in_pass(4));
 }
 
 TEST(MTLContract, InvalidatedSurfaceWaitsForBothTimelines)
