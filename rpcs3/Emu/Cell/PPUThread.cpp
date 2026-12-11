@@ -1220,7 +1220,9 @@ void ppu_remove_hle_instructions(u32 addr, u32 size)
 
 	// Guest code changed: bump the invalidation epoch so nothing cached over
 	// this range may be trusted.
+#if RPCS3_CPU_NATIVE_TIER
 	jit_page::note_invalidated(addr, size);
+#endif
 
 	auto& jumps = g_fxo->get<ppu_far_jumps_t>();
 
@@ -3989,11 +3991,17 @@ namespace
 
 			bucket.map.erase(found);
 
-			// The code is not freed until this function returns, and a link
-			// cell into it only compares the epoch.  Bump it here, before the
-			// module object releases the compiler, so no cached link can
-			// tail-call code that is already gone.
+			// The code is not freed until this function returns.  Bump the epoch
+			// here, before the module object releases the compiler, so anything
+			// that resolved an address inside this module in an earlier epoch
+			// re-resolves instead of tail-calling code that is already gone.
+			// Nothing reads the epoch today (the indirect-branch cache that did
+			// was removed); it is kept for the per-block link cache that replaces
+			// it, which is the only way a cached host entry can be trusted.  The
+			// epoch itself builds only with the native tier.
+#if RPCS3_CPU_NATIVE_TIER
 			jit_page::note_invalidated_all();
+#endif
 		}
 
 		jit_module_manager& operator=(thread_state s) noexcept

@@ -11,6 +11,13 @@
 // exactly once.  There is deliberately no per-page coverage here: invalidation
 // is whole-module today, so a coverage map would be maintained overhead with
 // no reader.  The epoch is a plain counter read without a lock.
+//
+// No reader exists at the moment: the indirect-branch cache that compared
+// epoch() on every hit was removed because the table load it fronted was
+// already a single load.  The counter is kept, and still bumped on every
+// invalidation, because the per-block link cache that replaces it is the only
+// way a cached host entry can be trusted across a module release, and it will
+// validate against this.  Until then a bump costs one atomic increment.
 namespace jit_page
 {
 	// Record that guest code changed.  Bumps the epoch once.  Returns the
