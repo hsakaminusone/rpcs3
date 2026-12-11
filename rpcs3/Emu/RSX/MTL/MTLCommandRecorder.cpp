@@ -3970,12 +3970,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// TODO(excise): level 2; the GPU write must be visible in the guest window.
 		if (m_diag_label_address)
 		{
-			MTL::Buffer* guest = m_resources->guest_buffer();
+			const u8* guest = m_resources->guest_contents_for(m_diag_label_address, sizeof(u32));
 			u32 actual = 0;
 
-			if (guest && m_diag_label_address <= guest->length() && guest->length() - m_diag_label_address >= sizeof(u32))
+			if (guest)
 			{
-				actual = *reinterpret_cast<const u32*>(static_cast<const u8*>(guest->contents()) + m_diag_label_address);
+				actual = *reinterpret_cast<const u32*>(guest);
 			}
 
 			MTL_NOTE(2, "sync/label verify addr=0x%x expected=0x%x sudo=0x%x guest=0x%x gpu=0x%x\n",
@@ -4651,10 +4651,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	{
 		MTL::Buffer* guest = m_resources->guest_buffer();
 
-		// The guest window is one buffer and a guest address is its offset
-		// A misaligned or out-of-window label cannot be written by
-		// the GPU, so the caller stores it on the CPU instead.
-		if (!guest || (address & 3) || address > guest->length() || guest->length() - address < sizeof(u32))
+		// The guest window covers local memory; main-memory labels resolve
+		// through their per-page imports at flush time, so staging only needs
+		// the address to be aligned and inside the guest address space.  A
+		// label outside it cannot be written by the GPU, so the caller stores
+		// it on the CPU instead.
+		if (!guest || (address & 3) || address > guest_address_space - sizeof(u32))
 		{
 			return false;
 		}
@@ -4860,22 +4862,27 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		for (u32 i = 0; i < m_pending_count; ++i)
 		{
 			// A label page has its own import, made after the CPU mapped the page,
-			// because the application-lifetime window keeps the GPU on the physical
-			// page that existed when it was created.  An address outside the
-			// window falls back to the window itself.
+			// because a block import keeps the GPU on the physical page that
+			// existed when it was created.  An unreadable address has no import
+			// to write through; the recorded word below still lets the CPU
+			// replay deliver it if this commit is dropped.
 			u32 dst_offset = 0;
 			MTL::Buffer* dst = m_resources->label_buffer(m_pending_labels[i], dst_offset);
 
 			if (!dst)
 			{
-				dst = m_resources->guest_buffer();
-				dst_offset = m_pending_labels[i];
+				dst = m_resources->guest_buffer_for(m_pending_labels[i], sizeof(u32), dst_offset);
 			}
 
 			u32 word = 0;
 			std::memcpy(&word, static_cast<const u8*>(m_label_staging->contents()) +
 				m_slot * label_staging_bytes + first + i * sizeof(u32), sizeof(u32));
 			open_record().labels.emplace_back(m_pending_labels[i], word);
+
+			if (!dst)
+			{
+				continue;
+			}
 
 			encoder->copyFromBuffer(m_label_staging, m_slot * label_staging_bytes + first + i * sizeof(u32),
 				dst, dst_offset, sizeof(u32));
@@ -4893,13 +4900,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 			if (!probe_source)
 			{
-				probe_source = m_resources->guest_buffer();
-				probe_offset = m_diag_label_address;
+				probe_source = m_resources->guest_buffer_for(m_diag_label_address, sizeof(u32), probe_offset);
 			}
 
 			emit_queue_barrier(encoder, barrier_spec{ MTL::StageBlit, MTL::StageBlit, MTL4::VisibilityOptionDevice, true });
-			encoder->copyFromBuffer(probe_source, probe_offset,
-				m_label_probe, m_slot * sizeof(u32), sizeof(u32));
+
+			if (probe_source)
+			{
+				encoder->copyFromBuffer(probe_source, probe_offset,
+					m_label_probe, m_slot * sizeof(u32), sizeof(u32));
+			}
 		}
 #endif // MTL_DEBUG_LOGS
 

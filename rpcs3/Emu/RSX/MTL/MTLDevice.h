@@ -57,14 +57,19 @@ namespace mtl
 	// The RSX address space is 32-bit, so the guest projection is 4 GiB.
 	constexpr u64 guest_address_space = 0x1'0000'0000;
 
-	// The guest XDR projection.  One no-copy buffer covers the whole
-	// guest address space, so a guest address is a buffer offset.  The buffer is the
-	// unprotected mirror (vm::g_sudo_addr): the no-copy import requires every page
-	// writable, and the protected guest view is not.
+	// The guest XDR projection.  One no-copy buffer covers local memory, so a
+	// local-memory guest address is a buffer offset from `base`.  Main-memory
+	// ranges resolve through per-range imports instead (see the resource
+	// manager): importing the whole 4 GiB address space charges the full
+	// window against the working-set budget on small devices.  The buffer is
+	// the unprotected mirror (vm::g_sudo_addr): the no-copy import requires
+	// every page writable, and the protected guest view is not.
 	struct guest_window
 	{
 		MTL::Buffer* buffer = nullptr;
 		MTL::GPUAddress gpu_address = 0;
+		u32 base = 0;
+		u64 length = 0;
 
 		bool valid() const { return buffer != nullptr; }
 	};

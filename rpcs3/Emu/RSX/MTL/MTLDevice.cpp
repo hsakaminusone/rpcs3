@@ -13,6 +13,7 @@ static_assert((MTL_GENERATOR_FP[0] >= '0' && MTL_GENERATOR_FP[0] <= '9') ||
 
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
 #include "Emu/cache_utils.hpp"
 #include "Emu/system_config.h"
 #include "rpcs3_version.h"
@@ -1110,25 +1111,34 @@ namespace mtl
 		// memory PROT_NONE.  The mirror aliases the same guest RAM
 		// and is how the renderers reach guest memory (vm::get_super_ptr).
 		// The emulator owns the region, so the deallocator must not free it.  Make the
-		// mirror read-write first; memory_protect is the mprotect alone, where
-		// memory_commit would also prefault all 4 GiB with MADV_WILLNEED.
+		// imported range read-write first; memory_protect is the mprotect alone, where
+		// memory_commit would also prefault it with MADV_WILLNEED.
 		//
-		// This makes the whole mirror writable, so the PROT_NONE trick that
-		// the guest view uses for fault detection is gone here.  That is deliberate:
-		// the mirror is only a window onto guest RAM for the GPU, never an access
-		// check.  Whether a guest page is mapped is decided from the guest view's
-		// page flags (vm::check_addr and the texture cache's write tracking), and no
-		// code may infer it from this range's protection.
-		utils::memory_protect(vm::g_sudo_addr, guest_address_space, utils::protection::rw);
+		// Whether a guest page is mapped is decided from the guest view's page
+		// flags (vm::check_addr and the texture cache's write tracking), never
+		// from this range's protection.
+		// Import local memory only (256 MB).  Main-memory ranges resolve
+		// through per-range imports in the resource manager, made on mapping
+		// notification or on first use.  Importing the whole 4 GiB address
+		// space charges it all against the working-set budget: measured on an
+		// A18 Pro, the full window counts 4294967296 bytes, which leaves about
+		// a gigabyte under the 95% cap for everything else and the backend
+		// starts refusing heaps within minutes.  The mirror is made writable
+		// only over imported ranges (here, and at each block import), so the
+		// protected guest view keeps its fault-detection pages elsewhere.
+		constexpr u32 local_base = rsx::constants::local_mem_base;
+		constexpr u64 local_size = 0x1000'0000ull;
+
+		utils::memory_protect(vm::g_sudo_addr + local_base, local_size, utils::protection::rw);
 
 		// The no-copy import may or may not count against currentAllocatedSize.
-		// Record both sides once, so a pressure threshold that is off by 4 GiB is
-		// visible in the log instead of being inferred.
+		// Record both sides once, so a pressure threshold that is off by the
+		// import size is visible in the log instead of being inferred.
 		const u64 allocated_before = m_device->currentAllocatedSize();
-		m_window.buffer = m_device->newBuffer(vm::g_sudo_addr, guest_address_space, MTL::ResourceStorageModeShared, nullptr);
+		m_window.buffer = m_device->newBuffer(vm::g_sudo_addr + local_base, local_size, MTL::ResourceStorageModeShared, nullptr);
 		if (!m_window.buffer)
 		{
-			rsx_log.error("Metal 4: guest memory import failed (%llu bytes)", guest_address_space);
+			rsx_log.error("Metal 4: guest memory import failed (%llu bytes)", local_size);
 			note_lost();
 			return false;
 		}
@@ -1138,23 +1148,22 @@ namespace mtl
 		// would leave the GPU reading a stale snapshot while every guest write
 		// went to the original pages.
 		ensure(m_window.buffer->storageMode() == MTL::StorageModeShared);
-		ensure(m_window.buffer->contents() == vm::g_sudo_addr);
+		ensure(m_window.buffer->contents() == vm::g_sudo_addr + local_base);
 #endif
 
 		const u64 allocated_after = m_device->currentAllocatedSize();
 
-		// The import's share of the driver's total, as the driver reports it: zero
-		// when a no-copy import is free, the address space when it is not.  Every
-		// budget comparison subtracts this, so the answer is used instead of being
-		// logged and then guessed at.
+		// The import's share of the driver's total, as the driver reports it.
 		m_window_counted = allocated_after > allocated_before ? allocated_after - allocated_before : 0;
 
 		rsx_log.notice("Metal 4: guest window accounting: allocated %llu before, %llu after a %llu byte import (%llu counted)",
 			static_cast<unsigned long long>(allocated_before),
 			static_cast<unsigned long long>(allocated_after),
-			static_cast<unsigned long long>(guest_address_space),
+			static_cast<unsigned long long>(local_size),
 			static_cast<unsigned long long>(m_window_counted));
 
+		m_window.base = local_base;
+		m_window.length = local_size;
 		m_window.gpu_address = m_window.buffer->gpuAddress();
 		return true;
 	}
