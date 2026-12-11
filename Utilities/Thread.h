@@ -4,6 +4,7 @@
 #include "util/atomic.hpp"
 #include "util/shared_ptr.hpp"
 
+#include <atomic>
 #include <thread>
 #include <string>
 
@@ -11,7 +12,7 @@
 // Counted so a per-second line can report the rate: the fault round trip is
 // microseconds each, and the count decides whether write tracking redesigns
 // are worth their cost.  Reset by the reader that reports it.
-extern atomic_t<u64> g_rsx_faults;
+extern std::atomic<u64> g_rsx_faults;
 
 #if defined(__APPLE__)
 #include <pthread/qos.h>

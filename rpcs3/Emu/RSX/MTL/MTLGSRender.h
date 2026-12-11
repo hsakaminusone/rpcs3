@@ -418,6 +418,7 @@ namespace mtl
 		// check, and any reading below it resets the count.
 		u32 m_fatal_memory_readings = 0;
 		std::chrono::steady_clock::time_point m_stats_log_deadline{};
+		std::chrono::steady_clock::time_point m_stats_log_last{};
 		// The interpreter's refusal breakdown has its own once-per-second
 		// clock, so a continuing refusal does not print every frame.
 		std::chrono::steady_clock::time_point m_refusal_log_deadline{};

@@ -1638,12 +1638,21 @@ namespace mtl
 			if (now >= m_stats_log_deadline)
 			{
 				m_stats_log_deadline = now + std::chrono::seconds(1);
+
+				// The fault rate is per measured elapsed second, not per
+				// nominal second: the deadline drifts with frame timing, and
+				// a stall would otherwise report its whole count as "/s".
+				const f64 fault_elapsed = std::chrono::duration<f64>(now - m_stats_log_last).count();
+				m_stats_log_last = now;
+				const u64 guest_faults = g_rsx_faults.exchange(0, std::memory_order_relaxed);
+				const f64 guest_fault_rate = fault_elapsed > 0.0 ? guest_faults / fault_elapsed : 0.0;
+
 				mtl::stats& counters = mtl::stats::get();
 				rsx_log.notice("Metal 4 stats: renders %llu, computes %llu, commits %llu, waits %llu (%llu us), restarts %llu, "
 							   "ring drops %llu, skipped compiling %llu, interpreter %llu/%llu, latched %llu, upload %llu B (tex %llu surf %llu clear %llu conv %llu), readback %llu B, "
 							   "pressure %llu evictions %llu, freed surfaces %llu, allocated %llu B, "
 							   "pool waits %llu, readback commits %llu, hint commits %llu, "
-							   "deferred faults %llu, readbacks %llu, unknown formats %llu/%llu, guest faults %llu/s",
+							   "deferred faults %llu, readbacks %llu, unknown formats %llu/%llu, guest faults %.0f/s",
 					static_cast<unsigned long long>(counters.render_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.compute_encoders.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.commits.load(std::memory_order_relaxed)),
@@ -1672,7 +1681,7 @@ namespace mtl
 					static_cast<unsigned long long>(counters.readbacks.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.unknown_surface_formats.load(std::memory_order_relaxed)),
 					static_cast<unsigned long long>(counters.unknown_texture_formats.load(std::memory_order_relaxed)),
-					static_cast<unsigned long long>(g_rsx_faults.exchange(0)));
+					guest_fault_rate);
 			}
 		}
 
