@@ -6,8 +6,28 @@ RPCS3
 
 The world's first free and open-source PlayStation 3 emulator/debugger, written in C++ for Windows, Linux, macOS and FreeBSD.
 
+## What this fork adds
+
+This is an experimental fork of RPCS3. It carries work that is not in upstream yet. It is for testing, not for daily use.
+
+- **A new Metal 4 renderer for Apple Silicon Macs.** It drives the GPU in a newer, lower-level way than the current Metal renderer. The goal is less memory use and fewer copies per frame on M-series chips.
+- **The emulator survives GPU errors.** If the GPU drops a piece of work, the emulator now repairs what it can and keeps running. Before, the game could wait forever on that work.
+- **Safer memory handling on the CPU side.** Guest memory is protected one 4 KB page at a time, so a bad access is caught and handled instead of crashing the app.
+- **Caches rebuild when they should.** Shaders and translated game code get new cache files when the code that generates them changes, so an update does not leave you with stale results.
+
+Everything else is upstream RPCS3.
+
+**Please open all issues in this fork, not upstream.** The RPCS3 team does not maintain these changes, so a report posted there costs them time and cannot be fixed by them. Do not open issues, pull requests or support threads in the upstream RPCS3 GitHub or Discord about this fork, and do not ping their developers about it. Use this repository's issue tracker instead. If a problem also happens in an upstream build, say so in your issue here and we will forward it the right way if it is useful to them.
+
+## Releases
+
+Releases of this fork are landmarks, not stable builds. Each one is a tag on the `release/metal4` branch, named with a semantic version: `v0.1.0`, `v0.2.0`, and so on. A version increase means "another point on the Metal 4 line", not "safe to depend on".
+
+Pushing such a tag publishes a macOS build on the Releases page automatically. Every release is built from the scrubbed release branch and carries the commit it came from. Download the newest tag unless a specific issue says otherwise.
+
 You can find some basic information on our [**website**](https://rpcs3.net/). Game info is being populated on the [**Wiki**](https://wiki.rpcs3.net/).
-For discussion about this emulator, PS3 emulation, and game compatibility reports, please visit our [**forums**](https://forums.rpcs3.net) and our [**Discord server**](https://discord.gg/RPCS3).
+
+The forums and Discord linked above belong to the upstream RPCS3 project and are for upstream RPCS3. This fork has no channel there: use this repository's Issues to ask about it, report a problem in it, or send a change to it. That keeps the upstream team's time for their own project.
 
 [**Support the Lead Developers on Patreon**](https://rpcs3.net/patreon)
 
@@ -23,7 +43,7 @@ If you want to contribute as a developer, please take a look at the following pa
 
 **Before opening a pull request, please read our [contribution guidelines](.github/CONTRIBUTING.md).** In short:
 
-* Discuss new ideas with the developers first, either in the **#development** channel on [Discord](https://discord.gg/RPCS3) or by opening a GitHub issue.
+* The upstream contribution rules below are copied from RPCS3 and apply to changes offered upstream. Changes to this fork go through this repository's Issues and pull requests only; do not discuss them in upstream RPCS3 channels.
 * Pull requests from first-time contributors must link an issue that a maintainer has assigned to them (`Fixes #<issue number>` in the description). Pull requests without one are closed automatically.
 * Test your changes before submitting them. AI-assisted contributions must be disclosed, and you must fully understand and own any code you submit. See the [AI use policy](.github/CONTRIBUTING.md#ai-use).
 
