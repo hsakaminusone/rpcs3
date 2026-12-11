@@ -428,6 +428,9 @@ namespace mtl
 		// requests that wait on it, or stop the display-link thread.  This returns
 		// the CPU-visible state to the new renderer before the leak.
 		void release_cpu_state_on_loss();
+
+		// Publish a rebuilt present queue for the present thread to adopt.
+		void hand_over_present_queue(MTL4::CommandQueue* queue);
 	};
 }
 

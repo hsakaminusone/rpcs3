@@ -912,7 +912,7 @@ bool MTLGSRender::queue_recovery_exhausted()
 		// handed over and happens there, never from this thread.
 		if (m_device->present_queue() == queue && m_present_resources)
 		{
-			m_present_resources->pending_queue.store(queue, std::memory_order_release);
+			hand_over_present_queue(queue);
 		}
 
 		frame.attachments.reset();
@@ -952,12 +952,29 @@ bool MTLGSRender::queue_recovery_exhausted()
 
 		// The present thread owns its recorder and the presenter, so their
 		// adoption is handed over to it; this thread only stores the queue.
-		m_present_resources->pending_queue.store(queue, std::memory_order_release);
+		hand_over_present_queue(queue);
 
 		// The RSX manager's persistent set is attached to the present queue
 		// as well (the composition samples the RSX surfaces), so it has to move
 		// too, not only the present manager's own set.
 		m_frame_resources->resources.replace_residency_queue(old_queue, queue);
+	}
+
+	// Hand a rebuilt present queue to the thread that owns the present
+	// recorder.  One slot is enough because a handover only happens after a
+	// queue was replaced.  If one is already pending, keep it: the present
+	// thread has not adopted yet, and replacing it would discard a queue the
+	// device already counts as current.  Say so out loud rather than leaking
+	// the extra rebuild silently.
+	void MTLGSRender::hand_over_present_queue(MTL4::CommandQueue* queue)
+	{
+		MTL4::CommandQueue* expected = nullptr;
+
+		if (!m_present_resources->pending_queue.compare_exchange_strong(expected, queue, std::memory_order_acq_rel))
+		{
+			rsx_log.error("Metal 4: rebuilt present queue %p not handed over; queue %p is already pending adoption",
+				static_cast<void*>(queue), static_cast<void*>(expected));
+		}
 	}
 
 	void MTLGSRender::release_cpu_state_on_loss()
@@ -1084,17 +1101,46 @@ bool MTLGSRender::queue_recovery_exhausted()
 			}
 		}
 
+		if (rsx_fault == command_recorder::queue_fault::unsynchronised)
+		{
+			// The commit ran, but on data its cross-queue edge did not cover.
+			invalidate_dropped_commit_writes(m_frame_resources->recorder, m_frame_resources->cache);
+			invalidate_samplers();
+		}
+
 		if (m_present_resources)
 		{
 			const command_recorder::queue_fault present_fault = m_present_resources->recorder.take_queue_fault();
 
 			if (present_fault == command_recorder::queue_fault::ignored)
 			{
-				recover_present_queue();
+				// Compositions committed to the dead queue before the present
+				// thread adopts the rebuilt one fail too, under the current
+				// epoch.  Rebuilding again would discard the unadopted queue
+				// and spend the recovery budget on one fault.
+				if (m_present_resources->pending_queue.load(std::memory_order_acquire))
+				{
+					MTL_PROBE_LATCH(2, "present/recovery already pending");
+				}
+				else
+				{
+					recover_present_queue();
+				}
 			}
 			else if (present_fault == command_recorder::queue_fault::hang)
 			{
 				rsx_log.error("Metal 4: keeping the present queue after a single hang; that composition is dropped");
+			}
+
+			// The present queue is the cross-queue waiter, so an abandoned wait
+			// lands here most often.  Its consequence is one mis-composed
+			// frame; log the count once per run.
+			static bool present_unsynchronised_logged = false;
+
+			if (!present_unsynchronised_logged && m_present_resources->recorder.take_unsynchronised_commits())
+			{
+				present_unsynchronised_logged = true;
+				rsx_log.error("Metal 4: a present commit ran unsynchronised after an abandoned cross-queue wait");
 			}
 		}
 
