@@ -2656,8 +2656,30 @@ def cmd_release(root: Path, previous: str, push: bool, compile_commands: str | N
 
         index = scratch / "index"
         environment = dict(os.environ, GIT_INDEX_FILE=str(index))
+        # Seed the scratch index from HEAD first.  `git add -A` against an empty
+        # index treats every file as untracked, and then skips the ones an ignore
+        # rule covers, which silently dropped `/bin/*` (icons, fonts, the test
+        # ELFs): tracked files that .gitignore also matches.  Reading the head
+        # tree marks them tracked, so they stay in the release tree.
+        subprocess.run(["git", "-C", str(tree_dir), "read-tree", head], check=True, env=environment)
         subprocess.run(["git", "-C", str(tree_dir), "add", "-A"], check=True, env=environment)
         tree = subprocess.check_output(["git", "-C", str(tree_dir), "write-tree"], env=environment).decode().strip()
+
+        # Nothing that exists in the tree may go missing from the commit.  The
+        # scrubber deletes files on purpose, so the only allowed absences are
+        # the plan's deletions; anything else is a staging mistake like the
+        # empty-index one that dropped /bin/*, and it must fail here rather than
+        # reach a release.
+        head_paths = set(git(root, "ls-tree", "-r", "--name-only", head).decode("utf-8", "surrogateescape").splitlines())
+        tree_paths = set(subprocess.check_output(
+            ["git", "-C", str(tree_dir), "ls-tree", "-r", "--name-only", tree]).decode("utf-8", "surrogateescape").splitlines())
+        dropped = sorted(path for path in head_paths - tree_paths - set(scrubbed_deleted)
+                         if (tree_dir / path).exists())
+        if dropped:
+            for path in dropped[:20]:
+                print(f"  dropped: {path}", file=sys.stderr)
+            print(f"error: {len(dropped)} tracked file(s) would be missing from the release tree", file=sys.stderr)
+            return 1
 
         message = (f"metal4: release of {head[:9]}\n\n"
                    f"Dev-Commit: {head}\n"
