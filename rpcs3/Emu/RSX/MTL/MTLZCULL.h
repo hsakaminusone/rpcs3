@@ -92,6 +92,9 @@ namespace mtl
 			// stopped counting.  The gate passes when the timeline reaches it, with
 			// no feedback round trip.
 			u64 end_value = 0;
+			// The open commit's value when counting began.  A drop anywhere in
+			// [begin_value, end_value] makes this query's result unknown.
+			u64 begin_value = 0;
 			// The last commit that could read this counter as a conditional
 			// predicate.  Reuse must wait for the later of the two gates.
 			u64 last_predicate_value = 0;

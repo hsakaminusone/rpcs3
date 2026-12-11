@@ -297,6 +297,7 @@ namespace mtl
 
 		entry->index = index;
 		entry->end_value = 0;
+		entry->begin_value = m_recorder ? m_recorder->open_commit_value() : 0;
 		entry->counted = false;
 		entry->gated = false;
 		entry->owned = true;
@@ -394,6 +395,17 @@ namespace mtl
 					return;
 				}
 			}
+		}
+
+		// A commit inside the query's span was dropped, so the counter misses its
+		// draws.  "Unknown" makes the guest run the block; zero would skip
+		// visible work.
+		if (entry->counted && m_recorder &&
+			m_recorder->any_dropped_in(entry->begin_value, entry->end_value))
+		{
+			query->result = -1;
+			release_counter(*entry);
+			return;
 		}
 
 		const u64 samples = static_cast<u64*>(m_visibility->contents())[entry->index];
