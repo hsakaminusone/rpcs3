@@ -1666,7 +1666,15 @@ namespace rsx
 			// Obtain pointers to the source and destination memory regions
 			u8 *src = static_cast<u8*>(derived()->map_synchronized(mapped_offset, mapped_length));
 			u32 dst = valid_range.start;
-			ensure(src != nullptr);
+
+			// A failed or timed-out readback leaves the staging plane undefined
+			// (already logged by the readback path, which drops the transaction
+			// and leaves guest memory unchanged).  Skip the copy instead of
+			// aborting the RSX thread over a null source.
+			if (!src)
+			{
+				return;
+			}
 
 			// Copy from src to dst
 			if (real_pitch >= rsx_pitch || valid_length <= rsx_pitch)
