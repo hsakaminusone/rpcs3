@@ -235,3 +235,19 @@ caution: removing it trades lossless compression for a validation failure.
    M5 Pro; +16 KB persists on both).
 4. No NaN folding in any math mode for the tested shapes.
 5. Swizzled-then-sRGB views compose (C-33 confirmed real).
+
+## M-4 guest window accounting (A18 Pro, 2026-12-11)
+
+Measured by booting the app on the A18 Pro (the log line the accounting
+code prints at import):
+
+- allocated 475136 before, 4295442432 after a 4294967296 byte import
+  (**4294967296 counted** — the full 4 GiB window).
+- A second boot in the same session: 183828480 before, 4478795776 after,
+  again 4294967296 counted.
+
+On this device the recommended working set is about 5.33 GiB, so the 95%
+cap leaves roughly 1 GiB for every heap, texture, ring and present
+resource. Counting the import (current behaviour) is correct against the
+driver's own limit; the remaining lever is importing only the guest
+ranges RSX can reach instead of the whole 4 GiB window.
