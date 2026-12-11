@@ -5284,7 +5284,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// it silently would strand that waiter until the long timeout.
 			// Remember the most severe dropped fault; drain_feedback
 			// classifies it as if its record had arrived.
-			rsx_log.error("Metal 4: %s recorder feedback ring overflowed; one commit feedback was dropped", m_debug_name);
+			m_overflow_reports.fetch_add(1, std::memory_order_relaxed);
 
 			if (NS::Error* const error = feedback->error())
 			{
@@ -5303,7 +5303,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				}
 			}
 
-			m_feedback_overflow.store(true, std::memory_order_release);
 			return;
 		}
 
@@ -5367,16 +5366,21 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// the worst of them now, under the epoch it was submitted in, so the
 		// usual stale-epoch guard still applies and a waiter on its commit is
 		// released instead of waiting out the long timeout.
-		if (m_feedback_overflow.exchange(false, std::memory_order_acq_rel))
+		//
+		// The record is the only state.  A separate "something was dropped"
+		// flag would be cleared before this read, so an overflow landing between
+		// the two would have its record consumed by this drain and its flag left
+		// set over an empty record: the next drain would then classify nothing,
+		// which is the stranding this exists to prevent.
+		overflow_record dropped_src;
+
 		{
-			overflow_record dropped_src;
+			std::lock_guard lock(m_overflow_lock);
+			dropped_src = m_overflow;
+			m_overflow = {};
+		}
 
-			{
-				std::lock_guard lock(m_overflow_lock);
-				dropped_src = m_overflow;
-				m_overflow = {};
-			}
-
+		{
 			if (dropped_src.present && dropped_src.fault != static_cast<u32>(gpu_fault::none))
 			{
 				feedback_record dropped{};
@@ -5392,6 +5396,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				rsx_log.error("Metal 4: %s recorder classifying the worst fault dropped by a feedback ring overflow", m_debug_name);
 				process_feedback(dropped);
 			}
+		}
+
+		if (const u32 dropped = m_overflow_reports.exchange(0, std::memory_order_relaxed))
+		{
+			rsx_log.error("Metal 4: %s recorder feedback ring overflowed; %u commit feedback record(s) dropped",
+				m_debug_name, dropped);
 		}
 	}
 
@@ -5532,9 +5542,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			static constexpr const char* fault_names[] = { "none", "other", "wait-timeout", "hang", "ignored", "revoked", "removed", "oom" };
 			const char* fault_name = fault_names[static_cast<u32>(fault)];
 
-			// A GPU error is a lost device, not a completed commit.  The
-			// completion counter must not advance, or the query gate would read a
-			// result the GPU never produced.  Metal's own text goes into the reason:
+			// A GPU error is not a completed commit.  The completion event is
+			// still advanced past a recoverable one, so no waiter blocks forever,
+			// and the drop is recorded in the ledger, which every result reader
+			// consults before trusting the timeline (labels, readback, ZCULL,
+			// surface invalidation).  Metal's own text goes into the reason:
 			// the fatal line is the one that reaches the log even when the process is
 			// killed before the error line flushes, and a generic reason there hid
 			// the cause of a stall entirely.  The submitter is named for the same

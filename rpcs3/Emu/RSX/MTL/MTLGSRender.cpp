@@ -556,8 +556,8 @@ namespace mtl
 		m_present_resources = std::make_unique<present_resources>();
 		// The present side's arena and residency live on the present queue
 		// in every configuration, so a drawable wait there cannot stall an RSX
-		// commit.  The recorder below is used whether the composition runs on the
-		// present thread or inline on the RSX thread.
+		// commit.  The recorder below is used by the present thread, which runs
+		// every composition.
 		MTL4::CommandQueue* const present_queue = m_device->present_queue();
 		// The present profile: 8 MB blocks for overlays and flip snapshots
 		// instead of a second copy of the draw path's 32/128 MB arena.
@@ -991,6 +991,14 @@ bool MTLGSRender::queue_recovery_exhausted()
 		// the CPU.  The next guest write would fault into a renderer that no
 		// longer knows the section, which takes the emulator down.  Unlock them
 		// here; this releases the matching surface lock too.
+		// A rebuilt queue waiting for the present thread must not be adopted
+		// onto a device that is being torn down; the present thread would
+		// commit to a queue whose device is losing its objects.
+		if (m_present_resources)
+		{
+			m_present_resources->pending_queue.store(nullptr, std::memory_order_release);
+		}
+
 		if (m_frame_resources)
 		{
 			m_frame_resources->textures.unprotect_all_cpu();

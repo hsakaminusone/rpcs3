@@ -1312,13 +1312,14 @@ namespace mtl
 
 	bool surface::resolve(command_recorder& cmd)
 	{
-		cmd.note_surface_write(memory_range);
 		// TODO(excise): level 1; block timer.
 		MTL_PERF_SCOPE(1, "surface/resolve");
 		if (sample_count() == 1 || !resolve_surface || !(msaa_flags & rsx::surface_state_flags::require_resolve))
 		{
 			return false;
 		}
+
+		cmd.note_surface_write(memory_range);
 
 		// TODO(excise): level 2; a multisampled surface resolved (area G).
 		MTL_PROBE_LATCH(2, "surface/resolve");
@@ -1362,11 +1363,12 @@ namespace mtl
 
 	bool surface::unresolve(command_recorder& cmd)
 	{
-		cmd.note_surface_write(memory_range);
 		if (sample_count() == 1 || !resolve_surface || !(msaa_flags & rsx::surface_state_flags::require_unresolve))
 		{
 			return false;
 		}
+
+		cmd.note_surface_write(memory_range);
 
 		// A multisample image cannot be a compute destination, so the mosaic is
 		// scattered back with one invocation per sample.
