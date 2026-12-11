@@ -534,11 +534,11 @@ namespace mtl
 		if (GSFrameBase* frame = m_frame)
 		{
 			// The layer's queue is always the present queue.  The drawable
-			// wait then never sits in front of an RSX commit, whether the composition
-			// is encoded inline on the RSX thread or by the present thread; the two
-			// timelines are ordered by the request's wait and by the external release
-			// fence.  `present_queue()` falls back to the RSX queue when the
-			// device has no second queue, so this is safe in every configuration.
+			// wait then never sits in front of an RSX commit: the composition
+			// runs on the present thread, and the two timelines are ordered by
+			// the request's wait and by the composition ticket.  `present_queue()`
+			// falls back to the RSX queue when the device has no second queue, so
+			// this is safe in every configuration.
 			MTL4::CommandQueue* const present_queue = m_device->present_queue();
 			m_frame_resources->present.init(*m_device, frame->handle(), present_queue);
 		}
