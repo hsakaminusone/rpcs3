@@ -2618,6 +2618,47 @@ TEST(MTLTimeline, HangInvalidationsAreIncompleteWhenTheRecordIsGone)
 	ASSERT_TRUE(ranges.has_value());
 	EXPECT_EQ(ranges->size(), 2u);
 }
+TEST(MTLTimeline, DroppedCommitReplaysItsLabelsInOrder)
+{
+	using record = mtl::command_recorder::commit_record;
+
+	std::deque<record> records{
+		record{ 10, {}, { { 0x2000'0040, 1 }, { 0x2000'0080, 2 } } },
+	};
+
+	const auto replay = mtl::command_recorder::labels_to_replay(records, 10, {});
+
+	ASSERT_EQ(replay.size(), 2u);
+	EXPECT_EQ(replay[0].first, 0x2000'0040u);
+	EXPECT_EQ(replay[0].second, 1u);
+	EXPECT_EQ(replay[1].first, 0x2000'0080u);
+	EXPECT_EQ(replay[1].second, 2u);
+
+	// A commit that is not in the records has nothing to replay.
+	EXPECT_TRUE(mtl::command_recorder::labels_to_replay(records, 11, {}).empty());
+}
+
+TEST(MTLTimeline, LaterWriteSupersedesAReplayedLabel)
+{
+	using record = mtl::command_recorder::commit_record;
+
+	std::deque<record> records{
+		record{ 10, {}, { { 0x2000'0040, 1 }, { 0x2000'0080, 2 } } },
+		record{ 11, {}, { { 0x2000'0040, 3 } } },
+	};
+
+	// The later commit may already have run, so its value wins.
+	const auto replay = mtl::command_recorder::labels_to_replay(records, 10, {});
+
+	ASSERT_EQ(replay.size(), 1u);
+	EXPECT_EQ(replay[0].first, 0x2000'0080u);
+	EXPECT_EQ(replay[0].second, 2u);
+
+	// The batch still being staged is a later writer too.
+	const u32 pending[] = { 0x2000'0080 };
+	EXPECT_TRUE(mtl::command_recorder::labels_to_replay(records, 10, pending).empty());
+}
+
 TEST(MTLTimeline, RecoveryBudgetExhaustsOnFourthFaultInWindow)
 {
 	// Four faults inside ten seconds declare loss; a fault after the window

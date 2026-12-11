@@ -116,6 +116,19 @@ namespace mtl::draw
 		u32 cost_per_fragment = 4096;
 	};
 
+	// The per-fragment cost a draw charges the planner: the program's weighted
+	// step count, N times for N instances because each instance runs the
+	// fragment shader, clamped to the interpreter's step bound.  Metadata that
+	// was never filled reads as zero, which is not a free program: charge the
+	// bound, or a cost of one would make the tile budget cover any target and
+	// switch the interpreter's hang guard off for that draw.
+	inline u32 tile_cost_for_draw(u32 weighted_steps, u32 instances)
+	{
+		const u64 weight = weighted_steps ? weighted_steps : 4096u;
+		const u64 cost = weight * std::max<u32>(instances, 1);
+		return static_cast<u32>(std::clamp<u64>(cost, 1, 4096));
+	}
+
 	// Only the interpreter is tiled.  A compiled fragment program is bounded by
 	// its own instruction count, so the tiling is driven by the interpreted
 	// program's cost, not by which clauses a draw arrived in: a subrange draw

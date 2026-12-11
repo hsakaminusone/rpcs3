@@ -421,6 +421,13 @@ namespace mtl
 		// The interpreter's refusal breakdown has its own once-per-second
 		// clock, so a continuing refusal does not print every frame.
 		std::chrono::steady_clock::time_point m_refusal_log_deadline{};
+
+		// The composition tickets of the full-size snapshots the ring could not
+		// provide.  Each is read-only for its composition, so it is free once
+		// that ticket completes; the list is pruned when one is needed.  Past
+		// the cap the flip is dropped instead of allocating yet another one.
+		std::vector<u64> m_transient_snapshot_tickets;
+		static constexpr usz max_transient_snapshots = 4;
 		void note_draw_dropped(const char* ring);
 
 		// A lost device is replaced, not shut down: the old renderer is leaked, so

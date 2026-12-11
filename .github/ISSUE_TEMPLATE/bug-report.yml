@@ -1,0 +1,87 @@
+name: Bug report (this fork)
+description: Something does not work in this Metal 4 fork build
+title: "[bug] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        # Read this first
+
+        This tracker is for **this fork only**. The RPCS3 team does not maintain these changes,
+        so please do not post this report in the upstream RPCS3 GitHub or Discord.
+
+        If the same problem happens in an official RPCS3 build, say so below and link the
+        upstream issue if one exists. We will pass it on if it is useful to them.
+
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: The release tag you downloaded (for example v0.1.0), or the commit if you built it yourself.
+      placeholder: v0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: renderer
+    attributes:
+      label: Renderer
+      description: Which renderer was selected in the emulator settings?
+      options:
+        - Metal 4 (this fork)
+        - Metal
+        - Vulkan
+        - OpenGL
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      description: Chip, memory, and macOS version.
+      placeholder: M1 Pro, 16 GB, macOS 15.2
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happens
+      description: What you see, and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Shortest steps that show the problem, with the game name and serial if one is involved.
+      placeholder: |
+        1. Boot <game name> (serial)
+        2. ...
+        3. Crash / wrong picture / freeze
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Log file
+      description: |
+        Attach `RPCS3.log.gz` (or `RPCS3.log`) here, zipped or as a file.
+        On macOS it is in `~/Library/Caches/rpcs3`.
+
+        If the app crashed, also attach the crash report from
+        `~/Library/Logs/DiagnosticReports`.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Graphics settings, a GPU capture, a screenshot, or whether an official RPCS3 build behaves the same.
+    validations:
+      required: false

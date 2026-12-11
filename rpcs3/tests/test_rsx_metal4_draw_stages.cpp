@@ -204,6 +204,25 @@ TEST(MTLDrawStages, RangedDrawTilesByCost)
 	EXPECT_TRUE(mtl::draw::plan_tiles(in).active());
 }
 
+TEST(MTLDrawStages, TileCostCountsInstances)
+{
+	// N instances run the fragment shader N times, so they weigh N times in
+	// the budget.
+	EXPECT_EQ(mtl::draw::tile_cost_for_draw(64, 1), 64u);
+	EXPECT_EQ(mtl::draw::tile_cost_for_draw(64, 4), 256u);
+
+	// The clamp is the interpreter's step bound, as for any other cost.
+	EXPECT_EQ(mtl::draw::tile_cost_for_draw(4096, 8), 4096u);
+
+	// Metadata that was never filled is not a free program: charging the bound
+	// keeps the hang guard armed instead of tiling nothing.
+	EXPECT_EQ(mtl::draw::tile_cost_for_draw(0, 1), 4096u);
+	EXPECT_EQ(mtl::draw::tile_cost_for_draw(0, 16), 4096u);
+
+	// A zero instance count still runs one instance.
+	EXPECT_EQ(mtl::draw::tile_cost_for_draw(128, 0), 128u);
+}
+
 TEST(MTLDrawStages, CheapProgramIsNotTiledAtLargeSizes)
 {
 	mtl::draw::tile_input in;

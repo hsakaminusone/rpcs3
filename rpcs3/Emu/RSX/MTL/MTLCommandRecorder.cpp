@@ -2278,39 +2278,32 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
-		u32 replayed = 0;
+		const auto replay = labels_to_replay(m_commit_records, completion,
+			std::span<const u32>(m_pending_labels.begin(), m_pending_count));
 
-		for (const auto& [address, word] : found->labels)
+		for (const auto& [address, word] : replay)
 		{
-			// A later commit (or the open buffer) also writes this label, and
-			// its newer value must win; the GPU may already have run it.
-			const bool superseded = std::any_of(std::next(found), m_commit_records.end(),
-				[&](const commit_record& later)
-				{
-					return std::any_of(later.labels.begin(), later.labels.end(),
-						[&](const auto& entry) { return entry.first == address; });
-				}) ||
-				std::find(m_pending_labels.begin(), m_pending_labels.begin() + m_pending_count, address) !=
-					m_pending_labels.begin() + m_pending_count;
+			// The dropped commit was the only writer, and nothing on the GPU is
+			// left to order this behind.  The super pointer bypasses the page
+			// protection, as the GPU's own write would.  A label outside the
+			// guest window has no super pointer to write through; it would have
+			// faulted on the GPU too, so it is skipped rather than dereferenced.
+			u8* const target = vm::get_super_ptr<u8>(address);
 
-			if (superseded)
+			if (!target)
 			{
 				continue;
 			}
 
-			// The dropped commit was the only writer, and nothing on the GPU is
-			// left to order this behind.  The super pointer bypasses the page
-			// protection, as the GPU's own write would.
-			std::atomic_ref<u32>(*reinterpret_cast<u32*>(vm::get_super_ptr<u8>(address))).store(word, std::memory_order_release);
-			++replayed;
+			std::atomic_ref<u32>(*reinterpret_cast<u32*>(target)).store(word, std::memory_order_release);
 		}
 
 		found->labels.clear();
 
-		if (replayed)
+		if (!replay.empty())
 		{
 			rsx_log.error("Metal 4: replayed %u label write(s) of the dropped commit %llu on the CPU",
-				replayed, static_cast<unsigned long long>(completion));
+				static_cast<u32>(replay.size()), static_cast<unsigned long long>(completion));
 		}
 	}
 
