@@ -5,6 +5,7 @@
 
 #include "Emu/Memory/vm.h"
 #include "util/logs.hpp"
+#include "util/vm.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -795,6 +796,8 @@ namespace mtl
 			}
 		}
 
+		utils::memory_protect(vm::g_sudo_addr + base, page_size, utils::protection::rw);
+
 		MTL::Buffer* buffer = m_device->newBuffer(vm::g_sudo_addr + base, page_size,
 			MTL::ResourceStorageModeShared, nullptr);
 		if (!buffer)
@@ -916,13 +919,19 @@ namespace mtl
 				[](const guest_block& block) { return block.buffer == nullptr; }), m_guest_blocks.end());
 			rebuild_guest_pages();
 
+			// The no-copy import requires writable pages; the mirror is made
+			// writable only over imported ranges now that the window covers
+			// local memory alone.
+			utils::memory_protect(vm::g_sudo_addr + base, length, utils::protection::rw);
+
 			MTL::Buffer* buffer = m_device->newBuffer(vm::g_sudo_addr + base, length,
 				MTL::ResourceStorageModeShared, nullptr);
 
 			if (!buffer)
 			{
-				// A failed import is not fatal: the window still resolves the range,
-				// and the surface cache keeps the copy it already had.
+				// A failed import is not fatal: the range stays unresolved, the
+				// surface cache keeps the copy it already had, and a later use
+				// retries the import.
 				continue;
 			}
 
@@ -1016,8 +1025,39 @@ namespace mtl
 			return block->buffer;
 		}
 
+		// Local memory is the one range the window import covers.
+		if (m_owner_device)
+		{
+			const guest_window& window = m_owner_device->window();
+
+			if (window.valid() && address >= window.base &&
+				static_cast<u64>(address - window.base) + length <= window.length)
+			{
+				offset = address - window.base;
+				return m_guest;
+			}
+		}
+
+		// Anything else reachable was mapped without a notification reaching
+		// the queue (or before it flushed): queue the range for import and
+		// resolve it now.  The import validates the range against the guest
+		// view, so an unreadable range stays unresolved and the caller takes
+		// its CPU fallback.
+		{
+			std::lock_guard lock(m_mapping_lock);
+			m_pending_mappings.emplace_back(address, static_cast<u32>(std::min<u64>(length, guest_address_space - address)));
+		}
+
+		process_pending_mappings();
+
+		if (guest_block* block = find_guest_block(address, length))
+		{
+			offset = address - block->base;
+			return block->buffer;
+		}
+
 		offset = address;
-		return m_guest;
+		return nullptr;
 	}
 
 	const u8* resource_manager::guest_contents_for(u32 address, u64 length)

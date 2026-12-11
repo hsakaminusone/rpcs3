@@ -3901,10 +3901,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 	{
 		MTL::Buffer* guest = m_resources->guest_buffer();
 
-		// The guest window is one buffer and a guest address is its offset
-		// A misaligned or out-of-window label cannot be written by
-		// the GPU, so the caller stores it on the CPU instead.
-		if (!guest || (address & 3) || address > guest->length() || guest->length() - address < sizeof(u32))
+		// The guest window covers local memory; main-memory labels resolve
+		// through their per-page imports at flush time, so staging only needs
+		// the address to be aligned and inside the guest address space.  A
+		// label outside it cannot be written by the GPU, so the caller stores
+		// it on the CPU instead.
+		if (!guest || (address & 3) || address > guest_address_space - sizeof(u32))
 		{
 			return false;
 		}
@@ -4087,22 +4089,27 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		for (u32 i = 0; i < m_pending_count; ++i)
 		{
 			// A label page has its own import, made after the CPU mapped the page,
-			// because the application-lifetime window keeps the GPU on the physical
-			// page that existed when it was created.  An address outside the
-			// window falls back to the window itself.
+			// because a block import keeps the GPU on the physical page that
+			// existed when it was created.  An unreadable address has no import
+			// to write through; the recorded word below still lets the CPU
+			// replay deliver it if this commit is dropped.
 			u32 dst_offset = 0;
 			MTL::Buffer* dst = m_resources->label_buffer(m_pending_labels[i], dst_offset);
 
 			if (!dst)
 			{
-				dst = m_resources->guest_buffer();
-				dst_offset = m_pending_labels[i];
+				dst = m_resources->guest_buffer_for(m_pending_labels[i], sizeof(u32), dst_offset);
 			}
 
 			u32 word = 0;
 			std::memcpy(&word, static_cast<const u8*>(m_label_staging->contents()) +
 				m_slot * label_staging_bytes + first + i * sizeof(u32), sizeof(u32));
 			open_record().labels.emplace_back(m_pending_labels[i], word);
+
+			if (!dst)
+			{
+				continue;
+			}
 
 			encoder->copyFromBuffer(m_label_staging, m_slot * label_staging_bytes + first + i * sizeof(u32),
 				dst, dst_offset, sizeof(u32));

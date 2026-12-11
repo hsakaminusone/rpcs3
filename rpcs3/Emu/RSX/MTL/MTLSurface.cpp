@@ -1182,13 +1182,16 @@ namespace mtl
 
 				// The exchange path is chosen before the fill is encoded.  The
 				// GPU copy would otherwise be in flight when the CPU path discovered
-				// the kernel was unavailable and wrote the same bytes.
-				if (cmd.can_swap_bytes(element_size))
+				// the kernel was unavailable and wrote the same bytes.  A range
+				// with no import (unmapped or not readable) takes the CPU path,
+				// which reports the failure the same way.
+				u32 source_offset = base_addr;
+				MTL::Buffer* source = cmd.can_swap_bytes(element_size)
+					? m_resources->guest_buffer_for(base_addr, staging_size, source_offset)
+					: nullptr;
+
+				if (source)
 				{
-					// Window: a range that was mapped after the window import resolves
-					// to its own import; the common case is still the window.
-					u32 source_offset = base_addr;
-					MTL::Buffer* source = m_resources->guest_buffer_for(base_addr, staging_size, source_offset);
 					encoder->copyFromBuffer(source, source_offset, staging.buffer, staging.offset, staging_size);
 
 					if (!cmd.swap_bytes(encoder, staging.buffer, staging.offset, staging_size, element_size))
@@ -1216,11 +1219,17 @@ namespace mtl
 			}
 			else
 			{
-				// The guest address is the offset into the guest window,
-				// unless a later mapping gave the range its own import.
+				// The guest range resolves through its import (local memory
+				// through the window, main memory through a mapped range).
 				const u64 guest_size = static_cast<u64>(rsx_pitch) * target_h;
 				u32 source_offset = base_addr;
 				MTL::Buffer* source = m_resources->guest_buffer_for(base_addr, guest_size, source_offset);
+
+				if (!source)
+				{
+					return false;
+				}
+
 				encoder->copyFromBuffer(source, source_offset,
 					rsx_pitch, guest_size,
 					MTL::Size::Make(target_w, target_h, 1),
