@@ -113,7 +113,7 @@ namespace vm::subpage
 				// landed in between therefore cannot fix what this thread just
 				// published, and the page would read as `full` with an unmapped
 				// guest page inside it -- exactly the access the guard exists to
-				// catch.  Derive the state again now that the exchange isvisible,
+				// catch.  Derive the state again now that the exchange is visible,
 				// which re-reads the bits afterwards.
 				republish(host);
 			}
