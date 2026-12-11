@@ -4666,6 +4666,21 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		frame_slot& slot = m_slots[m_slot];
 
+		// The batch encodes its copies without ordering between them, so two
+		// copies to one address could land in either order.  A later release
+		// of the same label replaces the staged word instead.
+		for (u32 i = 0; i < m_pending_count; ++i)
+		{
+			if (m_pending_labels[i] == address)
+			{
+				const u32 first = slot.label_staging_offset - m_pending_count * sizeof(u32);
+				std::memcpy(static_cast<u8*>(m_label_staging->contents()) +
+					m_slot * label_staging_bytes + first + i * sizeof(u32), &value, sizeof(u32));
+				MTL_PROBE_LATCH(2, "sync/label write/coalesced");
+				return true;
+			}
+		}
+
 		if (slot.label_staging_offset + sizeof(u32) > label_staging_bytes)
 		{
 			// The region is rewritten only once every commit that reads it has
