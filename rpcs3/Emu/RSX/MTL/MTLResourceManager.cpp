@@ -1182,66 +1182,6 @@ namespace mtl
 		return value <= m_rsx_signaled;
 	}
 
-	resource_manager::external_fence resource_manager::load_external_fence() const
-	{
-		// A seqlock read.  The writer increments to an odd value before the
-		// pair changes and to an even one after, so a reader that sees the same
-		// even value on both sides has a consistent tuple.
-		external_fence result;
-
-		for (u32 spin = 0;; ++spin)
-		{
-			const u32 before = m_external_sequence.load(std::memory_order_acquire);
-			if (before & 1u)
-			{
-				continue;
-			}
-
-			result.event = m_external_event;
-			result.value = m_external_value;
-
-			std::atomic_thread_fence(std::memory_order_acquire);
-			const u32 after = m_external_sequence.load(std::memory_order_relaxed);
-
-			if (before == after)
-			{
-				return result;
-			}
-
-			if ((spin & 0x3ffu) == 0x3ffu)
-			{
-				switch_thread();
-			}
-		}
-	}
-
-	void resource_manager::store_external_fence(MTL::SharedEvent* event, u64 value)
-	{
-		const u32 sequence = m_external_sequence.load(std::memory_order_relaxed);
-		m_external_sequence.store(sequence + 1, std::memory_order_release);
-		std::atomic_thread_fence(std::memory_order_release);
-		m_external_event = event;
-		m_external_value = value;
-		m_external_sequence.store(sequence + 2, std::memory_order_release);
-	}
-
-	bool resource_manager::present_complete(u64 value) const
-	{
-		if (!value)
-		{
-			return true;
-		}
-
-		const external_fence fence = load_external_fence();
-
-		if (fence.event)
-		{
-			return fence.event->signaledValue() >= value;
-		}
-
-		return value <= fence.value;
-	}
-
 	void resource_manager::check_residency(MTL::Heap* heap)
 	{
 		// TODO(excise): level 1; block timer.
@@ -1280,7 +1220,7 @@ namespace mtl
 		// first safe moment (one queue, monotone values).
 		if (m_open_commit_value)
 		{
-			m_pending_releases.push_back({ m_open_commit_value, allocation, event, event_value, false });
+			m_pending_releases.push_back({ m_open_commit_value, allocation, event, event_value, 0 });
 			return;
 		}
 

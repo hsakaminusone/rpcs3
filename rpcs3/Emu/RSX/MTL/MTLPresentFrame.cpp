@@ -730,7 +730,6 @@ namespace mtl
 		const auto acquire_snapshot = [&](MTL::Texture* image, bool& transient) -> MTL::Texture*
 		{
 			transient = false;
-			const bool reusable = ring_reusable;
 
 			auto lease = [&](MTL::Texture* snapshot) -> MTL::Texture*
 			{
@@ -817,7 +816,7 @@ namespace mtl
 			{
 				if (transient)
 				{
-					resources.defer_release_present(snapshot);
+					resources.defer_release_present(snapshot, ticket);
 				}
 
 				return nullptr;
@@ -836,7 +835,7 @@ namespace mtl
 			// released through the present timeline.
 			if (transient)
 			{
-				resources.defer_release_present(snapshot);
+				resources.defer_release_present(snapshot, ticket);
 			}
 
 			return snapshot;

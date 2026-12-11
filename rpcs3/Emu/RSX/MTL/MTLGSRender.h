@@ -32,6 +32,7 @@ namespace MTL
 
 namespace MTL4
 {
+	class CommandQueue;
 	class RenderCommandEncoder;
 }
 
