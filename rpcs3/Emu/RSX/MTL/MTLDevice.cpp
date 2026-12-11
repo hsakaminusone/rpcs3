@@ -1128,6 +1128,10 @@ namespace mtl
 		// whether this backend allocated it or not.  Subtracting it here
 		// would raise the refusal threshold past the driver's limit and turn
 		// graceful refusals into hard out-of-memory commit failures.
+		// Measured on an A18 Pro (2026-12-11): the 4 GiB no-copy import is
+		// counted in full (4294967296 bytes), leaving about a gigabyte under
+		// the cap for everything else.  Counting it is correct; importing
+		// only the ranges RSX can reach is the remaining lever.
 		return allocation_fits_working_set(m_device->currentAllocatedSize(),
 			m_device->recommendedMaxWorkingSetSize(), bytes);
 	}
