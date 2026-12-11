@@ -2,6 +2,12 @@
 
 #ifdef RSX_ENABLE_METAL4
 
+#include "cache_fingerprints.h"
+
+static_assert(sizeof(MTL_GENERATOR_FP) == 13, "MTL_GENERATOR_FP must be twelve hex digits");
+static_assert((MTL_GENERATOR_FP[0] >= '0' && MTL_GENERATOR_FP[0] <= '9') ||
+	(MTL_GENERATOR_FP[0] >= 'a' && MTL_GENERATOR_FP[0] <= 'f'), "MTL_GENERATOR_FP is not a digest");
+
 #include "MTLInstrumentation.h"
 #include "Emu/CacheFlavour.h"
 

@@ -20,8 +20,14 @@
 #include "Emu/system_utils.hpp"
 #include "Emu/System.h"
 #include "PPUThread.h"
+#if RPCS3_CPU_NATIVE_TIER
 #include "Utilities/jit_page_index.h"
+#endif
 #include "Utilities/subpage_map.h"
+
+#if __has_include("cache_fingerprints.h")
+#include "cache_fingerprints.h"
+#endif
 
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
@@ -5872,7 +5878,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			// exact partial stores instead of a read-modify-write.  The trailing
 			// fingerprint is the translator source hash from the build, so a
 			// later change busts the cache even if nobody bumps the literal.
-#ifndef PPU_TRANSLATOR_FP
+#if !__has_include("cache_fingerprints.h")
 #define PPU_TRANSLATOR_FP "notranslatorfp"
 #endif
 			fmt::append(obj_name, "v12-" PPU_TRANSLATOR_FP RPCS3_CACHE_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
