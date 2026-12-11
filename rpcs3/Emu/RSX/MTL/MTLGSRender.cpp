@@ -1126,11 +1126,7 @@ bool MTLGSRender::queue_recovery_exhausted()
 				// thread adopts the rebuilt one fail too, under the current
 				// epoch.  Rebuilding again would discard the unadopted queue
 				// and spend the recovery budget on one fault.
-				if (m_present_resources->pending_queue.load(std::memory_order_acquire))
-				{
-					MTL_PROBE_LATCH(2, "present/recovery already pending");
-				}
-				else
+				if (!m_present_resources->pending_queue.load(std::memory_order_acquire))
 				{
 					recover_present_queue();
 				}

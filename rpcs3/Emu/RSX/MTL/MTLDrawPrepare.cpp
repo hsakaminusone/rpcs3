@@ -2467,11 +2467,15 @@ u32 diagnostic_sampled_count = 0;
 			// A pass that has not stored depth keeps the attachment itself as the
 			// sampled image.  Its value stays put for as long as the pass does not
 			// write, so the read needs no copy and costs no pass split.
-			// EXCISE-BEGIN force-depth-mirror allow-control-flow: the preset returns a bool; release keeps the direct read
-			static const bool force_mirror = std::getenv("MTL_FORCE_DEPTH_MIRROR") != nullptr;
-			// EXCISE-END force-depth-mirror
+			const auto force_depth_mirror = []()
+			{
+				// EXCISE-BEGIN force-depth-mirror allow-control-flow: the preset reads the switch; release keeps the direct read
+				return std::getenv("MTL_FORCE_DEPTH_MIRROR") != nullptr;
+				// EXCISE-END force-depth-mirror
+				return false;
+			};
 
-			if (!force_mirror &&
+			if (!force_depth_mirror() &&
 				!m_ctx->draw_state.depth_stencil.depth_write_enabled &&
 				!depth_surface->depth_written_in_pass(target_pass))
 			{
