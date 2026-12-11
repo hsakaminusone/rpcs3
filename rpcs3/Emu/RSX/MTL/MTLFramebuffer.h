@@ -72,6 +72,7 @@ namespace mtl
 		surface* depth() const { return m_depth; }
 		u16 width() const { return m_width; }
 		u16 height() const { return m_height; }
+		MTL::LoadAction depth_load_action() const { return m_depth_load_action; }
 
 	private:
 		// The exact inputs of the open pass descriptor.  A draw that would rebuild
@@ -129,6 +130,9 @@ namespace mtl
 		pass_key m_pass_key{};
 		u8 m_color_count = 0;
 		u8 m_sample_count = 1;
+		// The load action the last opened pass used for its depth attachment.
+		// The direct depth read is only sound under Load (see the draw path).
+		MTL::LoadAction m_depth_load_action = MTL::LoadAction::LoadActionLoad;
 		u16 m_width = 0;
 		u16 m_height = 0;
 		bool m_has_layout = false;

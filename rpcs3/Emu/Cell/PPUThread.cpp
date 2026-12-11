@@ -20,8 +20,14 @@
 #include "Emu/system_utils.hpp"
 #include "Emu/System.h"
 #include "PPUThread.h"
+#if RPCS3_CPU_NATIVE_TIER
 #include "Utilities/jit_page_index.h"
+#endif
 #include "Utilities/subpage_map.h"
+
+#if __has_include("cache_fingerprints.h")
+#include "cache_fingerprints.h"
+#endif
 
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
@@ -1207,7 +1213,9 @@ void ppu_remove_hle_instructions(u32 addr, u32 size)
 
 	// Guest code changed: bump the invalidation epoch so nothing cached over
 	// this range may be trusted.
+#if RPCS3_CPU_NATIVE_TIER
 	jit_page::note_invalidated(addr, size);
+#endif
 
 	auto& jumps = g_fxo->get<ppu_far_jumps_t>();
 
@@ -3976,11 +3984,17 @@ namespace
 
 			bucket.map.erase(found);
 
-			// The code is not freed until this function returns, and a link
-			// cell into it only compares the epoch.  Bump it here, before the
-			// module object releases the compiler, so no cached link can
-			// tail-call code that is already gone.
+			// The code is not freed until this function returns.  Bump the epoch
+			// here, before the module object releases the compiler, so anything
+			// that resolved an address inside this module in an earlier epoch
+			// re-resolves instead of tail-calling code that is already gone.
+			// Nothing reads the epoch today (the indirect-branch cache that did
+			// was removed); it is kept for the per-block link cache that replaces
+			// it, which is the only way a cached host entry can be trusted.  The
+			// epoch itself builds only with the native tier.
+#if RPCS3_CPU_NATIVE_TIER
 			jit_page::note_invalidated_all();
+#endif
 		}
 
 		jit_module_manager& operator=(thread_state s) noexcept
@@ -5842,7 +5856,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			// exact partial stores instead of a read-modify-write.  The trailing
 			// fingerprint is the translator source hash from the build, so a
 			// later change busts the cache even if nobody bumps the literal.
-#ifndef PPU_TRANSLATOR_FP
+#if !__has_include("cache_fingerprints.h")
 #define PPU_TRANSLATOR_FP "notranslatorfp"
 #endif
 			fmt::append(obj_name, "v12-" PPU_TRANSLATOR_FP RPCS3_CACHE_FLAVOUR "-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));

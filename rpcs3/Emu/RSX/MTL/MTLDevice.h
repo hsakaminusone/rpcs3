@@ -86,14 +86,6 @@ namespace mtl
 	// Bump whenever any shader generator (MSL emitter, GLSL decompilers, interpreters) changes its output.
 	constexpr u32 MTL_GENERATOR_VERSION = 8;
 
-	// Source fingerprint of the generators, supplied by the build.  Parts of
-	// the key below that content hashes cannot see (the version literal above
-	// is bumped by hand) need this so a generator change always busts the
-	// archive, including in release builds that carry no commit hash.
-#ifndef MTL_GENERATOR_FP
-#define MTL_GENERATOR_FP "nogeneratedfp"
-#endif
-
 	// The part of a cache key that changes the generated code: the generator
 	// version, the math mode, and whether vertex position invariance is on.  A
 	// development build also folds in its commit, so an emitter change between
@@ -110,21 +102,13 @@ namespace mtl
 		return allocated + bytes <= cap;
 	}
 
-	// Whether an allocation of this storage mode counts against the cap.
-	// Memoryless storage lives in tile memory with no backing allocation, so
-	// refusing it would free nothing.
-	inline bool allocation_counts_against_cap(MTL::StorageMode mode)
-	{
-		return mode != MTL::StorageMode::StorageModeMemoryless;
-	}
-
 	// The pool-size multiplier for a device's recommended working set.  The
 	// small tier (the 8 GB class) keeps today's sizes exactly; larger tiers
 	// scale the heap blocks, spill budget and readback pool up with the
 	// machine.  Every scaled size stays under the allocation cap above.
 	inline u32 memory_tier_multiplier(u64 working_set_bytes)
 	{
-		if (working_set_bytes > (48ull << 30))
+		if (working_set_bytes > (40ull << 30))
 		{
 			return 4;
 		}

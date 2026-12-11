@@ -88,7 +88,6 @@ target_sources(rpcs3_emu PRIVATE
     ../../Utilities/Config.cpp
     ../../Utilities/date_time.cpp
     ../../Utilities/subpage_map.cpp
-    ../../Utilities/jit_page_index.cpp
     ../../Utilities/File.cpp
     ../../Utilities/JITASM.cpp
     ../../Utilities/JITLLVM.cpp
@@ -117,36 +116,59 @@ if(RPCS3_CPU_NATIVE_TIER)
     target_sources(rpcs3_emu PRIVATE
         ../../Utilities/ppu_region_scan.cpp
         ../../Utilities/jit_code_space.cpp
+        ../../Utilities/jit_page_index.cpp
     )
     target_compile_definitions(rpcs3_emu PRIVATE RPCS3_CPU_NATIVE_TIER=1)
 endif()
 
-# Cache identities derived from the translator and generator sources, so a
-# change to emitted code busts the object and pipeline caches without anyone
-# remembering to bump a version literal.  The literals stay as the readable
-# major version; the fingerprint is the exact source hash.
-file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/Cell/PPUTranslator.cpp PPU_TRANSLATOR_SHA)
-string(SUBSTRING ${PPU_TRANSLATOR_SHA} 0 12 PPU_TRANSLATOR_FP)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/Cell/PPUTranslator.cpp)
-target_compile_definitions(rpcs3_emu PRIVATE PPU_TRANSLATOR_FP="${PPU_TRANSLATOR_FP}")
+# Cache identities derived from every source that shapes emitted code, so a
+# change busts the object and pipeline caches without a manual version bump.
+# Any file whose edits change emitted code or cache keys belongs in these
+# lists.  The digests reach the two consumers through a generated header, so
+# a fingerprint change rebuilds only the units that read it.
+function(rpcs3_fingerprint out_var)
+    set(digests "")
+    foreach(source IN LISTS ARGN)
+        file(SHA256 ${source} one)
+        string(APPEND digests ${one})
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${source})
+    endforeach()
+    string(SHA256 digest "${digests}")
+    string(SUBSTRING "${digest}" 0 12 fp)
+    set(${out_var} ${fp} PARENT_SCOPE)
+endfunction()
 
-set(MTL_GENERATOR_SOURCES
+rpcs3_fingerprint(PPU_TRANSLATOR_FP
+    ${CMAKE_CURRENT_SOURCE_DIR}/Cell/PPUTranslator.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Cell/PPUTranslator.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/CPU/CPUTranslator.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/CPU/CPUTranslator.h
+)
+
+file(GLOB MTL_GENERATOR_GLSL
+    ${CMAKE_CURRENT_SOURCE_DIR}/RSX/Program/GLSLInterpreter/*.glsl
+    ${CMAKE_CURRENT_SOURCE_DIR}/RSX/Program/GLSLSnippets/*.glsl
+)
+list(SORT MTL_GENERATOR_GLSL)
+rpcs3_fingerprint(MTL_GENERATOR_FP
     ${CMAKE_CURRENT_SOURCE_DIR}/RSX/MTL/MTLShaderInterpreter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/RSX/MTL/MTLShader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/RSX/MTL/MTLFragmentProgram.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/RSX/MTL/MTLVertexProgram.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/RSX/MTL/MTLProgramKey.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/RSX/MTL/MTLCommandRecorder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/RSX/Program/VertexProgramDecompiler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/RSX/Program/FragmentProgramDecompiler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/RSX/Program/GLSLCommon.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/RSX/Program/SPIRVCommon.cpp
+    ${MTL_GENERATOR_GLSL}
 )
-file(GLOB MTL_GENERATOR_GLSL ${CMAKE_CURRENT_SOURCE_DIR}/RSX/Program/GLSLInterpreter/*.glsl)
-list(APPEND MTL_GENERATOR_SOURCES ${MTL_GENERATOR_GLSL})
-set(MTL_GENERATOR_SHA "")
-foreach(MTL_GENERATOR_SOURCE IN LISTS MTL_GENERATOR_SOURCES)
-    file(SHA256 ${MTL_GENERATOR_SOURCE} MTL_GENERATOR_ONE_SHA)
-    string(APPEND MTL_GENERATOR_SHA ${MTL_GENERATOR_ONE_SHA})
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MTL_GENERATOR_SOURCE})
-endforeach()
-string(SHA256 MTL_GENERATOR_SHA ${MTL_GENERATOR_SHA})
-string(SUBSTRING MTL_GENERATOR_SHA 0 12 MTL_GENERATOR_FP)
-target_compile_definitions(rpcs3_emu PRIVATE MTL_GENERATOR_FP="${MTL_GENERATOR_FP}")
+
+# configure_file leaves the output untouched when its content is unchanged,
+# so an edit that does not change a digest rebuilds nothing.
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/cache_fingerprints.h.in
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/cache_fingerprints.h @ONLY)
+target_include_directories(rpcs3_emu PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 target_include_directories(rpcs3_emu PUBLIC "${CMAKE_SOURCE_DIR}")
 

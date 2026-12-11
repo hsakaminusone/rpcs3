@@ -164,11 +164,28 @@ TEST(MTLDeviceLifecycle, CpuTimeoutIsNeverALoss)
 	EXPECT_EQ(mtl::classify_loss(mtl::loss_source::cpu_timeout, true, 0), mtl::loss_action::wait);
 }
 
-TEST(MTLDeviceAllocation, MemorylessStorageIsNotCapped)
+TEST(MTLDeviceAllocation, PresentTicketReleasesIndependently)
 {
-	EXPECT_FALSE(mtl::allocation_counts_against_cap(MTL::StorageMode::StorageModeMemoryless));
-	EXPECT_TRUE(mtl::allocation_counts_against_cap(MTL::StorageMode::StorageModeShared));
-	EXPECT_TRUE(mtl::allocation_counts_against_cap(MTL::StorageMode::StorageModePrivate));
+	mtl::resource_manager resources;
+
+	const u64 first = resources.hold_external();
+	const u64 second = resources.hold_external();
+	const u64 third = resources.hold_external();
+
+	EXPECT_FALSE(resources.external_ticket_complete(first));
+	EXPECT_FALSE(resources.external_ticket_complete(second));
+	EXPECT_FALSE(resources.external_ticket_complete(third));
+
+	// Settling the first composition completes only its own ticket, however
+	// many later compositions are still outstanding.
+	resources.settle_external(first, nullptr, 0);
+	EXPECT_TRUE(resources.external_ticket_complete(first));
+	EXPECT_FALSE(resources.external_ticket_complete(second));
+	EXPECT_FALSE(resources.external_ticket_complete(third));
+
+	resources.abandon_external(second);
+	EXPECT_TRUE(resources.external_ticket_complete(second));
+	EXPECT_FALSE(resources.external_ticket_complete(third));
 }
 
 TEST(MTLDeviceAllocation, MemoryTierScalesWithWorkingSet)
@@ -177,9 +194,10 @@ TEST(MTLDeviceAllocation, MemoryTierScalesWithWorkingSet)
 	EXPECT_EQ(mtl::memory_tier_multiplier(8ull << 30), 1u);
 	EXPECT_EQ(mtl::memory_tier_multiplier(12ull << 30), 1u);
 	EXPECT_EQ(mtl::memory_tier_multiplier(16ull << 30), 2u);
-	EXPECT_EQ(mtl::memory_tier_multiplier(48ull << 30), 2u);
-	EXPECT_EQ(mtl::memory_tier_multiplier(64ull << 30), 4u);
-	EXPECT_EQ(mtl::memory_tier_multiplier(192ull << 30), 4u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(36ull << 30), 2u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(40ull << 30), 2u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(48ull << 30), 4u);
+	EXPECT_EQ(mtl::memory_tier_multiplier(96ull << 30), 4u);
 }
 
 TEST(MTLDeviceAllocation, FullWorkingSetDoesNotFit)

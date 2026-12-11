@@ -1,6 +1,7 @@
 #ifdef LLVM_AVAILABLE
 
 #include "Emu/system_config.h"
+#include "Emu/System.h"
 #include "Emu/Cell/Common.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "PPUTranslator.h"
@@ -53,12 +54,25 @@ PPUTranslator::PPUTranslator(LLVMContext& context, Module* _module, const ppu_mo
 			{ "__", aarch64::x19 }    // Probably link table entries
 		};
 
-		// Build list of imposter functions built by the patch manager.
-		g_fxo->need<ppu_patch_block_registry_t>();
+		// Build list of imposter functions built by the patch manager.  The
+		// patch path creates the registry before the module it patches is
+		// translated, so reading it is enough; nothing here creates it.
+		//
+		// The typemap is only touched while the emulator runs.  Outside one
+		// (a unit test builds a translator to exercise an emission) its type
+		// registration never completes, so even a lookup would wait forever
+		// for an initialisation that is not coming.
 		std::vector<std::string> faux_functions_list;
-		for (const auto& a : g_fxo->get<ppu_patch_block_registry_t>().block_addresses)
+
+		if (!Emu.IsStopped())
 		{
-			faux_functions_list.push_back(fmt::format("__0x%x", a));
+			if (const auto* registry = g_fxo->try_get<ppu_patch_block_registry_t>())
+			{
+				for (const auto& a : registry->block_addresses)
+				{
+					faux_functions_list.push_back(fmt::format("__0x%x", a));
+				}
+			}
 		}
 
 		aarch64::GHC_frame_preservation_pass::config_t config =

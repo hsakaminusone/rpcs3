@@ -112,7 +112,7 @@ LOG_CHANNEL(vm_log, "VM");
 thread_local u64 g_tls_fault_all = 0;
 thread_local u64 g_tls_fault_rsx = 0;
 thread_local u64 g_tls_fault_spu = 0;
-atomic_t<u64> g_rsx_faults{0};
+std::atomic<u64> g_rsx_faults{0};
 thread_local u64 g_tls_wait_time = 0;
 thread_local u64 g_tls_wait_fail = 0;
 thread_local u64 g_tls_access_violation_recovered = umax;
@@ -1608,7 +1608,7 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 		if (handled)
 		{
 			g_tls_fault_rsx++;
-			g_rsx_faults++;
+			g_rsx_faults.fetch_add(1, std::memory_order_relaxed);
 			return true;
 		}
 	}

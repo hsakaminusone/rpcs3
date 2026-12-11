@@ -239,9 +239,8 @@ namespace mtl
 		// stays wired.  The overlay vertex ring keeps a working size because
 		// a flip's UI geometry is real per-flip data; it too grows on demand.
 		const u32 draw_blocks = present_profile ? 1u : draw_capacity;
-		const u64 tier = present_profile ? 1u : resources.memory_tier_multiplier();
-		const u64 stream_bytes = present_profile ? 4096u : stream_capacity * tier;
-		const u64 overlay_vertex_bytes = present_profile ? 256u * 1024u : overlay_vertex_capacity * tier;
+		const u64 stream_bytes = present_profile ? 4096u : stream_capacity;
+		const u64 overlay_vertex_bytes = present_profile ? 256u * 1024u : overlay_vertex_capacity;
 
 		for (ring_set& set : m_sets)
 		{
@@ -265,9 +264,9 @@ namespace mtl
 		for (stream_set& set : m_streams)
 		{
 			set.persistent.init(resources, stream_bytes);
-			set.volatile_stream.init(resources, present_profile ? 4096u : volatile_capacity * tier);
-			set.index.init(resources, present_profile ? 4096u : index_capacity * tier);
-			set.instructions.init(resources, present_profile ? 4096u : instruction_capacity * tier);
+			set.volatile_stream.init(resources, present_profile ? 4096u : volatile_capacity);
+			set.index.init(resources, present_profile ? 4096u : index_capacity);
+			set.instructions.init(resources, present_profile ? 4096u : instruction_capacity);
 			set.overlay_vertices.init(resources, overlay_vertex_bytes);
 			set.overlay_uniforms.init(resources, overlay_uniform_capacity);
 		}

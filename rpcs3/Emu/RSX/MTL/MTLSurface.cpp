@@ -273,8 +273,9 @@ namespace mtl
 		}
 
 		// Once the pass has its mirror, a depth write inside the pass must
-		// not copy it again.  The pass cannot sample its own depth attachment, so
-		// a fresh copy would only split the pass and read the tile it is about to
+		// not copy it again.  A pass that has written depth cannot sample its
+		// attachment (the tile holds the new value, memory the old one), so a
+		// fresh copy would only split the pass and read the tile it is about to
 		// overwrite.
 		if (m_depth_mirror_pass == pass_serial && m_depth_mirror_id._impl)
 		{
@@ -1293,11 +1294,12 @@ namespace mtl
 
 	bool surface::resolve(command_recorder& cmd)
 	{
-		cmd.note_surface_write(memory_range);
 		if (sample_count() == 1 || !resolve_surface || !(msaa_flags & rsx::surface_state_flags::require_resolve))
 		{
 			return false;
 		}
+
+		cmd.note_surface_write(memory_range);
 
 
 		// The guest layout is a sample mosaic, so the resolve scatters the
@@ -1338,11 +1340,12 @@ namespace mtl
 
 	bool surface::unresolve(command_recorder& cmd)
 	{
-		cmd.note_surface_write(memory_range);
 		if (sample_count() == 1 || !resolve_surface || !(msaa_flags & rsx::surface_state_flags::require_unresolve))
 		{
 			return false;
 		}
+
+		cmd.note_surface_write(memory_range);
 
 		// A multisample image cannot be a compute destination, so the mosaic is
 		// scattered back with one invocation per sample.

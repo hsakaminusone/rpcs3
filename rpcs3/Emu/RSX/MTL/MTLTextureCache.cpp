@@ -1266,8 +1266,16 @@ namespace mtl
 			// advanced the completion event past its value to release its
 			// waiters: waiting would report success over a staging plane the
 			// GPU never wrote.  The epoch check is what tells the two apart.
-			const bool stale = m_readback_cmd->queue_epoch() != m_readback_epoch ||
-				m_readback_cmd->device_lost();
+			// A dropped commit (a hang the queue survived) leaves the epoch
+			// unchanged but its copy never ran, so it discards the same way.
+			const auto discarded = [&]
+			{
+				return m_readback_cmd->queue_epoch() != m_readback_epoch ||
+					m_readback_cmd->device_lost() ||
+					m_readback_cmd->dropped(m_readback_value);
+			};
+
+			bool stale = discarded();
 
 			// A speculative copy was recorded but never committed; commit it
 			// now, then wait for the copy and the work before it, never the draws
@@ -1278,13 +1286,23 @@ namespace mtl
 				ensure_readback_committed();
 			}
 
-			if (stale || !m_readback_cmd->await_readback_value(m_readback_value, "readback"))
+			const bool waited = !stale && m_readback_cmd->await_readback_value(m_readback_value, "readback");
+
+			// The wait drains feedback, so a hang of this very commit is known now.
+			stale = stale || (waited && m_readback_cmd->dropped(m_readback_value));
+
+			if (stale || !waited)
 			{
-				// A timeout or a lost device leaves the staging plane
+				// A timeout or a lost/dropped device leaves the staging plane
 				// undefined.  Applying the CPU transform or handing the bytes to
 				// the guest would publish stale memory, so drop the transaction
 				// and report the failure to the caller.
-				if (stale)
+				if (m_readback_cmd->dropped(m_readback_value))
+				{
+					rsx_log.error("Metal 4: read-back for 0x%x was dropped by a GPU hang; guest memory left unchanged",
+						get_section_base());
+				}
+				else if (stale)
 				{
 					if (!m_readback_stale_logged)
 					{

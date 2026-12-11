@@ -92,6 +92,25 @@ namespace mtl
 
 	namespace
 	{
+		// Erase the surfaces the dropped commits wrote.  Falls back to the whole
+		// address space when a dropped commit's record is gone, which is the safe
+		// answer for a write path the tracker missed.
+		void invalidate_dropped_commit_writes(command_recorder& recorder, surface_cache& cache)
+		{
+			const auto ranges = recorder.take_hang_invalidations();
+
+			if (!ranges)
+			{
+				cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
+				return;
+			}
+
+			for (const utils::address_range32& range : *ranges)
+			{
+				cache.invalidate_range(range);
+			}
+		}
+
 		// A pipeline list belongs to one layout version, and the folder of an
 		// older version is never read again.  Remove those before the load walks
 		// the directory, so a version bump reclaims the space it superseded.
@@ -294,8 +313,8 @@ namespace mtl
 		m_present_resources = std::make_unique<present_resources>();
 		// The present side's arena and residency live on the present queue
 		// in every configuration, so a drawable wait there cannot stall an RSX
-		// commit.  The recorder below is used whether the composition runs on the
-		// present thread or inline on the RSX thread.
+		// commit.  The recorder below is used by the present thread, which runs
+		// every composition.
 		MTL4::CommandQueue* const present_queue = m_device->present_queue();
 		// The present profile: 8 MB blocks for overlays and flip snapshots
 		// instead of a second copy of the draw path's 32/128 MB arena.
@@ -476,7 +495,7 @@ namespace mtl
 
 			// The present ring drained, so the RSX side must stop reading its
 			// timeline before the recorder releases the event.
-			m_frame_resources->resources.clear_external_fence();
+			m_frame_resources->resources.clear_external_tickets();
 
 			if (!m_frame_resources->recorder.shutdown(budget()))
 			{
@@ -551,28 +570,6 @@ namespace mtl
 		rsx::mm_flush();
 	}
 
-	namespace
-{
-	// Erase the surfaces the dropped commit wrote.  Falls back to the whole
-	// address space when nothing was tracked for that commit, which is the
-	// safe answer for a write path the tracker does not name.
-	void invalidate_dropped_commit_writes(command_recorder& recorder, surface_cache& cache)
-	{
-		const u64 hung = recorder.take_queue_fault_value();
-		const auto ranges = recorder.take_hang_invalidations(hung);
-
-		if (ranges.empty())
-		{
-			cache.invalidate_range(utils::address_range32::start_end(0, 0xFFFFFFFFu));
-			return;
-		}
-
-		for (const utils::address_range32& range : ranges)
-		{
-			cache.invalidate_range(range);
-		}
-	}
-}
 
 bool MTLGSRender::queue_recovery_exhausted()
 	{
@@ -641,7 +638,7 @@ bool MTLGSRender::queue_recovery_exhausted()
 		// handed over and happens there, never from this thread.
 		if (m_device->present_queue() == queue && m_present_resources)
 		{
-			m_present_resources->pending_queue.store(queue, std::memory_order_release);
+			hand_over_present_queue(queue);
 		}
 
 		frame.attachments.reset();
@@ -681,12 +678,29 @@ bool MTLGSRender::queue_recovery_exhausted()
 
 		// The present thread owns its recorder and the presenter, so their
 		// adoption is handed over to it; this thread only stores the queue.
-		m_present_resources->pending_queue.store(queue, std::memory_order_release);
+		hand_over_present_queue(queue);
 
 		// The RSX manager's persistent set is attached to the present queue
 		// as well (the composition samples the RSX surfaces), so it has to move
 		// too, not only the present manager's own set.
 		m_frame_resources->resources.replace_residency_queue(old_queue, queue);
+	}
+
+	// Hand a rebuilt present queue to the thread that owns the present
+	// recorder.  One slot is enough because a handover only happens after a
+	// queue was replaced.  If one is already pending, keep it: the present
+	// thread has not adopted yet, and replacing it would discard a queue the
+	// device already counts as current.  Say so out loud rather than leaking
+	// the extra rebuild silently.
+	void MTLGSRender::hand_over_present_queue(MTL4::CommandQueue* queue)
+	{
+		MTL4::CommandQueue* expected = nullptr;
+
+		if (!m_present_resources->pending_queue.compare_exchange_strong(expected, queue, std::memory_order_acq_rel))
+		{
+			rsx_log.error("Metal 4: rebuilt present queue %p not handed over; queue %p is already pending adoption",
+				static_cast<void*>(queue), static_cast<void*>(expected));
+		}
 	}
 
 	void MTLGSRender::release_cpu_state_on_loss()
@@ -703,6 +717,14 @@ bool MTLGSRender::queue_recovery_exhausted()
 		// the CPU.  The next guest write would fault into a renderer that no
 		// longer knows the section, which takes the emulator down.  Unlock them
 		// here; this releases the matching surface lock too.
+		// A rebuilt queue waiting for the present thread must not be adopted
+		// onto a device that is being torn down; the present thread would
+		// commit to a queue whose device is losing its objects.
+		if (m_present_resources)
+		{
+			m_present_resources->pending_queue.store(nullptr, std::memory_order_release);
+		}
+
 		if (m_frame_resources)
 		{
 			m_frame_resources->textures.unprotect_all_cpu();
@@ -811,17 +833,42 @@ bool MTLGSRender::queue_recovery_exhausted()
 			}
 		}
 
+		if (rsx_fault == command_recorder::queue_fault::unsynchronised)
+		{
+			// The commit ran, but on data its cross-queue edge did not cover.
+			invalidate_dropped_commit_writes(m_frame_resources->recorder, m_frame_resources->cache);
+			invalidate_samplers();
+		}
+
 		if (m_present_resources)
 		{
 			const command_recorder::queue_fault present_fault = m_present_resources->recorder.take_queue_fault();
 
 			if (present_fault == command_recorder::queue_fault::ignored)
 			{
-				recover_present_queue();
+				// Compositions committed to the dead queue before the present
+				// thread adopts the rebuilt one fail too, under the current
+				// epoch.  Rebuilding again would discard the unadopted queue
+				// and spend the recovery budget on one fault.
+				if (!m_present_resources->pending_queue.load(std::memory_order_acquire))
+				{
+					recover_present_queue();
+				}
 			}
 			else if (present_fault == command_recorder::queue_fault::hang)
 			{
 				rsx_log.error("Metal 4: keeping the present queue after a single hang; that composition is dropped");
+			}
+
+			// The present queue is the cross-queue waiter, so an abandoned wait
+			// lands here most often.  Its consequence is one mis-composed
+			// frame; log the count once per run.
+			static bool present_unsynchronised_logged = false;
+
+			if (!present_unsynchronised_logged && m_present_resources->recorder.take_unsynchronised_commits())
+			{
+				present_unsynchronised_logged = true;
+				rsx_log.error("Metal 4: a present commit ran unsynchronised after an abandoned cross-queue wait");
 			}
 		}
 

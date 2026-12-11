@@ -17,6 +17,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -210,56 +211,64 @@ namespace mtl
 		// recreated.  Neither is a lost device.  The fault is raised from the
 		// feedback thread and consumed on the RSX thread, which owns the queue
 		// and the surface cache.
-		enum class queue_fault : u8 { none, hang, ignored };
+		enum class queue_fault : u8 { none, hang, ignored, unsynchronised };
 
 		queue_fault take_queue_fault()
 		{
 			return m_queue_fault.exchange(queue_fault::none, std::memory_order_acq_rel);
 		}
 
-		// The completion value of the commit the taken fault names.  The
-		// feedback thread stores it before publishing the fault, so a consumer
-		// that took the fault can read it back.
-		u64 take_queue_fault_value()
-		{
-			return m_queue_fault_value.exchange(0, std::memory_order_acq_rel);
-		}
-
-		// One commit's guest-surface writes, keyed by the completion value the
-		// commit signals.  A hang invalidates only the surfaces the dropped
-		// commit (and later, possibly dependent, ones) wrote.
-		struct commit_write_record
+		// What one commit owes the guest: the surfaces it writes and the label
+		// words it publishes.  Kept until the commit is known to have run, so a
+		// dropped commit can be undone (surfaces) or completed (labels).
+		struct commit_record
 		{
 			u64 completion = 0;
 			std::vector<utils::address_range32> writes;
+			std::vector<std::pair<u32, u32>> labels; // address, word in guest byte order
 		};
+
+		enum class drop_kind : u8 { fault, unsynchronised };
+
+		// The commits whose work did not happen (or ran without its edge),
+		// although the completion event passed them.  Every consumer that
+		// reads a result through the timeline asks this first.
+		bool dropped(u64 value) const;
+		bool any_dropped_in(u64 first, u64 last) const;
 
 		// Note that the open commit writes the guest surface range.  Called on
 		// the recording thread when a pass opens on a surface or a blit/copy
 		// writes one.
 		void note_surface_write(const utils::address_range32& range);
 
-		// The ranges to erase after the commit at `hung_value` was dropped: the
-		// writes of every tracked commit from that value on.  Entries older
-		// than the hung commit completed and stay valid, so they are pruned.
-		// Empty when nothing is tracked, which the caller reads as "erase
-		// everything", the safe fallback.
-		std::vector<utils::address_range32> take_hang_invalidations(u64 hung_value);
+		// The surfaces to erase after a drop: the writes of every tracked commit
+		// from the earliest unconsumed drop on.  nullopt when a dropped commit's
+		// record was already pruned, or when nothing names the drop, which the
+		// caller answers by erasing everything.
+		std::optional<std::vector<utils::address_range32>> take_hang_invalidations();
 
-		// The union above, as a pure function of the tracked entries.
-		static std::vector<utils::address_range32> ranges_to_invalidate(
-			const std::deque<commit_write_record>& entries, u64 hung_value)
+		// The pure core of the above, for the unit tests.
+		static std::optional<std::vector<utils::address_range32>> ranges_to_invalidate(
+			const std::deque<commit_record>& records, u64 horizon, u64 earliest_drop)
 		{
+			// No drop named, or the dropped commit's record is gone: the caller
+			// erases everything.
+			if (!earliest_drop || earliest_drop < horizon)
+			{
+				return std::nullopt;
+			}
+
 			std::vector<utils::address_range32> out;
 
-			for (const commit_write_record& entry : entries)
+			for (const commit_record& record : records)
 			{
-				if (entry.completion >= hung_value)
+				if (record.completion >= earliest_drop)
 				{
-					out.insert(out.end(), entry.writes.begin(), entry.writes.end());
+					out.insert(out.end(), record.writes.begin(), record.writes.end());
 				}
 			}
 
+			// Empty here is real: the dropped commits wrote no surface.
 			return out;
 		}
 
@@ -890,13 +899,21 @@ namespace mtl
 		// reject everything (measured: after two to three hangs a queue commits in
 		// microseconds and runs nothing).
 		std::atomic<queue_fault> m_queue_fault{queue_fault::none};
-		std::atomic<u64> m_queue_fault_value{0};
 		std::atomic<u64> m_last_hang_ns{0};
 
-		// The tracked per-commit surface writes, oldest first.  Bounded to the
-		// slot count plus one, which covers every commit that can still be in
-		// flight; a commit older than that has completed.
-		std::deque<commit_write_record> m_commit_writes;
+		commit_record& open_record();
+		void prune_records();
+		void note_dropped(u64 completion, drop_kind kind);
+		void replay_dropped_labels(u64 completion);
+
+		std::deque<commit_record> m_commit_records;
+		// Every completion below this was pruned from the records.
+		u64 m_record_horizon = 1;
+		// Drops recovery has not yet acted on (sorted), and a bounded history
+		// for the readback and ZCULL queries that arrive later.
+		std::vector<u64> m_unconsumed_drops;
+		std::deque<u64> m_drop_history;
+		static constexpr usz drop_history_capacity = 256;
 
 		// Advance the completion event past a commit the GPU dropped, so a waiter
 		// on that value is released instead of waiting for ever.  Called from the
@@ -990,14 +1007,14 @@ namespace mtl
 		// because the feedback thread and the adopting thread can differ.
 		std::atomic<u32> m_queue_epoch{ 0 };
 
-		// A record dropped because the ring was full is not lost silently:
-		// the flag and the most severe dropped fault let drain_feedback
-		// classify it as if its record had arrived, so a dropped fault cannot
-		// strand a waiter until the long timeout.  The fields travel as one
-		// locked record: published field by field, a second overflow landing
-		// mid-drain could mix one fault's index with another's code.
-		std::atomic<bool> m_feedback_overflow{false};
-
+		// A record dropped because the ring was full is not lost silently: the
+		// most severe dropped fault is kept as one locked record, so
+		// drain_feedback classifies it as if its record had arrived and a
+		// dropped fault cannot strand a waiter until the long timeout.  The
+		// record is the whole state on purpose.  A separate "dropped" flag had
+		// to be cleared before the record was read, so an overflow landing in
+		// between left the flag set over an empty record and the next drain
+		// classified nothing.
 		struct overflow_record
 		{
 			bool present = false;
@@ -1010,6 +1027,9 @@ namespace mtl
 
 		std::mutex m_overflow_lock;
 		overflow_record m_overflow; // guarded by m_overflow_lock
+		// Overflow drops counted on the dispatch thread, where logging is
+		// forbidden; the draining thread reports the total.
+		std::atomic<u32> m_overflow_reports{0};
 
 		// Slot objects whose last wait on the replaced queue timed out: the
 		// old queue may still touch them, so they are not released on the

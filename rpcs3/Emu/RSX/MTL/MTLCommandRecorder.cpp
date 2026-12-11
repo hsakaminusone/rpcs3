@@ -2181,6 +2181,36 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			slot.completion_value <= m_completion_event->signaledValue();
 	}
 
+	command_recorder::commit_record& command_recorder::open_record()
+	{
+		const u64 completion = m_completion_sequence + 1;
+
+		if (m_commit_records.empty() || m_commit_records.back().completion != completion)
+		{
+			prune_records();
+			m_commit_records.push_back(commit_record{ completion, {}, {} });
+		}
+
+		return m_commit_records.back();
+	}
+
+	void command_recorder::prune_records()
+	{
+		// A record may go once its commit is known to have run.  The event
+		// alone does not prove that after a drop, so an unconsumed drop pins
+		// its record and every later one.
+		const u64 signaled = signaled_value();
+		const u64 pin = m_unconsumed_drops.empty() ? ~0ull : m_unconsumed_drops.front();
+
+		while (!m_commit_records.empty() &&
+			m_commit_records.front().completion <= signaled &&
+			m_commit_records.front().completion < pin)
+		{
+			m_record_horizon = m_commit_records.front().completion + 1;
+			m_commit_records.pop_front();
+		}
+	}
+
 	void command_recorder::note_surface_write(const utils::address_range32& range)
 	{
 		if (!range.valid())
@@ -2188,24 +2218,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			return;
 		}
 
-		const u64 completion = m_completion_sequence + 1;
-
-		if (m_commit_writes.empty() || m_commit_writes.back().completion != completion)
-		{
-			m_commit_writes.push_back(commit_write_record{ completion, {} });
-
-			// Keep the slot count plus one entries: every commit older than
-			// that has completed, so its writes can no longer be the dropped
-			// commit a hang names.
-			const usz cap = m_slots.size() + 1;
-
-			while (m_commit_writes.size() > cap)
-			{
-				m_commit_writes.pop_front();
-			}
-		}
-
-		auto& writes = m_commit_writes.back().writes;
+		auto& writes = open_record().writes;
 
 		// One pass can open on the same surface repeatedly within a commit.
 		for (const utils::address_range32& known : writes)
@@ -2219,19 +2232,118 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		writes.push_back(range);
 	}
 
-	std::vector<utils::address_range32> command_recorder::take_hang_invalidations(u64 hung_value)
+	std::optional<std::vector<utils::address_range32>> command_recorder::take_hang_invalidations()
 	{
-		std::vector<utils::address_range32> out = ranges_to_invalidate(m_commit_writes, hung_value);
-
-		// The extracted entries are spent whether they completed before the
-		// hung commit or were dropped with it, so the track starts fresh.
-		m_commit_writes.clear();
+		const u64 earliest = m_unconsumed_drops.empty() ? 0 : m_unconsumed_drops.front();
+		auto out = ranges_to_invalidate(m_commit_records, m_record_horizon, earliest);
+		m_unconsumed_drops.clear();
+		prune_records();
 		return out;
+	}
+
+	void command_recorder::note_dropped(u64 completion, drop_kind kind)
+	{
+		if (!completion)
+		{
+			return;
+		}
+
+		const auto at = std::lower_bound(m_unconsumed_drops.begin(), m_unconsumed_drops.end(), completion);
+
+		if (at == m_unconsumed_drops.end() || *at != completion)
+		{
+			m_unconsumed_drops.insert(at, completion);
+		}
+
+		m_drop_history.push_back(completion);
+
+		if (m_drop_history.size() > drop_history_capacity)
+		{
+			m_drop_history.pop_front();
+		}
+
+		if (kind == drop_kind::fault)
+		{
+			replay_dropped_labels(completion);
+		}
+	}
+
+	void command_recorder::replay_dropped_labels(u64 completion)
+	{
+		const auto found = std::find_if(m_commit_records.begin(), m_commit_records.end(),
+			[&](const commit_record& record) { return record.completion == completion; });
+
+		if (found == m_commit_records.end() || found->labels.empty())
+		{
+			return;
+		}
+
+		u32 replayed = 0;
+
+		for (const auto& [address, word] : found->labels)
+		{
+			// A later commit (or the open buffer) also writes this label, and
+			// its newer value must win; the GPU may already have run it.
+			const bool superseded = std::any_of(std::next(found), m_commit_records.end(),
+				[&](const commit_record& later)
+				{
+					return std::any_of(later.labels.begin(), later.labels.end(),
+						[&](const auto& entry) { return entry.first == address; });
+				}) ||
+				std::find(m_pending_labels.begin(), m_pending_labels.begin() + m_pending_count, address) !=
+					m_pending_labels.begin() + m_pending_count;
+
+			if (superseded)
+			{
+				continue;
+			}
+
+			// The dropped commit was the only writer, and nothing on the GPU is
+			// left to order this behind.  The super pointer bypasses the page
+			// protection, as the GPU's own write would.
+			std::atomic_ref<u32>(*reinterpret_cast<u32*>(vm::get_super_ptr<u8>(address))).store(word, std::memory_order_release);
+			++replayed;
+		}
+
+		found->labels.clear();
+
+		if (replayed)
+		{
+			rsx_log.error("Metal 4: replayed %u label write(s) of the dropped commit %llu on the CPU",
+				replayed, static_cast<unsigned long long>(completion));
+		}
+	}
+
+	bool command_recorder::dropped(u64 value) const
+	{
+		return value && std::find(m_drop_history.begin(), m_drop_history.end(), value) != m_drop_history.end();
+	}
+
+	bool command_recorder::any_dropped_in(u64 first, u64 last) const
+	{
+		return std::any_of(m_drop_history.begin(), m_drop_history.end(),
+			[&](u64 value) { return value >= first && value <= last; });
 	}
 
 	bool command_recorder::await_value(u64 value, const char* what, u32 timeout_seconds, u32 max_timeouts, wait_purpose purpose)
 	{
-		if (!value || !m_completion_event || m_completion_event->signaledValue() >= value)
+#ifndef NDEBUG
+		// The event must never move backwards on this thread: a CPU advance
+		// racing the GPU's own signal used to lose the later signal.  Track
+		// the highest value this thread has observed per recorder.
+		thread_local std::unordered_map<const command_recorder*, u64> seen_signaled;
+		const auto observe_signaled = [&](u64 v)
+		{
+			u64& seen = seen_signaled[this];
+			ensure(v >= seen, "Metal 4: completion event moved backwards");
+			seen = v;
+			return v;
+		};
+#else
+		const auto observe_signaled = [](u64 v) { return v; };
+#endif
+
+		if (!value || !m_completion_event || observe_signaled(static_cast<u64>(m_completion_event->signaledValue())) >= value)
 		{
 			return true;
 		}
@@ -2258,7 +2370,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		const wait_backend backend
 		{
-			[this] { return static_cast<u64>(m_completion_event->signaledValue()); },
+			[this, &observe_signaled] { return observe_signaled(static_cast<u64>(m_completion_event->signaledValue())); },
 			[this](u64 target, u64 timeout_ms) { m_completion_event->waitUntilSignaledValue(target, timeout_ms); },
 			[this] { return m_lost && m_lost->load(std::memory_order_acquire); },
 			std::move(stopped),
@@ -2705,6 +2817,16 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		if (m_completion_event->signaledValue() < value)
 		{
 			m_completion_event->setSignaledValue(value);
+
+			// The read and the set are not atomic against the GPU's own signal of
+			// a later commit, and the setter is not a max: a signal that landed in
+			// between is lost.  Have the queue signal its committed high-water
+			// mark again; it runs after everything already committed, so it can
+			// only move the event forward.
+			if (m_queue && m_completion_sequence > value)
+			{
+				m_queue->signalEvent(m_completion_event, m_completion_sequence);
+			}
 		}
 	}
 
@@ -2748,10 +2870,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// Late feedback from the old queue now reads as a previous epoch.
 		m_queue_epoch.fetch_add(1, std::memory_order_release);
 
-		// Writes tracked against the old queue's commits can never complete
-		// there; the recovery path invalidates from the fault value before
-		// adopting, so nothing remains to track.
-		m_commit_writes.clear();
+		// Records tracked against the old queue's commits can never complete
+		// there; the recovery path consumed the drops before adopting, so
+		// nothing remains to track.
+		m_commit_records.clear();
+		m_unconsumed_drops.clear();
 
 		// Every encoder and command buffer of this frame belongs to the old queue,
 		// which will never run them.  They are dropped rather than closed: a
@@ -3333,7 +3456,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			m_pass_graph.begin_pass(next);
 		}
 
-		if (g_cfg.video.metal_diagnostics)
+		if (encoder && g_cfg.video.metal_diagnostics)
 		{
 			// A constant CFString, so this needs no autorelease pool on the RSX
 			// thread and owns nothing to release.
@@ -3793,6 +3916,20 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 
 		frame_slot& slot = m_slots[m_slot];
 
+		// The batch encodes its copies without ordering between them, so two
+		// copies to one address could land in either order.  A later release
+		// of the same label replaces the staged word instead.
+		for (u32 i = 0; i < m_pending_count; ++i)
+		{
+			if (m_pending_labels[i] == address)
+			{
+				const u32 first = slot.label_staging_offset - m_pending_count * sizeof(u32);
+				std::memcpy(static_cast<u8*>(m_label_staging->contents()) +
+					m_slot * label_staging_bytes + first + i * sizeof(u32), &value, sizeof(u32));
+				return true;
+			}
+		}
+
 		if (slot.label_staging_offset + sizeof(u32) > label_staging_bytes)
 		{
 			// The region is rewritten only once every commit that reads it has
@@ -3961,6 +4098,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				dst = m_resources->guest_buffer();
 				dst_offset = m_pending_labels[i];
 			}
+
+			u32 word = 0;
+			std::memcpy(&word, static_cast<const u8*>(m_label_staging->contents()) +
+				m_slot * label_staging_bytes + first + i * sizeof(u32), sizeof(u32));
+			open_record().labels.emplace_back(m_pending_labels[i], word);
 
 			encoder->copyFromBuffer(m_label_staging, m_slot * label_staging_bytes + first + i * sizeof(u32),
 				dst, dst_offset, sizeof(u32));
@@ -4233,7 +4375,7 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			// it silently would strand that waiter until the long timeout.
 			// Remember the most severe dropped fault; drain_feedback
 			// classifies it as if its record had arrived.
-			rsx_log.error("Metal 4: %s recorder feedback ring overflowed; one commit feedback was dropped", m_debug_name);
+			m_overflow_reports.fetch_add(1, std::memory_order_relaxed);
 
 			if (NS::Error* const error = feedback->error())
 			{
@@ -4252,7 +4394,6 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				}
 			}
 
-			m_feedback_overflow.store(true, std::memory_order_release);
 			return;
 		}
 
@@ -4316,16 +4457,21 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 		// the worst of them now, under the epoch it was submitted in, so the
 		// usual stale-epoch guard still applies and a waiter on its commit is
 		// released instead of waiting out the long timeout.
-		if (m_feedback_overflow.exchange(false, std::memory_order_acq_rel))
+		//
+		// The record is the only state.  A separate "something was dropped"
+		// flag would be cleared before this read, so an overflow landing between
+		// the two would have its record consumed by this drain and its flag left
+		// set over an empty record: the next drain would then classify nothing,
+		// which is the stranding this exists to prevent.
+		overflow_record dropped_src;
+
 		{
-			overflow_record dropped_src;
+			std::lock_guard lock(m_overflow_lock);
+			dropped_src = m_overflow;
+			m_overflow = {};
+		}
 
-			{
-				std::lock_guard lock(m_overflow_lock);
-				dropped_src = m_overflow;
-				m_overflow = {};
-			}
-
+		{
 			if (dropped_src.present && dropped_src.fault != static_cast<u32>(gpu_fault::none))
 			{
 				feedback_record dropped{};
@@ -4341,6 +4487,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				rsx_log.error("Metal 4: %s recorder classifying the worst fault dropped by a feedback ring overflow", m_debug_name);
 				process_feedback(dropped);
 			}
+		}
+
+		if (const u32 dropped = m_overflow_reports.exchange(0, std::memory_order_relaxed))
+		{
+			rsx_log.error("Metal 4: %s recorder feedback ring overflowed; %u commit feedback record(s) dropped",
+				m_debug_name, dropped);
 		}
 	}
 
@@ -4382,6 +4534,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				if (start - submitted >= 3.9 && event->signaledValue() < wait)
 				{
 					recent->unsynchronised.store(1, std::memory_order_relaxed);
+					note_dropped(completion, drop_kind::unsynchronised);
+
+					// Never downgrade a pending hang or ignored fault to this one.
+					queue_fault none = queue_fault::none;
+					m_queue_fault.compare_exchange_strong(none, queue_fault::unsynchronised, std::memory_order_acq_rel);
+
 					const u32 count = m_unsynchronised_commits.fetch_add(1, std::memory_order_acq_rel) + 1;
 
 					// One line per run: this is a driver/OS escalation, not a
@@ -4439,6 +4597,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				{
 					fault = gpu_fault::wait_timeout;
 					recent->unsynchronised.store(1, std::memory_order_relaxed);
+					note_dropped(completion, drop_kind::unsynchronised);
+
+					// Never downgrade a pending hang or ignored fault to this one.
+					queue_fault none = queue_fault::none;
+					m_queue_fault.compare_exchange_strong(none, queue_fault::unsynchronised, std::memory_order_acq_rel);
+
 					const u32 count = m_unsynchronised_commits.fetch_add(1, std::memory_order_acq_rel) + 1;
 
 					if (count == 1)
@@ -4453,9 +4617,11 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			static constexpr const char* fault_names[] = { "none", "other", "wait-timeout", "hang", "ignored", "revoked", "removed", "oom" };
 			const char* fault_name = fault_names[static_cast<u32>(fault)];
 
-			// A GPU error is a lost device, not a completed commit.  The
-			// completion counter must not advance, or the query gate would read a
-			// result the GPU never produced.  Metal's own text goes into the reason:
+			// A GPU error is not a completed commit.  The completion event is
+			// still advanced past a recoverable one, so no waiter blocks forever,
+			// and the drop is recorded in the ledger, which every result reader
+			// consults before trusting the timeline (labels, readback, ZCULL,
+			// surface invalidation).  Metal's own text goes into the reason:
 			// the fatal line is the one that reaches the log even when the process is
 			// killed before the error line flushes, and a generic reason there hid
 			// the cause of a stall entirely.  The submitter is named for the same
@@ -4512,8 +4678,8 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				constexpr u64 repeat_window_ns = 5'000'000'000ull;
 				const bool repeated = hang_is_a_repeat(previous, now_ns, repeat_window_ns);
 
+				note_dropped(completion, drop_kind::fault);
 				advance_completion(completion);
-				m_queue_fault_value.store(completion, std::memory_order_release);
 				m_queue_fault.store(repeated ? queue_fault::ignored : queue_fault::hang, std::memory_order_release);
 				rsx_log.error("%s", reason.c_str());
 				break;
@@ -4527,9 +4693,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				rsx_log.error("%s", reason.c_str());
 				break;
 			case gpu_fault::ignored:
+				note_dropped(completion, drop_kind::fault);
 				advance_completion(completion);
-				m_queue_fault_value.store(completion, std::memory_order_release);
-			m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
+				m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
 				rsx_log.error("%s", reason.c_str());
 				break;
 			case gpu_fault::access_revoked:
@@ -4541,9 +4707,9 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 			default:
 				// An unclassified error is still a dropped commit and still leaves a
 				// waiter behind, so it takes the recoverable path.
+				note_dropped(completion, drop_kind::fault);
 				advance_completion(completion);
-				m_queue_fault_value.store(completion, std::memory_order_release);
-			m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
+				m_queue_fault.store(queue_fault::ignored, std::memory_order_release);
 				rsx_log.error("%s", reason.c_str());
 				break;
 			}

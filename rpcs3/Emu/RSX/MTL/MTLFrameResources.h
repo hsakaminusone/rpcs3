@@ -91,9 +91,11 @@ namespace mtl
 			u32 width = 0;
 			u32 height = 0;
 			MTL::PixelFormat format = MTL::PixelFormat::PixelFormatInvalid;
+			// The ticket of the composition that last sampled this entry.
+			// The ring slot is reusable once that ticket completes.
+			u64 last_ticket = 0;
 		};
 		std::array<present_snapshot, 3> present_snapshots{};
-		u32 present_snapshot_cursor = 0;
 
 		// The draw path.
 		constants_heap constants;

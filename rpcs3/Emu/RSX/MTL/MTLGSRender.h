@@ -32,6 +32,7 @@ namespace MTL
 
 namespace MTL4
 {
+	class CommandQueue;
 	class RenderCommandEncoder;
 }
 
@@ -227,7 +228,7 @@ namespace mtl
 		// deferring any snapshot release; the caller settles it through the
 		// request's release fence.
 		present_source snapshot_present_source(resource_manager& resources, command_recorder& recorder,
-			const present_source& source);
+			const present_source& source, u64& ticket);
 
 		// The presentation half of a flip.  `present_compose` acquires the
 		// drawable, runs the upscale and the compose into it, and submits; it always
@@ -416,6 +417,7 @@ namespace mtl
 		// check, and any reading below it resets the count.
 		u32 m_fatal_memory_readings = 0;
 		std::chrono::steady_clock::time_point m_stats_log_deadline{};
+		std::chrono::steady_clock::time_point m_stats_log_last{};
 		// The interpreter's refusal breakdown has its own once-per-second
 		// clock, so a continuing refusal does not print every frame.
 		std::chrono::steady_clock::time_point m_refusal_log_deadline{};
@@ -426,6 +428,9 @@ namespace mtl
 		// requests that wait on it, or stop the display-link thread.  This returns
 		// the CPU-visible state to the new renderer before the leak.
 		void release_cpu_state_on_loss();
+
+		// Publish a rebuilt present queue for the present thread to adopt.
+		void hand_over_present_queue(MTL4::CommandQueue* queue);
 	};
 }
 

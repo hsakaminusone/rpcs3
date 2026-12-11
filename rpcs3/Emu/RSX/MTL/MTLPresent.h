@@ -84,10 +84,15 @@ namespace mtl
 		u64 wait_value = 0;
 
 		// The RSX resource manager that owns the source backing and the flip
-		// temporaries.  The worker settles this manager's external fence with the
-		// present commit before it publishes the composition, so a release in
-		// flight waits for both timelines.  Null when the flip encoded nothing.
+		// temporaries.  The worker settles this composition's ticket on it
+		// with the present commit before it publishes the composition, so a
+		// release in flight waits for both timelines.  Null when the flip
+		// encoded nothing.
 		resource_manager* release_fence = nullptr;
+		// The ticket this composition holds on that manager.  Settled or
+		// abandoned by the worker; releases naming it retire independently
+		// of every other outstanding hold.
+		u64 release_ticket = 0;
 
 		// The diagnostics indices of the flip.  They are captured here because the
 		// flip increments them on the RSX thread and the composition reads them on

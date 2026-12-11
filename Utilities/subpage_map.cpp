@@ -107,6 +107,15 @@ namespace vm::subpage
 				{
 					g_mem_subpage_active++;
 				}
+
+				// `next` came from bits read before the exchange, and republish
+				// leaves a page alone while it is still `not_notify`.  An unmap that
+				// landed in between therefore cannot fix what this thread just
+				// published, and the page would read as `full` with an unmapped
+				// guest page inside it -- exactly the access the guard exists to
+				// catch.  Derive the state again now that the exchange isvisible,
+				// which re-reads the bits afterwards.
+				republish(host);
 			}
 			else if (old != not_notify)
 			{

@@ -7,6 +7,7 @@
 #ifdef RSX_ENABLE_METAL4
 
 #include <array>
+#include <deque>
 #include <functional>
 #include <map>
 #include <span>
@@ -326,8 +327,6 @@ namespace mtl
 		void set_rsx_event(MTL::SharedEvent* event) { m_rsx_event = event; }
 		u64 open_commit_value() const { return m_open_commit_value; }
 		bool rsx_complete(u64 value) const;
-		bool present_complete(u64 value) const;
-		u64 present_value() const { return load_external_fence().value; }
 
 		// Deferred release.  A Metal 4 command buffer holds no strong
 		// reference, so an object must survive until every commit that can reference
@@ -343,46 +342,40 @@ namespace mtl
 		void defer_release(MTL::Allocation* allocation, MTL::SharedEvent* event = nullptr, u64 event_value = 0);
 
 		// A snapshot the present queue samples must survive the present
-		// timeline as well as the RSX one.  Only these releases take the present
-		// gate; a surface, a ring block or a retired view does not.  The gate
-		// is the shared hold: the reading composition's value is unknown when
-		// the release is made, so the object retires once no hold is
-		// outstanding and the settled fence has been signalled.
-		void defer_release_present(MTL::Allocation* allocation);
+		// timeline as well as the RSX one.  Only these releases take a ticket;
+		// a surface, a ring block or a retired view does not.  The ticket is
+		// the hold the reading composition took, so the object retires once
+		// that composition settles, however many later ones are outstanding.
+		void defer_release_present(MTL::Allocation* allocation, u64 ticket);
 
 		// The value the commit that is recording will signal.  Zero means the
 		// recorder has not opened a frame, so nothing in flight can reference an
 		// object created now.
 		void set_open_commit_value(u64 value) { m_open_commit_value = value; }
 
-		// A second fence for objects the present queue reads.  The RSX timeline
-		// alone cannot say when the present queue has finished a composition, and a
-		// release collected by an RSX commit that does not write the object would
-		// otherwise free it under the composition.
-		//
-		// `hold_external` marks the hand-over before the request is queued, so no
-		// release slips out between the queue push and the composition's commit.
-		// `settle_external` installs the present timeline value the composition
-		// signals; collection resumes only once both that event and the RSX
-		// timeline have reached their values.  A dropped request abandons its hold
-		// without a value, because nothing reads its resources.
-		void hold_external();
-		void settle_external(MTL::SharedEvent* event, u64 value);
-		void abandon_external();
-		bool external_fence_ready() const;
+		// A composition's claim on what it samples.  The snapshot takes a
+		// ticket, the release of an object the composition reads names it,
+		// and the present thread settles it with the composition's timeline
+		// value.  An object is free once its own ticket is settled and
+		// signalled, however many later compositions are outstanding.
+		u64 hold_external();
+		void settle_external(u64 ticket, MTL::SharedEvent* event, u64 value);
+		void abandon_external(u64 ticket);
+		bool external_ticket_complete(u64 ticket) const;
 
-		// Drop the present timeline once the present recorder has drained.  The
-		// event belongs to that recorder and is released with it, so a later
-		// collect must not read it.
-		void clear_external_fence()
+		// Forget the outstanding tickets once the present recorder has
+		// drained.  Their events belong to that recorder and are released
+		// with it, so a later collect must not read them.
+		void clear_external_tickets()
 		{
-			store_external_fence(nullptr, 0);
+			std::lock_guard lock(m_external_lock);
+			m_external_tickets.clear();
 		}
 
 		// Release every queued object whose stamp the completion timeline has
 		// reached.  Called by the recorder after a commit and at a frame begin.
-		// A present-gated entry additionally waits for the shared hold to
-		// clear and the settled present fence to be signalled.
+		// A ticketed entry additionally waits for its own ticket to settle and
+		// be signalled.
 		void collect_releases(u64 signaled_value);
 
 		void garbage_collect();
@@ -394,24 +387,21 @@ namespace mtl
 		u64 live_span_bytes() const { return m_shared.live_span_bytes() + m_private.live_span_bytes(); }
 
 	private:
-		// The external fence. The event and its value are one tuple.  Storing
-		// them as two atomics let a reader pair the new event with the old value,
-		// which can report a fence reached before the composition has finished.  A
-		// seqlock keeps the pair consistent: the odd sequence marks a write in
-		// progress and the reader retries on a changed sequence.
-		struct external_fence
+		struct external_ticket
 		{
+			u64 ticket = 0;
+			bool done = false;
 			MTL::SharedEvent* event = nullptr;
 			u64 value = 0;
 		};
 
-		external_fence load_external_fence() const;
-		void store_external_fence(MTL::SharedEvent* event, u64 value);
+		void prune_external_tickets();
 
-		std::atomic<u32> m_external_holds{0};
-		std::atomic<u32> m_external_sequence{0};
-		MTL::SharedEvent* m_external_event = nullptr;
-		u64 m_external_value = 0;
+		// Taken on the RSX thread, settled on the present thread, and dropped
+		// on either.  Once per flip, so a mutex costs nothing measurable.
+		mutable std::mutex m_external_lock;
+		std::deque<external_ticket> m_external_tickets;
+		u64 m_next_external_ticket = 0;
 
 		// Ids are only unique within one manager.
 		std::atomic<u64> m_view_serial{0};
@@ -492,7 +482,9 @@ namespace mtl
 			MTL::Allocation* allocation = nullptr;
 			MTL::SharedEvent* event = nullptr;
 			u64 event_value = 0;
-			bool external = false;
+			// Non-zero when a composition samples the object: the ticket that
+			// composition holds.
+			u64 ticket = 0;
 		};
 		std::vector<pending_release> m_pending_releases;
 		u64 m_open_commit_value = 0;

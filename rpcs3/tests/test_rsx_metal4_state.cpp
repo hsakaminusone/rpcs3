@@ -18,6 +18,7 @@
 #include "Emu/RSX/Core/RSXVertexTypes.h"
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/MTL/MTLGSRender.h"
+#include "Emu/RSX/MTL/MTLSurface.h"
 
 // The Metal 4 backend state contract, GPU-free.
 //
@@ -3030,6 +3031,18 @@ TEST(MTLContract, EncoderStateScalesTheRasterExtentNotTheGuestClip)
 	EXPECT_EQ(identity.raster_height, 720);
 }
 
+TEST(MTLSurfaceDepth, WriteMarkedAgainstThePassItLandsIn)
+{
+	mtl::resource_manager resources;
+	mtl::surface depth{ resources };
+
+	depth.note_depth_write();
+	depth.note_depth_write_in_pass(5);
+
+	EXPECT_TRUE(depth.depth_written_in_pass(5));
+	EXPECT_FALSE(depth.depth_written_in_pass(4));
+}
+
 TEST(MTLContract, InvalidatedSurfaceWaitsForBothTimelines)
 {
 	// A Metal 4 command buffer holds no strong reference to the textures it uses,
@@ -3043,7 +3056,7 @@ TEST(MTLContract, InvalidatedSurfaceWaitsForBothTimelines)
 
 	// A zero value predates the timeline and never blocks a reuse.
 	EXPECT_TRUE(resources.rsx_complete(0));
-	EXPECT_TRUE(resources.present_complete(0));
+	EXPECT_TRUE(resources.external_ticket_complete(0));
 
 	// A surface stamped with the open commit is not reusable until the RSX
 	// timeline reaches it.
@@ -3056,10 +3069,12 @@ TEST(MTLContract, InvalidatedSurfaceWaitsForBothTimelines)
 	resources.on_commit_complete(4);
 	EXPECT_TRUE(resources.rsx_complete(4));
 
-	// The present timeline is a second, independent gate.  With no settled
-	// composition the value is zero and the surface is free.
-	EXPECT_TRUE(resources.present_complete(resources.present_value()));
-	EXPECT_FALSE(resources.present_complete(1));
+	// The present timeline is a second, independent gate, held per
+	// composition ticket: an unsettled ticket blocks, a settled one does not.
+	const u64 ticket = resources.hold_external();
+	EXPECT_FALSE(resources.external_ticket_complete(ticket));
+	resources.settle_external(ticket, nullptr, 0);
+	EXPECT_TRUE(resources.external_ticket_complete(ticket));
 
 	// The frame serial advances independently of the timeline values; only the
 	// trim age reads it.

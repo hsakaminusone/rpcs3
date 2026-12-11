@@ -98,14 +98,12 @@ namespace mtl
 		bool depth_written_in_pass(u32 pass_serial) const { return m_depth_write_pass == pass_serial; }
 
 		// Every GPU write to the depth surface (draw, clear, upload, copy,
-		// resolve, blit) must call this, or the mirror serves stale depth.  A
-		// draw names its pass so a reader can tell whether the pass already
-		// wrote depth.
-		void note_depth_write(u32 pass_serial = 0)
-		{
-			++m_depth_generation;
-			m_depth_write_pass = pass_serial;
-		}
+		// resolve, blit) must call this, or the mirror serves stale depth.
+		void note_depth_write() { ++m_depth_generation; }
+
+		// A draw's depth write, named by the render pass it was encoded in, so a
+		// later draw of that pass knows the attachment no longer matches memory.
+		void note_depth_write_in_pass(u32 pass_serial) { m_depth_write_pass = pass_serial; }
 
 		// Copy the depth surface into its mirror and return the mirror's resource
 		// id.  `pass_serial` is the render pass the mirror will serve; a second

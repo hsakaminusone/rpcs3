@@ -602,7 +602,7 @@ namespace mtl
 		{
 			if (mtl::surface* depth = frame.attachments.depth())
 			{
-				depth->note_depth_write(frame.recorder.pass_serial());
+				depth->note_depth_write();
 			}
 		}
 
@@ -1225,9 +1225,20 @@ namespace mtl
 			// A pass that has not stored depth keeps the attachment itself as the
 			// sampled image.  Its value stays put for as long as the pass does not
 			// write, so the read needs no copy and costs no pass split.
-			if (!m_ctx->draw_state.depth_stencil.depth_write_enabled &&
+			const auto force_depth_mirror = []()
+			{
+				return false;
+			};
+
+			if (!force_depth_mirror() &&
+				!m_ctx->draw_state.depth_stencil.depth_write_enabled &&
 				!depth_surface->depth_written_in_pass(target_pass))
 			{
+				// Memory equals the tile only while the pass loaded depth and
+				// nothing cleared it in the tile: draws open with mask 0 and
+				// clears close their own pass.
+				AUDIT(!candidate_join || frame.attachments.depth_load_action() == MTL::LoadAction::LoadActionLoad,
+					"direct depth read in a pass that cleared depth");
 				// The read is a `texelFetch`, so no sampler is needed.  Requiring
 				// one could leave slot 50 unbound while the shader still emitted the
 				// fetch, which reads unit 0 or zero.
@@ -1318,6 +1329,17 @@ namespace mtl
 			// So the notes are recorded once per pass, and the recorder's boundary
 			// barrier orders the few pass transitions.
 			record_pass_hazards(true);
+		}
+
+		// The pass serial is only final here: a draw that opened a pass above
+		// moved it.  A later draw of this pass must not read the attachment
+		// directly once this one has written depth into the tile.
+		if (m_ctx->draw_state.depth_stencil.depth_write_enabled)
+		{
+			if (mtl::surface* depth = frame.attachments.depth())
+			{
+				depth->note_depth_write_in_pass(frame.recorder.pass_serial());
+			}
 		}
 
 
