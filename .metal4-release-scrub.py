@@ -605,6 +605,13 @@ def comment_scope_violations(root: Path) -> list[tuple[str, str]]:
                           capture_output=True, text=True)
     commits = revs.stdout.split() if revs.returncode == 0 else ["HEAD"]
 
+    # A fallback base that is not this branch's upstream (a detached release
+    # worktree has none) spans unrelated history, whose comment-scoped
+    # subjects legitimately changed code.  Only a bounded pushed range is
+    # meaningful; anything larger degrades to checking HEAD alone.
+    if len(commits) > 200:
+        commits = ["HEAD"]
+
     violations: list[tuple[str, str]] = []
 
     for commit in commits:
