@@ -283,8 +283,9 @@ namespace mtl
 		}
 
 		// Once the pass has its mirror, a depth write inside the pass must
-		// not copy it again.  The pass cannot sample its own depth attachment, so
-		// a fresh copy would only split the pass and read the tile it is about to
+		// not copy it again.  A pass that has written depth cannot sample its
+		// attachment (the tile holds the new value, memory the old one), so a
+		// fresh copy would only split the pass and read the tile it is about to
 		// overwrite.
 		if (m_depth_mirror_pass == pass_serial && m_depth_mirror_id._impl)
 		{

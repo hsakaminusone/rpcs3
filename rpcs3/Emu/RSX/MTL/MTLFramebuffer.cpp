@@ -446,6 +446,7 @@ namespace mtl
 			MTL::RenderPassDepthAttachmentDescriptor* depth = descriptor->depthAttachment();
 			depth->setTexture(m_depth->value());
 			depth->setLoadAction(clear_depth ? MTL::LoadActionClear : MTL::LoadActionLoad);
+			m_depth_load_action = clear_depth ? MTL::LoadAction::LoadActionClear : MTL::LoadAction::LoadActionLoad;
 			// The depth attachment always stores, and resolves in its own pass
 			// (surface::resolve), because a clause pass is not the last writer of the
 			// multisampled image.

@@ -2467,9 +2467,19 @@ u32 diagnostic_sampled_count = 0;
 			// A pass that has not stored depth keeps the attachment itself as the
 			// sampled image.  Its value stays put for as long as the pass does not
 			// write, so the read needs no copy and costs no pass split.
-			if (!m_ctx->draw_state.depth_stencil.depth_write_enabled &&
+			// EXCISE-BEGIN force-depth-mirror allow-control-flow: the preset returns a bool; release keeps the direct read
+			static const bool force_mirror = std::getenv("MTL_FORCE_DEPTH_MIRROR") != nullptr;
+			// EXCISE-END force-depth-mirror
+
+			if (!force_mirror &&
+				!m_ctx->draw_state.depth_stencil.depth_write_enabled &&
 				!depth_surface->depth_written_in_pass(target_pass))
 			{
+				// Memory equals the tile only while the pass loaded depth and
+				// nothing cleared it in the tile: draws open with mask 0 and
+				// clears close their own pass.
+				AUDIT(!candidate_join || frame.attachments.depth_load_action() == MTL::LoadAction::LoadActionLoad,
+					"direct depth read in a pass that cleared depth");
 				// The read is a `texelFetch`, so no sampler is needed.  Requiring
 				// one could leave slot 50 unbound while the shader still emitted the
 				// fetch, which reads unit 0 or zero.
