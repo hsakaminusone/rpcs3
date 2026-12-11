@@ -5435,6 +5435,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				if (start - submitted >= 3.9 && event->signaledValue() < wait)
 				{
 					recent->unsynchronised.store(1, std::memory_order_relaxed);
+					note_dropped(completion, drop_kind::unsynchronised);
+
+					// Never downgrade a pending hang or ignored fault to this one.
+					queue_fault none = queue_fault::none;
+					m_queue_fault.compare_exchange_strong(none, queue_fault::unsynchronised, std::memory_order_acq_rel);
+
 					const u32 count = m_unsynchronised_commits.fetch_add(1, std::memory_order_acq_rel) + 1;
 
 					// One line per run: this is a driver/OS escalation, not a
@@ -5506,6 +5512,12 @@ fragment rsx_unresolve_depth_stencil_output rsx_unresolve_depth_stencil(
 				{
 					fault = gpu_fault::wait_timeout;
 					recent->unsynchronised.store(1, std::memory_order_relaxed);
+					note_dropped(completion, drop_kind::unsynchronised);
+
+					// Never downgrade a pending hang or ignored fault to this one.
+					queue_fault none = queue_fault::none;
+					m_queue_fault.compare_exchange_strong(none, queue_fault::unsynchronised, std::memory_order_acq_rel);
+
 					const u32 count = m_unsynchronised_commits.fetch_add(1, std::memory_order_acq_rel) + 1;
 
 					if (count == 1)
