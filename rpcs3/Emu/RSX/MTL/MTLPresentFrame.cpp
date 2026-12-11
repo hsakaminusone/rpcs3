@@ -695,20 +695,18 @@ namespace mtl
 	}
 
 	mtl::present_source MTLGSRender::snapshot_present_source(mtl::resource_manager& resources,
-		mtl::command_recorder& recorder, const mtl::present_source& source)
+		mtl::command_recorder& recorder, const mtl::present_source& source, u64& ticket)
 	{
 		// The composition runs after the flip returns, so it may not sample a
 		// surface or a flip temporary that the next frame can rewrite.  Copy each
 		// eye once, on the RSX recorder, and hand the copies to the request.  They
-		// are released through the hand-over's external fence, so they outlive the
+		// are released through the hand-over ticket, so they outlive the
 		// composition and the RSX thread never waits for it.
 		//
-		// The hold is taken here, before any snapshot release is deferred and
+		// The ticket is taken here, before any snapshot release is deferred and
 		// before this flip's submit collect runs, and the caller settles it
-		// through the request.  Ring reuse is decided first, while the count
-		// still names only earlier compositions.
-		const bool ring_reusable = resources.external_fence_ready();
-		resources.hold_external();
+		// through the request.
+		ticket = resources.hold_external();
 		const auto make_snapshot = [&](MTL::Texture* image) -> MTL::Texture*
 		{
 			MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
@@ -753,54 +751,47 @@ namespace mtl
 				return std::find(leased.begin(), leased.end(), snapshot) != leased.end();
 			};
 
-			if (reusable)
+			const auto reusable = [&](const frame_resources::present_snapshot& entry)
 			{
-				for (const frame_resources::present_snapshot& entry : m_frame_resources->present_snapshots)
+				return entry.image && !is_leased(entry.image) &&
+					resources.external_ticket_complete(entry.last_ticket);
+			};
+
+			for (frame_resources::present_snapshot& entry : m_frame_resources->present_snapshots)
+			{
+				if (reusable(entry) && entry.format == image->pixelFormat() &&
+					entry.width == image->width() && entry.height == image->height())
 				{
-					if (entry.image && !is_leased(entry.image) && entry.format == image->pixelFormat() &&
-						entry.width == image->width() && entry.height == image->height())
-					{
-						return lease(entry.image);
-					}
+					entry.last_ticket = ticket;
+					return lease(entry.image);
 				}
-
-				for (frame_resources::present_snapshot& entry : m_frame_resources->present_snapshots)
-				{
-					if (!entry.image)
-					{
-						entry.image = make_snapshot(image);
-
-						if (!entry.image)
-						{
-							return nullptr;
-						}
-
-						entry.width = static_cast<u32>(image->width());
-						entry.height = static_cast<u32>(image->height());
-						entry.format = image->pixelFormat();
-						return lease(entry.image);
-					}
-				}
-
-				// The ring is full and every entry is free.  Replace the oldest; the
-				// present gate makes the release safe.
-				frame_resources::present_snapshot& entry = m_frame_resources->present_snapshots[m_frame_resources->present_snapshot_cursor];
-				m_frame_resources->present_snapshot_cursor = (m_frame_resources->present_snapshot_cursor + 1) %
-					static_cast<u32>(m_frame_resources->present_snapshots.size());
-				resources.defer_release_present(entry.image);
-				entry.image = make_snapshot(image);
-
-				if (!entry.image)
-				{
-					return nullptr;
-				}
-
-				entry.width = static_cast<u32>(image->width());
-				entry.height = static_cast<u32>(image->height());
-				entry.format = image->pixelFormat();
-				return lease(entry.image);
 			}
 
+			for (frame_resources::present_snapshot& entry : m_frame_resources->present_snapshots)
+			{
+				if (!entry.image || reusable(entry))
+				{
+					if (entry.image)
+					{
+						resources.defer_release_present(entry.image, entry.last_ticket);
+					}
+
+					entry.image = make_snapshot(image);
+
+					if (!entry.image)
+					{
+						return nullptr;
+					}
+
+					entry.width = static_cast<u32>(image->width());
+					entry.height = static_cast<u32>(image->height());
+					entry.format = image->pixelFormat();
+					entry.last_ticket = ticket;
+					return lease(entry.image);
+				}
+			}
+
+			// Every ring entry is still sampled by an outstanding composition.
 			transient = true;
 			return make_snapshot(image);
 		};
@@ -1465,13 +1456,14 @@ namespace mtl
 		// can rewrite.  The snapshot is encoded here, in this frame's commit, and
 		// the request's wait value orders the composition behind it.
 		//
-		// The snapshot took the hand-over hold before its releases were
-		// deferred, so the collect that follows this frame's submit below --
-		// and every later one -- is gated by that hold until the composition
-		// settles it.  The request carries the fence pointer so the worker
-		// settles exactly the hold the snapshot took.
+		// The snapshot took its ticket before its releases were deferred, so
+		// the collect that follows this frame's submit below -- and every
+		// later one -- leaves ticketed releases until the composition settles
+		// the ticket.  The request carries the ticket so the worker settles
+		// exactly the claim the snapshot took.
+		u64 handover_ticket = 0;
 		const mtl::present_source handover_source =
-			snapshot_present_source(resources.resources, resources.recorder, source);
+			snapshot_present_source(resources.resources, resources.recorder, source, handover_ticket);
 
 		const u32 target_width = static_cast<u32>(std::max(0, m_frame->client_width()));
 		const u32 target_height = static_cast<u32>(std::max(0, m_frame->client_height()));
@@ -1496,6 +1488,7 @@ namespace mtl
 		mtl::present_request request{};
 		request.source = handover_source;
 		request.release_fence = &resources.resources;
+		request.release_ticket = handover_ticket;
 
 		// The composition draws this snapshot instead of reaching into the
 		// RSX overlay manager from the present thread.
@@ -1807,7 +1800,7 @@ namespace mtl
 		{
 			if (request.release_fence)
 			{
-				request.release_fence->abandon_external();
+				request.release_fence->abandon_external(request.release_ticket);
 			}
 
 			return false;
@@ -1829,7 +1822,7 @@ namespace mtl
 				if (mtl::present_request* const dropped = m_present_queue.front().get();
 					dropped && dropped->release_fence)
 				{
-					dropped->release_fence->abandon_external();
+					dropped->release_fence->abandon_external(dropped->release_ticket);
 				}
 
 				m_present_queue.pop_front();
@@ -1852,7 +1845,7 @@ namespace mtl
 			if (m_frame_resources && !request.release_fence)
 			{
 				request.release_fence = &m_frame_resources->resources;
-				request.release_fence->hold_external();
+				request.release_ticket = request.release_fence->hold_external();
 			}
 
 			m_present_queue.push_back(std::make_unique<mtl::present_request>(std::move(request)));
@@ -1946,14 +1939,14 @@ namespace mtl
 
 					if (request->release_fence)
 					{
-						request->release_fence->settle_external(
+						request->release_fence->settle_external(request->release_ticket,
 							m_present_resources->recorder.completion_event(),
 							m_present_resources->recorder.last_committed_value());
 					}
 				}
 				else if (request->release_fence)
 				{
-					request->release_fence->abandon_external();
+					request->release_fence->abandon_external(request->release_ticket);
 				}
 
 				pool->release();
@@ -1995,7 +1988,7 @@ namespace mtl
 		{
 			if (request && request->release_fence)
 			{
-				request->release_fence->abandon_external();
+				request->release_fence->abandon_external(request->release_ticket);
 			}
 		}
 

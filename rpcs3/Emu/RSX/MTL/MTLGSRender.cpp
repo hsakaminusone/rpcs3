@@ -749,7 +749,7 @@ namespace mtl
 
 			// The present ring drained, so the RSX side must stop reading its
 			// timeline before the recorder releases the event.
-			m_frame_resources->resources.clear_external_fence();
+			m_frame_resources->resources.clear_external_tickets();
 
 			if (!m_frame_resources->recorder.shutdown(budget()))
 			{

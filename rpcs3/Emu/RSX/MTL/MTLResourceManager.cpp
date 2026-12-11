@@ -1289,68 +1289,94 @@ namespace mtl
 		retire(allocation);
 	}
 
-	void resource_manager::defer_release_present(MTL::Allocation* allocation)
+	u64 resource_manager::hold_external()
+	{
+		std::lock_guard lock(m_external_lock);
+		const u64 ticket = ++m_next_external_ticket;
+		m_external_tickets.push_back({ ticket, false, nullptr, 0 });
+		return ticket;
+	}
+
+	void resource_manager::settle_external(u64 ticket, MTL::SharedEvent* event, u64 value)
+	{
+		std::lock_guard lock(m_external_lock);
+
+		for (external_ticket& entry : m_external_tickets)
+		{
+			if (entry.ticket == ticket)
+			{
+				entry.done = true;
+				entry.event = event;
+				entry.value = value;
+				return;
+			}
+		}
+	}
+
+	void resource_manager::abandon_external(u64 ticket)
+	{
+		// The composition never sampled anything, so the claim ends now.
+		settle_external(ticket, nullptr, 0);
+	}
+
+	bool resource_manager::external_ticket_complete(u64 ticket) const
+	{
+		if (!ticket)
+		{
+			return true;
+		}
+
+		std::lock_guard lock(m_external_lock);
+
+		// Tickets below the front were pruned, which happens only once they
+		// completed.
+		if (m_external_tickets.empty() || ticket < m_external_tickets.front().ticket)
+		{
+			return true;
+		}
+
+		for (const external_ticket& entry : m_external_tickets)
+		{
+			if (entry.ticket == ticket)
+			{
+				return entry.done && (!entry.event || entry.event->signaledValue() >= entry.value);
+			}
+		}
+
+		return true;
+	}
+
+	void resource_manager::prune_external_tickets()
+	{
+		std::lock_guard lock(m_external_lock);
+
+		while (!m_external_tickets.empty())
+		{
+			const external_ticket& front = m_external_tickets.front();
+
+			if (!front.done || (front.event && front.event->signaledValue() < front.value))
+			{
+				break;
+			}
+
+			m_external_tickets.pop_front();
+		}
+	}
+
+	void resource_manager::defer_release_present(MTL::Allocation* allocation, u64 ticket)
 	{
 		if (!allocation)
 		{
 			return;
 		}
 
-		if (!m_open_commit_value && m_external_holds.load(std::memory_order_acquire) == 0 &&
-			!load_external_fence().value)
+		if (!m_open_commit_value && external_ticket_complete(ticket))
 		{
-			// Nothing can name it: no RSX commit is open, no composition is
-			// outstanding and no present value has ever been published.
 			retire(allocation);
 			return;
 		}
 
-		// The present value that will read this object is not known yet: it
-		// belongs to the composition this flip is about to queue, whose hold
-		// is taken before the submit collect below can retire anything.  The
-		// published fence names the *previous* composition, so stamping it
-		// here would free the object under the composition that reads it.
-		// The entry therefore keeps the shared external gate: collection
-		// resumes once no hold is outstanding and the fence the reading
-		// composition settled has been signalled.
-		m_pending_releases.push_back({ m_open_commit_value, allocation, nullptr, 0, true });
-	}
-
-	void resource_manager::hold_external()
-	{
-		m_external_holds.fetch_add(1, std::memory_order_acq_rel);
-	}
-
-	void resource_manager::settle_external(MTL::SharedEvent* event, u64 value)
-	{
-		store_external_fence(event, value);
-
-		// The composition is committed; its timeline value is what the collects
-		// below test.  A failed composition commits nothing, so the value it
-		// reports is already reached.
-		m_external_holds.fetch_sub(1, std::memory_order_acq_rel);
-	}
-
-	void resource_manager::abandon_external()
-	{
-		m_external_holds.fetch_sub(1, std::memory_order_acq_rel);
-	}
-
-	bool resource_manager::external_fence_ready() const
-	{
-		if (m_external_holds.load(std::memory_order_acquire) != 0)
-		{
-			return false;
-		}
-
-		const external_fence fence = load_external_fence();
-
-		if (fence.event)
-		{
-			return fence.event->signaledValue() >= fence.value;
-		}
-
-		return true;
+		m_pending_releases.push_back({ m_open_commit_value, allocation, nullptr, 0, ticket });
 	}
 
 	void resource_manager::collect_releases(u64 signaled_value)
@@ -1365,10 +1391,7 @@ namespace mtl
 			return;
 		}
 
-		// Only a release the present queue samples takes the external gate.
-		// A surface, a ring block or a retired view is owned by the RSX timeline,
-		// so a busy present queue must not hold all of them.
-		const bool external_ready = external_fence_ready();
+		prune_external_tickets();
 
 		// The timeline is monotone and one queue orders every commit, so an entry
 		// whose value the event has reached can reference nothing in flight.
@@ -1379,19 +1402,9 @@ namespace mtl
 			pending_release& entry = m_pending_releases[index];
 
 			const bool rsx_done = entry.value <= signaled_value;
-			bool present_done;
-
-			if (!entry.external)
-			{
-				present_done = !entry.event || entry.event->signaledValue() >= entry.event_value;
-			}
-			else
-			{
-				// The reading composition's value was not known when the
-				// release was made, so the shared hold is the only correct
-				// gate: no hold outstanding and the settled fence signalled.
-				present_done = external_ready;
-			}
+			const bool present_done = entry.ticket
+				? external_ticket_complete(entry.ticket)
+				: (!entry.event || entry.event->signaledValue() >= entry.event_value);
 
 			if (rsx_done && present_done)
 			{

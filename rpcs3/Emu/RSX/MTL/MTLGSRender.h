@@ -229,7 +229,7 @@ namespace mtl
 		// deferring any snapshot release; the caller settles it through the
 		// request's release fence.
 		present_source snapshot_present_source(resource_manager& resources, command_recorder& recorder,
-			const present_source& source);
+			const present_source& source, u64& ticket);
 
 		// The presentation half of a flip.  `present_compose` acquires the
 		// drawable, runs the upscale and the compose into it, and submits; it always
