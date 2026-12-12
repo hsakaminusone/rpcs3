@@ -4815,7 +4815,10 @@ static void ppu_initialize_patch_helpers()
 
 	for (const auto& [start, size, patch] : ranges)
 	{
-		if (Emu.IsStopped())
+		// Only a full stop cancels this pass.  Boot can still report `loading`
+		// while the cache is built, and treating that as a stop would omit the
+		// patch blocks from the compiled set.
+		if (Emu.IsStopped(true))
 		{
 			return;
 		}
