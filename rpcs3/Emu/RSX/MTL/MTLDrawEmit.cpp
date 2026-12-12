@@ -953,7 +953,10 @@ namespace mtl
 
 
 		// A misaligned subrange is copied once per draw; every tile reuses it.
-		std::vector<std::pair<u32, MTL::GPUAddress>> aligned_copies; // byte_offset -> copy
+		// The span, not just its start, identifies the copy: two subranges may
+		// begin at the same byte offset with different lengths, and reusing the
+		// shorter copy for the longer draw would fetch past its end.
+		std::vector<std::pair<u64, MTL::GPUAddress>> aligned_copies; // (byte_offset, length) -> copy
 
 		const auto emit_draw = [&]()
 		{
@@ -1011,8 +1014,10 @@ namespace mtl
 						// ring recycles, and `index_cpu` names it directly.
 						if (span.needs_copy)
 						{
+							const u32 copy_length = count * type_size;
+							const u64 copy_key = (static_cast<u64>(byte_offset) << 32) | copy_length;
 							const auto cached = std::find_if(aligned_copies.begin(), aligned_copies.end(),
-								[&](const auto& entry) { return entry.first == byte_offset; });
+								[&](const auto& entry) { return entry.first == copy_key; });
 
 							if (cached != aligned_copies.end())
 							{
@@ -1032,7 +1037,7 @@ namespace mtl
 								std::memcpy(dst, input.index_cpu + byte_offset,
 									static_cast<usz>(count) * type_size);
 								subrange_address = ring.address() + aligned_offset;
-								aligned_copies.emplace_back(byte_offset, subrange_address);
+								aligned_copies.emplace_back(copy_key, subrange_address);
 							}
 						}
 

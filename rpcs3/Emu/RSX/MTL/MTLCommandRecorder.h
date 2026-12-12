@@ -226,15 +226,26 @@ namespace mtl
 			u64 completion = 0;
 			std::vector<utils::address_range32> writes;
 			std::vector<std::pair<u32, u32>> labels; // address, word in guest byte order
+			// Set once this commit's feedback record has been processed.  The
+			// completion event alone only proves the GPU ran the commit; a fault
+			// still has to deliver its record before its drop is known, and a
+			// later commit's signal can pass this value first.  A record is not
+			// pruned and a result is not trusted until this is set.
+			bool confirmed = false;
 		};
-
-		enum class drop_kind : u8 { fault, unsynchronised };
 
 		// The commits whose work did not happen (or ran without its edge),
 		// although the completion event passed them.  Every consumer that
 		// reads a result through the timeline asks this first.
 		bool dropped(u64 value) const;
 		bool any_dropped_in(u64 first, u64 last) const;
+
+		// Drain feedback until the timeline observation at `value` is trustworthy.
+		// A commit signal can outrun its own feedback record, so a caller that
+		// reads a result after waiting must also wait for that record.  False when
+		// the device is lost, the emulator stops, or the record does not arrive
+		// within the bound.
+		bool await_confirmation(u64 value, const char* what);
 
 		// Note that the open commit writes the guest surface range.  Called on
 		// the recording thread when a pass opens on a surface or a blit/copy
@@ -847,6 +858,11 @@ namespace mtl
 		// orders the whole batch after the work encoded ahead of it.
 		void flush_label_writes();
 
+		// Resolve a guest label address to the buffer the GPU can write through.
+		// A null result means the address is not reachable, so the caller must
+		// take its CPU path rather than stage a write that cannot land.
+		MTL::Buffer* resolve_label_target(u32 address, u32& offset);
+
 		// Publish the allocations the resource manager made persistent since the last
 		// commit.  Residency additions are batched, and this is the one place that
 		// has to make sure they are in the set before the buffer is committed.
@@ -941,8 +957,22 @@ namespace mtl
 
 		commit_record& open_record();
 		void prune_records();
-		void note_dropped(u64 completion, drop_kind kind);
+		void note_dropped(u64 completion);
 		void replay_dropped_labels(u64 completion);
+
+		// Mark the commit's feedback processed.  Called by the feedback drain on
+		// the recorder's owning thread, after a fault has been recorded.
+		void confirm_record(u64 completion);
+
+		// Confirm every record up to `completion`.  Used after the ring drain
+		// for a successful feedback record the ring had to drop: the drain has
+		// already classified every fault at or below that point.
+		void confirm_through(u64 completion);
+
+		// True when every commit up to and including `value` has had its feedback
+		// processed, so no drop at or before it can still be missing from the
+		// ledger.
+		bool confirmation_reached(u64 value) const;
 
 		std::deque<commit_record> m_commit_records;
 		// Every completion below this was pruned from the records.
@@ -1061,6 +1091,12 @@ namespace mtl
 			u32 epoch = 0;
 			u64 completion = 0;
 			s64 code = 0;
+			// The highest completion whose successful feedback was dropped
+			// with the record.  Successes carry no failure to classify, so a
+			// watermark confirms them after the ring has been drained; without
+			// it those commits would stay unconfirmed and the record queue would
+			// grow without bound.
+			u64 success_completion = 0;
 		};
 
 		std::mutex m_overflow_lock;
