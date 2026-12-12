@@ -1516,8 +1516,14 @@ namespace mtl
 
 			const bool waited = !stale && m_readback_cmd->await_readback_value(m_readback_value, "readback");
 
+			// The event only proves the commit ran; its own feedback record
+			// still has to arrive before the absence of a drop at this value is
+			// known.  Reading the staging plane before that could publish bytes a
+			// dropped commit never wrote.
+			const bool confirmed = !waited || m_readback_cmd->await_confirmation(m_readback_value, "readback");
+
 			// The wait drains feedback, so a hang of this very commit is known now.
-			stale = stale || (waited && m_readback_cmd->dropped(m_readback_value));
+			stale = stale || (waited && (m_readback_cmd->dropped(m_readback_value) || !confirmed));
 
 			if (stale || !waited)
 			{
@@ -1528,6 +1534,11 @@ namespace mtl
 				if (m_readback_cmd->dropped(m_readback_value))
 				{
 					rsx_log.error("Metal 4: read-back for 0x%x was dropped by a GPU hang; guest memory left unchanged",
+						get_section_base());
+				}
+				else if (!confirmed)
+				{
+					rsx_log.error("Metal 4: read-back for 0x%x never saw its commit's feedback; guest memory left unchanged",
 						get_section_base());
 				}
 				else if (stale)

@@ -397,6 +397,19 @@ namespace mtl
 			}
 		}
 
+		// The timeline value can be signalled before the commit's own feedback
+		// record arrives, and the drop that matters here is only known from that
+		// record.  Confirm first, so a counter from a dropped commit is never
+		// reported as a real count.
+		if (entry->counted && m_recorder &&
+			!m_recorder->await_confirmation(entry->end_value, "ZPASS readback"))
+		{
+			rsx_log.error("Metal 4: the ZPASS readback never saw its commit's feedback; reporting the unknown sentinel");
+			query->result = -1;
+			release_counter(*entry);
+			return;
+		}
+
 		// A commit inside the query's span was dropped, so the counter misses its
 		// draws.  "Unknown" makes the guest run the block; zero would skip
 		// visible work.
