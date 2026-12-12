@@ -872,23 +872,25 @@ namespace mtl
 
 		std::lock_guard lock(m_mapping_lock);
 
-		// A range that is already queued carries nothing new: the import that the
-		// queue creates covers it.  This keeps a guest that maps the same block
-		// twice from rebuilding the import twice.
-		for (const auto& [pending_address, pending_size] : m_pending_mappings)
+		// A range that is already queued for the same reason carries nothing
+		// new: the import that the queue creates covers it.  This keeps a guest
+		// that maps the same block twice from rebuilding the import twice.  An
+		// on-demand lookup miss is not the same reason: a notification that
+		// follows it names a new physical page, so it must still replace.
+		for (const pending_mapping& pending : m_pending_mappings)
 		{
-			if (pending_address <= address && address + length <= pending_address + pending_size)
+			if (pending.remap && pending.address <= address && address + length <= pending.address + pending.size)
 			{
 				return;
 			}
 		}
 
-		m_pending_mappings.emplace_back(address, length);
+		m_pending_mappings.push_back({ address, length, true });
 	}
 
 	void resource_manager::process_pending_mappings()
 	{
-		std::vector<std::pair<u32, u32>> pending;
+		std::vector<pending_mapping> pending;
 
 		{
 			std::lock_guard lock(m_mapping_lock);
@@ -900,12 +902,12 @@ namespace mtl
 		// range the guest has not committed; the check below still validates it.
 		constexpr u32 guest_import_granularity = 0x10000;
 
-		for (const auto& [address, size] : pending)
+		for (const pending_mapping& mapping : pending)
 		{
 			// The guest has a 4 GiB address space, so the end must stay 64-bit
 			// until it is known to fit.  Clamping to a u32 first made a top-of-space
 			// mapping wrap and the range was dropped for good.
-			const auto [base, length] = guest_import_range(address, size, guest_import_granularity, guest_address_space);
+			const auto [base, length] = guest_import_range(mapping.address, mapping.size, guest_import_granularity, guest_address_space);
 			const u64 end = static_cast<u64>(base) + length;
 
 			if (!length)
@@ -922,43 +924,53 @@ namespace mtl
 				continue;
 			}
 
-			// A newer mapping replaces every older block it overlaps, because the
-			// physical page under it is now the new one.
-			for (guest_block& block : m_guest_blocks)
+			if (mapping.remap)
 			{
-				if (static_cast<u64>(block.base) < end && static_cast<u64>(base) < static_cast<u64>(block.base) + block.size)
+				// A newer mapping replaces every older block it overlaps, because
+				// the physical page under it is now the new one.
+				for (guest_block& block : m_guest_blocks)
 				{
-					// Deferred, not immediate: a state object of this frame (a DMA
-					// buffer object, a cached texture) can still name this import, and
-					// the GPU work that reads it may be in flight in another slot.
-					// Releasing here would be a use-after-free.
-					//
-					// The set entry is removed when the deferred release runs;
-					// removing it here can strip residency from the command buffer
-					// that is being committed right now.
-					defer_release(block.buffer);
-					block.buffer = nullptr;
+					if (static_cast<u64>(block.base) < end && static_cast<u64>(base) < static_cast<u64>(block.base) + block.size)
+					{
+						// Deferred, not immediate: a state object of this frame (a DMA
+						// buffer object, a cached texture) can still name this import, and
+						// the GPU work that reads it may be in flight in another slot.
+						// Releasing here would be a use-after-free.
+						//
+						// The set entry is removed when the deferred release runs;
+						// removing it here can strip residency from the command buffer
+						// that is being committed right now.
+						defer_release(block.buffer);
+						block.buffer = nullptr;
+					}
 				}
-			}
 
-			// A cached label page inside the replaced range names the old physical
-			// page too, so it leaves with the block import.
-			for (auto it = m_label_pages.begin(); it != m_label_pages.end();)
+				// A cached label page inside the replaced range names the old physical
+				// page too, so it leaves with the block import.
+				for (auto it = m_label_pages.begin(); it != m_label_pages.end();)
+				{
+					if (static_cast<u64>(it->base) < end && static_cast<u64>(base) < static_cast<u64>(it->base) + 0x10000)
+					{
+						defer_release(it->buffer);
+						it = m_label_pages.erase(it);
+					}
+					else
+					{
+						++it;
+					}
+				}
+
+				m_guest_blocks.erase(std::remove_if(m_guest_blocks.begin(), m_guest_blocks.end(),
+					[](const guest_block& block) { return block.buffer == nullptr; }), m_guest_blocks.end());
+				rebuild_guest_pages();
+			}
+			else if (find_guest_block(base, length))
 			{
-				if (static_cast<u64>(it->base) < end && static_cast<u64>(base) < static_cast<u64>(it->base) + 0x10000)
-				{
-					defer_release(it->buffer);
-					it = m_label_pages.erase(it);
-				}
-				else
-				{
-					++it;
-				}
+				// A lookup miss only recorded that this range had no import.  If
+				// one now covers it, there is nothing to add and no block to
+				// replace: no guest mapping happened.
+				continue;
 			}
-
-			m_guest_blocks.erase(std::remove_if(m_guest_blocks.begin(), m_guest_blocks.end(),
-				[](const guest_block& block) { return block.buffer == nullptr; }), m_guest_blocks.end());
-			rebuild_guest_pages();
 
 			// The no-copy import requires writable pages; the mirror is made
 			// writable only over imported ranges now that the window covers
@@ -1088,7 +1100,7 @@ namespace mtl
 		// its CPU fallback.
 		{
 			std::lock_guard lock(m_mapping_lock);
-			m_pending_mappings.emplace_back(address, static_cast<u32>(std::min<u64>(length, guest_address_space - address)));
+			m_pending_mappings.push_back({ address, static_cast<u32>(std::min<u64>(length, guest_address_space - address)), false });
 		}
 
 		process_pending_mappings();

@@ -453,8 +453,18 @@ namespace mtl
 			// already dead.
 			u64 last_used = 0;
 		};
+		// A range waiting for an import.  `remap` separates a guest mapping
+		// notification, which replaces the physical pages under an existing
+		// block, from an on-demand lookup miss, which only says this range was
+		// never imported and says nothing about any block it happens to overlap.
+		struct pending_mapping
+		{
+			u32 address = 0;
+			u32 size = 0;
+			bool remap = false;
+		};
 		std::mutex m_mapping_lock;
-		std::vector<std::pair<u32, u32>> m_pending_mappings;
+		std::vector<pending_mapping> m_pending_mappings;
 		std::vector<guest_block> m_guest_blocks;
 		// Page (4 KB) -> index into m_guest_blocks.  Resolution runs for every
 		// DMA buffer and every label write, and a linear scan of up to 1024
